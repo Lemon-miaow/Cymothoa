@@ -10,6 +10,9 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::error::SupervisorError;
+use crate::host_version::{
+    HostVersionCheck, VERIFIED_HOST_VERSIONS, check_host_version, host_versions_config,
+};
 use crate::logs::LogRing;
 use crate::slot::{RuntimeSlot, assemble_runtime_slot, contains_forbidden_keyword};
 use crate::version_lock::clear_ready_version;
@@ -53,6 +56,7 @@ pub async fn run_supervisor(
         Path::new("/tmp"),
     )?);
     apply_host_version_lock(&rt.config, &rt.logs);
+    report_host_version(&rt.config, &rt.logs);
 
     let mut engine_child = spawn_engine(&rt, &slot.0)?;
     wait_for_socket(&slot.0.ipc_sock, &mut engine_child).await?;
@@ -104,9 +108,11 @@ async fn recover_or_relaunch_host(
 ) -> Result<HostProcess, SupervisorError> {
     if let Some(pid) = wait_for_self_relaunch(&cfg.host.bin, RELAUNCH_ADOPT_WINDOW).await {
         logs.push(format!("adopted self-relaunched host pid={pid}"));
+        report_host_version(cfg, logs);
         return Ok(HostProcess::Adopted(pid));
     }
     apply_host_version_lock(cfg, logs);
+    report_host_version(cfg, logs);
     logs.push("relaunching host process");
     Ok(HostProcess::Child(spawn_host(cfg, slot, logs)?))
 }
@@ -213,14 +219,33 @@ async fn wait_for_socket(sock: &Path, engine_child: &mut Child) -> Result<(), Su
     )))
 }
 
+// The host inherits the supervisor HOME when home_dir is unset.
+fn host_home(cfg: &CymothoaConfig) -> Option<PathBuf> {
+    cfg.host
+        .home_dir
+        .clone()
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+}
+
 fn apply_host_version_lock(cfg: &CymothoaConfig, logs: &LogRing) {
-    let Some(home) = cfg.host.home_dir.as_deref() else {
+    let Some(home) = host_home(cfg) else {
         return;
     };
-    let vcfg = home.join(".config/QQ/versions/config.json");
-    if let Ok(true) = clear_ready_version(&vcfg) {
+    if let Ok(true) = clear_ready_version(&host_versions_config(&home)) {
         logs.push("cleared readyVersion in host version config");
     }
+}
+
+fn report_host_version(cfg: &CymothoaConfig, logs: &LogRing) {
+    let line = match check_host_version(&cfg.host.bin, host_home(cfg).as_deref()) {
+        HostVersionCheck::Verified(version) => format!("host version {version} is verified"),
+        HostVersionCheck::Unverified(version) => format!(
+            "warning: host version {version} is unverified; verified: {}",
+            VERIFIED_HOST_VERSIONS.join(", ")
+        ),
+        HostVersionCheck::Unknown(reason) => format!("warning: host version unknown: {reason}"),
+    };
+    logs.push(line);
 }
 
 fn spawn_engine(rt: &SupervisorRuntime, slot: &RuntimeSlot) -> Result<Child, SupervisorError> {

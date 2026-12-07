@@ -8,6 +8,8 @@ pub enum SupervisorError {
     UnsafeRuntimePath(String),
     #[error("config parse error: {0}")]
     Config(String),
+    #[error("host version unreadable: {0}")]
+    HostVersion(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
