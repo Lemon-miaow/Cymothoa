@@ -19,31 +19,34 @@ max_file_bytes = 52428800
 [onebot]
 http_bind = "127.0.0.1:5700"
 ws_bind = "127.0.0.1:6700"
-# Set strong non-empty secrets before exposing beyond loopback.
-access_token = "replace-with-strong-token"
-post_secret = "replace-with-hmac-secret"
+# Empty secrets on non-loopback binds are generated into data_dir.
+access_token = ""
+post_secret = ""
 heartbeat_interval_ms = 15000
+# Defaults to loopback and private ranges; add CIDRs or "*" to widen.
+# allowed_ips = ["192.168.0.0/16", "203.0.113.7"]
 # Optional multi-adapter configuration (overrides legacy binds when present):
 # [[onebot.adapters]]
 # name = "http-main"
 # kind = "http_server"
 # host = "127.0.0.1"
 # port = 5700
-# token = "replace-with-strong-token"
+# token = ""
 # format = "array"
 #
 # [[onebot.adapters]]
 # name = "rws-main"
 # kind = "ws_client"
 # url = "ws://127.0.0.1:8080/onebot/v11/ws"
-# token = "replace-with-strong-token"
+# token = ""
 # role = "universal"
 # heartbeat_ms = 15000
 # reconnect_ms = 2000
 
 [webui]
 bind = "127.0.0.1:3000"
-password = "replace-with-strong-password"
-allowed_ips = ["127.0.0.1", "::1"]
+password = ""
+# Defaults to loopback and private ranges; add CIDRs or "*" to widen.
+# allowed_ips = ["192.168.0.0/16", "203.0.113.7"]
 # Reverse proxies whose X-Forwarded-For is honoured, e.g. ["127.0.0.1"] behind a local Caddy.
 trusted_proxies = []

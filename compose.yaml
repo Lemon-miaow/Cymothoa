@@ -1,0 +1,22 @@
+services:
+  cymothoa:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile
+    image: cymothoa:local
+    restart: unless-stopped
+    shm_size: 1gb
+    # Docker-published ports bypass host firewalls; keep them on loopback.
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:5700:5700"
+      - "127.0.0.1:6700:6700"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - data:/var/lib/cymothoa
+      - home:/home/desktop
+
+volumes:
+  data:
+  home:

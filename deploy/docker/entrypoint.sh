@@ -15,9 +15,13 @@ fi
 
 if [ "$(id -u)" -eq 0 ]; then
   mkdir -p /var/lib/cymothoa
-  chown -R cymothoa:cymothoa /var/lib/cymothoa
+  if [ ! -f /var/lib/cymothoa/config.toml ]; then
+    install -m 600 /etc/cymothoa/config.toml /var/lib/cymothoa/config.toml
+  fi
+  chown -R desktop:desktop /var/lib/cymothoa
   chmod 700 /var/lib/cymothoa
-  exec su -s /bin/bash cymothoa -c 'exec /usr/local/bin/entrypoint.sh'
+  chown desktop:desktop /home/desktop
+  exec su -s /bin/bash desktop -c 'exec /usr/local/bin/entrypoint.sh'
 fi
 
 export XAUTHORITY="${HOME:?HOME must be set}/.Xauthority"
@@ -28,4 +32,4 @@ for _ in $(seq 1 30); do
   sleep 0.2
 done
 DISPLAY=:99 openbox >/dev/null 2>&1 &
-exec /usr/local/bin/cymothoa supervisor --config /etc/cymothoa/config.toml
+exec /usr/local/bin/cymothoa supervisor --config /var/lib/cymothoa/config.toml
