@@ -1,0 +1,1534 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bridge::{BridgeEvent, BridgeHandle, BridgeServer, ChatType, Peer, RpcCall};
+use control::{
+    AlertSeverity, ControlCommand, ControlData, ControlEvent, ControlReply, ConversationId,
+    EngineStatusView, ErrorCode, ForwardNode, FriendInfo, GroupAdminAction, GroupInfo,
+    GroupMemberInfo, LoginAccount, LoginStateView, MediaConfig, MessageSegment, MessageView,
+    OutSegment, OutboxConfig,
+};
+use serde_json::Value;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+use crate::control_server::{ControlServer, IncomingCommand};
+use crate::decode::{decode_raw_message, encode_out_elements};
+use crate::error::EngineError;
+use crate::forward::{
+    MAX_CUSTOM_FORWARD_NODES, MAX_FORWARD_DEPTH, expand_forward_tree, send_custom_forward,
+};
+use crate::identity::{resolve_uid_to_uin, resolve_uin_to_uid};
+use crate::media::{fetch_media, prepare_outbound_segments};
+use crate::notice::{
+    NoticeDedup, spawn_buddy_req, spawn_group_file_upload, spawn_group_member_change,
+    spawn_group_notify, spawn_message_notices, spawn_recall_notice,
+};
+use crate::outbox::{OutboxScheduler, QueuedSend};
+use crate::store::{AlertFilter, EngineStore, NewMessage};
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const OUTBOX_TICK: Duration = Duration::from_millis(100);
+const MAX_CONCURRENT_ASYNC_COMMANDS: usize = 32;
+
+#[derive(Debug, Clone)]
+pub struct EngineOptions {
+    pub db_path: PathBuf,
+    pub bridge_sock: PathBuf,
+    pub control_sock: PathBuf,
+    pub outbox_config: OutboxConfig,
+    pub media_config: MediaConfig,
+}
+
+struct SendOutcome {
+    conversation: ConversationId,
+    job_id: u64,
+    result: Result<(Option<u64>, Option<i32>), String>,
+}
+
+struct EngineRuntime {
+    store: Arc<EngineStore>,
+    bridge: BridgeHandle,
+    event_tx: broadcast::Sender<ControlEvent>,
+    send_done_tx: mpsc::Sender<SendOutcome>,
+    nick_tx: mpsc::Sender<String>,
+    send_waiters: HashMap<u64, oneshot::Sender<ControlReply>>,
+    inbound_sem: Arc<tokio::sync::Semaphore>,
+    async_cmd_sem: Arc<tokio::sync::Semaphore>,
+    notice_dedup: Arc<StdMutex<NoticeDedup>>,
+    outbox: OutboxScheduler,
+    media_config: MediaConfig,
+    login: LoginStateView,
+    dropped_unresolved: u64,
+    restart_requested: bool,
+}
+
+/// Runs the single engine orchestration loop wiring bridge, store, outbox, and control socket.
+pub async fn run_engine(
+    opts: EngineOptions,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), EngineError> {
+    let store = Arc::new(EngineStore::open(&opts.db_path)?);
+    let (_, queued_jobs) = store.outbox().recover_on_start(now_ms())?;
+    let (bridge_server, bridge_handle, mut bridge_events) = BridgeServer::bind(&opts.bridge_sock)?;
+    let (ctrl_server, mut cmd_rx, event_tx) =
+        ControlServer::bind(&opts.control_sock, Arc::clone(&store))?;
+
+    let bridge_task = tokio::spawn(async move { bridge_server.run().await });
+    let ctrl_task = tokio::spawn(async move { ctrl_server.run().await });
+    let mut outbox_tick = tokio::time::interval(OUTBOX_TICK);
+    let (send_done_tx, mut send_done_rx) = mpsc::channel::<SendOutcome>(64);
+    let (nick_tx, mut nick_rx) = mpsc::channel::<String>(8);
+
+    let mut outbox = OutboxScheduler::new(opts.outbox_config);
+    outbox.restore_queued(queued_jobs);
+    let mut rt = EngineRuntime::new(
+        store,
+        bridge_handle,
+        event_tx,
+        send_done_tx,
+        nick_tx,
+        outbox,
+        opts.media_config,
+    );
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => if *shutdown.borrow() { break; },
+            Some(ev) = bridge_events.recv() => handle_bridge_event(&mut rt, ev),
+            Some(cmd) = cmd_rx.recv() => {
+                handle_control_command(&mut rt, cmd);
+                if rt.restart_requested {
+                    // Let control_server flush the Ack reply before exiting.
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    break;
+                }
+            }
+            Some(done) = send_done_rx.recv() => finish_outbox_send(&mut rt, done),
+            Some(nick) = nick_rx.recv() => update_login_state(&mut rt, |l| l.nickname = nick),
+            _ = outbox_tick.tick() => pump_outbox(&mut rt),
+        }
+    }
+
+    drain_waiters(&mut rt);
+    bridge_task.abort();
+    ctrl_task.abort();
+    Ok(())
+}
+
+impl EngineRuntime {
+    fn new(
+        store: Arc<EngineStore>,
+        bridge: BridgeHandle,
+        event_tx: broadcast::Sender<ControlEvent>,
+        send_done_tx: mpsc::Sender<SendOutcome>,
+        nick_tx: mpsc::Sender<String>,
+        outbox: OutboxScheduler,
+        media_config: MediaConfig,
+    ) -> Self {
+        Self {
+            store,
+            bridge,
+            event_tx,
+            send_done_tx,
+            nick_tx,
+            send_waiters: HashMap::new(),
+            inbound_sem: Arc::new(tokio::sync::Semaphore::new(16)),
+            async_cmd_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ASYNC_COMMANDS)),
+            notice_dedup: Arc::new(StdMutex::new(NoticeDedup::default())),
+            outbox,
+            media_config,
+            login: LoginStateView::default(),
+            dropped_unresolved: 0,
+            restart_requested: false,
+        }
+    }
+}
+
+fn drain_waiters(rt: &mut EngineRuntime) {
+    for (_, waiter) in rt.send_waiters.drain() {
+        send_reply(
+            waiter,
+            err_reply(ErrorCode::NotReady, "engine shutting down"),
+        );
+    }
+}
+
+fn handle_bridge_event(rt: &mut EngineRuntime, event: BridgeEvent) {
+    match event {
+        BridgeEvent::Hello { .. } => {
+            rt.login.connected = true;
+            broadcast_status(rt);
+        }
+        BridgeEvent::LoginConnected => update_login_state(rt, |l| l.connected = true),
+        BridgeEvent::QrCode { url } => update_login_state(rt, |l| {
+            l.qr_url = Some(url);
+            l.scanned = false;
+        }),
+        BridgeEvent::QrScanned => update_login_state(rt, |l| l.scanned = true),
+        BridgeEvent::LoginReady { uin, uid } => handle_login_ready(rt, &uin, uid),
+        BridgeEvent::SessionReady => {
+            rt.login.session_ready = true;
+            broadcast_status(rt);
+            spawn_fetch_self_nick(rt);
+        }
+        BridgeEvent::KickedOffline { tips } => handle_kicked_offline(rt, tips),
+        other => handle_bridge_message_or_notice(rt, other),
+    }
+}
+
+fn handle_bridge_message_or_notice(rt: &mut EngineRuntime, event: BridgeEvent) {
+    match event {
+        BridgeEvent::RecvMsg { raw } => {
+            spawn_message_notices(
+                &rt.store,
+                &rt.bridge,
+                &rt.event_tx,
+                &rt.notice_dedup,
+                raw.clone(),
+            );
+            spawn_inbound_message(rt, raw);
+        }
+        BridgeEvent::MsgRecall { raw } => {
+            spawn_recall_notice(&rt.store, &rt.bridge, &rt.event_tx, raw);
+        }
+        BridgeEvent::MsgUpdate { raw } => {
+            spawn_message_notices(
+                &rt.store,
+                &rt.bridge,
+                &rt.event_tx,
+                &rt.notice_dedup,
+                raw.clone(),
+            );
+            if raw.get("sendStatus").and_then(Value::as_i64) == Some(2) {
+                spawn_inbound_message(rt, raw);
+            }
+        }
+        BridgeEvent::BuddyReq { raw } => {
+            spawn_buddy_req(&rt.store, &rt.bridge, &rt.event_tx, &rt.notice_dedup, raw);
+        }
+        BridgeEvent::GroupNotify { raw } => {
+            spawn_group_notify(&rt.store, &rt.bridge, &rt.event_tx, &rt.notice_dedup, raw);
+        }
+        BridgeEvent::GroupMemberChange { raw } => {
+            spawn_group_member_change(&rt.store, &rt.bridge, &rt.event_tx, raw);
+        }
+        BridgeEvent::GroupFileUpload { raw } => {
+            spawn_group_file_upload(&rt.store, &rt.bridge, &rt.event_tx, raw);
+        }
+        _ => {}
+    }
+}
+
+fn spawn_fetch_self_nick(rt: &EngineRuntime) {
+    let bridge = rt.bridge.clone();
+    let nick_tx = rt.nick_tx.clone();
+    tokio::spawn(async move {
+        let Ok(val) = bridge.call(RpcCall::GetSelfInfo, RPC_TIMEOUT).await else {
+            return;
+        };
+        if let Some(nick) = val.get("nickname").and_then(Value::as_str)
+            && !nick.is_empty()
+        {
+            let _ = nick_tx.send(nick.to_string()).await;
+        }
+    });
+}
+
+fn update_login_state(rt: &mut EngineRuntime, f: impl FnOnce(&mut LoginStateView)) {
+    f(&mut rt.login);
+    let _ = rt
+        .event_tx
+        .send(ControlEvent::LoginChanged(rt.login.clone()));
+}
+
+fn handle_login_ready(rt: &mut EngineRuntime, uin: &str, uid: String) {
+    rt.login.uin = uin.parse::<u64>().ok();
+    rt.login.uid = Some(uid.clone());
+    rt.login.kicked_tips = None;
+    if let Some(u) = rt.login.uin {
+        let _ = rt.store.identities().put(&[(uid, u)]);
+    }
+    if rt.login.nickname.is_empty() {
+        spawn_fetch_self_nick(rt);
+    }
+    let _ = rt
+        .event_tx
+        .send(ControlEvent::LoginChanged(rt.login.clone()));
+}
+
+fn handle_kicked_offline(rt: &mut EngineRuntime, tips: String) {
+    rt.login.session_ready = false;
+    rt.login.kicked_tips = Some(tips.clone());
+    if let Ok(alert) =
+        rt.store
+            .alerts()
+            .raise("kicked_offline", AlertSeverity::Error, &tips, now_ms())
+    {
+        let _ = rt.event_tx.send(ControlEvent::Alert(alert));
+    }
+    let _ = rt
+        .event_tx
+        .send(ControlEvent::LoginChanged(rt.login.clone()));
+}
+
+fn spawn_inbound_message(rt: &EngineRuntime, raw: Value) {
+    let store = Arc::clone(&rt.store);
+    let bridge = rt.bridge.clone();
+    let event_tx = rt.event_tx.clone();
+    let sem = Arc::clone(&rt.inbound_sem);
+    tokio::spawn(async move {
+        let Ok(_permit) = sem.acquire_owned().await else {
+            return;
+        };
+        let _ = persist_raw_message(&store, &bridge, &event_tx, &raw, None).await;
+    });
+}
+
+async fn persist_raw_message(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    event_tx: &broadcast::Sender<ControlEvent>,
+    raw: &Value,
+    fallback_sender_uin: Option<u64>,
+) -> Option<MessageView> {
+    let mut decoded = decode_raw_message(raw).ok()?;
+    if decoded.sender_uin.is_none() {
+        decoded.sender_uin = resolve_uid_to_uin(store, bridge, &decoded.sender_uid)
+            .await
+            .or(fallback_sender_uin);
+    }
+    let conversation = resolve_conversation(
+        store,
+        bridge,
+        decoded.chat_type,
+        &decoded.peer_uid,
+        decoded.peer_uin,
+    )
+    .await?;
+    resolve_segment_refs(store, bridge, &mut decoded.segments).await;
+    let new_msg = NewMessage {
+        native_msg_id: decoded.native_msg_id,
+        conversation,
+        peer_uid: decoded.peer_uid,
+        sender_uin: decoded.sender_uin,
+        sender_uid: decoded.sender_uid,
+        sender_name: decoded.sender_name,
+        sender_card: decoded.sender_card,
+        sender_role: decoded.sender_role,
+        msg_seq: decoded.msg_seq,
+        temp_group_id: decoded.temp_group_id,
+        msg_time_ms: decoded.msg_time_ms,
+        segments: decoded.segments,
+    };
+    let (view, is_new) = store.messages().save_if_new(&new_msg).ok()?;
+    if is_new {
+        let _ = event_tx.send(ControlEvent::Message(view.clone()));
+    }
+    Some(view)
+}
+
+async fn resolve_conversation(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    chat_type: ChatType,
+    peer_uid: &str,
+    peer_uin: Option<u64>,
+) -> Option<ConversationId> {
+    match chat_type {
+        ChatType::Group => peer_uid
+            .parse::<u64>()
+            .ok()
+            .or(peer_uin)
+            .map(|group_id| ConversationId::Group { group_id }),
+        ChatType::C2c | ChatType::Temp => {
+            let uin = match peer_uin {
+                Some(u) => Some(u),
+                None => resolve_uid_to_uin(store, bridge, peer_uid).await,
+            }?;
+            Some(ConversationId::Private { uin })
+        }
+    }
+}
+
+async fn resolve_segment_refs(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    segments: &mut [MessageSegment],
+) {
+    for seg in segments {
+        match seg {
+            MessageSegment::At {
+                uin,
+                uid: Some(uid),
+                all: false,
+            } if uin.is_none() => {
+                *uin = resolve_uid_to_uin(store, bridge, uid).await;
+            }
+            MessageSegment::Reply {
+                native_msg_id,
+                onebot_id,
+            } if onebot_id.is_none() => {
+                *onebot_id = store
+                    .messages()
+                    .onebot_id_for_native(*native_msg_id)
+                    .ok()
+                    .flatten();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Dispatches fast store commands inline and spawns slow bridge RPCs to avoid blocking the loop.
+fn handle_control_command(rt: &mut EngineRuntime, incoming: IncomingCommand) {
+    if let ControlCommand::SendMessage {
+        conversation,
+        segments,
+        temp_group_id,
+    } = incoming.command
+    {
+        enqueue_send_and_wait(rt, conversation, segments, temp_group_id, incoming.reply_tx);
+        return;
+    }
+    match try_handle_sync_command(rt, incoming.command) {
+        Ok(reply) => send_reply(incoming.reply_tx, reply),
+        Err(async_cmd) => spawn_async_command(rt, async_cmd, incoming.reply_tx),
+    }
+}
+
+fn try_handle_sync_command(
+    rt: &mut EngineRuntime,
+    cmd: ControlCommand,
+) -> Result<ControlReply, ControlCommand> {
+    let reply = match cmd {
+        ControlCommand::GetStatus => ControlReply::Ok(ControlData::Status(build_status(rt))),
+        ControlCommand::GetLoginState => handle_get_login_state(rt),
+        ControlCommand::GetMessages {
+            conversation,
+            after_onebot_id,
+            before_onebot_id,
+            order,
+            limit,
+        } => map_store(
+            rt.store.messages().list(
+                conversation,
+                after_onebot_id,
+                before_onebot_id,
+                order,
+                limit,
+            ),
+            |messages| ControlData::Messages { messages },
+        ),
+        ControlCommand::GetMessage { onebot_id } => get_single_message(rt, onebot_id),
+        ControlCommand::GetOutbox { limit } => map_store(rt.store.outbox().list(limit), |jobs| {
+            ControlData::Outbox { jobs }
+        }),
+        ControlCommand::UpdateOutboxConfig { config } => {
+            rt.outbox.update_config(config);
+            ControlReply::Ok(ControlData::Ack)
+        }
+        ControlCommand::GetAlerts { include_acked } => handle_get_alerts(rt, include_acked),
+        ControlCommand::AckAlert { alert_id } => ack_single_alert(rt, alert_id),
+        ControlCommand::RestartEngine => {
+            rt.restart_requested = true;
+            ControlReply::Ok(ControlData::Ack)
+        }
+        ControlCommand::SubscribeEvents { .. } => err_reply(
+            ErrorCode::InvalidArgument,
+            "subscribe handled by control server",
+        ),
+        async_cmd => return Err(async_cmd),
+    };
+    Ok(reply)
+}
+
+fn handle_get_login_state(rt: &EngineRuntime) -> ControlReply {
+    if rt.login.session_ready && rt.login.nickname.is_empty() {
+        spawn_fetch_self_nick(rt);
+    }
+    ControlReply::Ok(ControlData::LoginState(rt.login.clone()))
+}
+
+fn handle_get_alerts(rt: &EngineRuntime, include_acked: bool) -> ControlReply {
+    let filter = if include_acked {
+        AlertFilter::IncludeAcked
+    } else {
+        AlertFilter::ActiveOnly
+    };
+    map_store(rt.store.alerts().list(filter), |alerts| {
+        ControlData::Alerts { alerts }
+    })
+}
+
+struct AsyncCtx {
+    store: Arc<EngineStore>,
+    bridge: BridgeHandle,
+    event_tx: broadcast::Sender<ControlEvent>,
+    media_cfg: MediaConfig,
+    self_uid: Option<String>,
+    self_uin: Option<u64>,
+}
+
+fn spawn_async_command(
+    rt: &EngineRuntime,
+    cmd: ControlCommand,
+    reply_tx: oneshot::Sender<ControlReply>,
+) {
+    let Ok(permit) = Arc::clone(&rt.async_cmd_sem).try_acquire_owned() else {
+        send_reply(
+            reply_tx,
+            err_reply(
+                ErrorCode::LimitExceeded,
+                "too many concurrent engine commands",
+            ),
+        );
+        return;
+    };
+    let ctx = AsyncCtx {
+        store: Arc::clone(&rt.store),
+        bridge: rt.bridge.clone(),
+        event_tx: rt.event_tx.clone(),
+        media_cfg: rt.media_config.clone(),
+        self_uid: rt.login.uid.clone(),
+        self_uin: rt.login.uin,
+    };
+
+    tokio::spawn(async move {
+        let _permit = permit;
+        let reply = execute_async_command(&ctx, cmd).await;
+        send_reply(reply_tx, reply);
+    });
+}
+
+async fn execute_async_command(ctx: &AsyncCtx, cmd: ControlCommand) -> ControlReply {
+    match cmd {
+        ControlCommand::GetLoginList => fetch_login_list(&ctx.bridge).await,
+        ControlCommand::RefreshQr => call_bridge_ack(&ctx.bridge, RpcCall::RefreshQr).await,
+        ControlCommand::QuickLogin { uin } => {
+            call_bridge_ack(&ctx.bridge, RpcCall::QuickLogin { uin }).await
+        }
+        ControlCommand::RecallMessage { onebot_id } => {
+            execute_recall(&ctx.store, &ctx.bridge, onebot_id).await
+        }
+        ControlCommand::GetForwardMsg { res_id } => {
+            execute_get_forward(&ctx.store, &ctx.bridge, &res_id).await
+        }
+        ControlCommand::SendForwardMessage {
+            conversation,
+            nodes,
+        } => execute_send_forward(ctx, conversation, &nodes).await,
+        ControlCommand::GetFriends => fetch_friends(&ctx.bridge).await,
+        ControlCommand::GetGroups => fetch_groups(&ctx.bridge).await,
+        ControlCommand::GetGroupMembers { group_id } => {
+            fetch_group_members(&ctx.bridge, group_id).await
+        }
+        ControlCommand::GroupAdmin(action) => {
+            execute_group_admin(&ctx.store, &ctx.bridge, action).await
+        }
+        other => execute_async_media_or_fallback(ctx, other).await,
+    }
+}
+
+async fn execute_async_media_or_fallback(ctx: &AsyncCtx, cmd: ControlCommand) -> ControlReply {
+    match cmd {
+        ControlCommand::GetMedia {
+            native_msg_id,
+            element_id,
+        } => {
+            execute_get_media(
+                &ctx.store,
+                &ctx.bridge,
+                &ctx.media_cfg,
+                native_msg_id,
+                &element_id,
+            )
+            .await
+        }
+        ControlCommand::GetMediaByFile {
+            file_key,
+            out_format,
+        } => {
+            execute_get_media_by_file(
+                &ctx.store,
+                &ctx.bridge,
+                &ctx.media_cfg,
+                &file_key,
+                out_format.as_deref(),
+            )
+            .await
+        }
+        ControlCommand::UploadFile {
+            conversation,
+            path_or_url,
+            name,
+            ..
+        } => {
+            execute_upload_file(
+                &ctx.store,
+                &ctx.bridge,
+                &ctx.media_cfg,
+                conversation,
+                path_or_url,
+                name,
+            )
+            .await
+        }
+        other => execute_ext_command(ctx, other).await,
+    }
+}
+
+async fn execute_ext_command(ctx: &AsyncCtx, cmd: ControlCommand) -> ControlReply {
+    match cmd {
+        ControlCommand::MessageExt(a) => {
+            crate::ext_commands::execute_message_ext(&ctx.store, &ctx.bridge, &ctx.media_cfg, a)
+                .await
+        }
+        ControlCommand::Account(a) => {
+            crate::ext_commands::execute_account_action(&ctx.store, &ctx.bridge, &ctx.media_cfg, a)
+                .await
+        }
+        ControlCommand::GroupExt(a) => {
+            crate::ext_commands::execute_group_ext(&ctx.store, &ctx.bridge, &ctx.media_cfg, a).await
+        }
+        ControlCommand::File(a) => crate::ext_commands::execute_file_action(&ctx.bridge, a).await,
+        _ => err_reply(ErrorCode::Internal, "sync command routed to async path"),
+    }
+}
+
+fn send_reply(tx: oneshot::Sender<ControlReply>, reply: ControlReply) {
+    let _ = tx.send(reply);
+}
+
+fn get_single_message(rt: &EngineRuntime, onebot_id: i32) -> ControlReply {
+    match rt.store.messages().get_by_onebot_id(onebot_id) {
+        Ok(Some(msg)) => ControlReply::Ok(ControlData::Message(msg)),
+        Ok(None) => err_reply(ErrorCode::NotFound, "message not found"),
+        Err(e) => err_reply(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+fn enqueue_send_and_wait(
+    rt: &mut EngineRuntime,
+    conversation: ConversationId,
+    segments: Vec<OutSegment>,
+    temp_group_id: Option<u64>,
+    reply_tx: oneshot::Sender<ControlReply>,
+) {
+    match rt
+        .outbox
+        .enqueue(&rt.store, conversation, segments, temp_group_id, now_ms())
+    {
+        Ok(job) => {
+            rt.send_waiters.insert(job.job_id, reply_tx);
+            pump_outbox(rt);
+        }
+        Err(EngineError::OutboxFull(cap)) => {
+            send_reply(
+                reply_tx,
+                err_reply(ErrorCode::LimitExceeded, format!("outbox full ({cap})")),
+            );
+        }
+        Err(e) => send_reply(reply_tx, err_reply(ErrorCode::Internal, e.to_string())),
+    }
+}
+
+fn ack_single_alert(rt: &EngineRuntime, alert_id: u64) -> ControlReply {
+    match rt.store.alerts().ack(alert_id) {
+        Ok(true) => ControlReply::Ok(ControlData::Ack),
+        Ok(false) => err_reply(ErrorCode::NotFound, "alert not found"),
+        Err(e) => err_reply(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+async fn execute_recall(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    onebot_id: i32,
+) -> ControlReply {
+    let Ok(Some(msg)) = store.messages().get_by_onebot_id(onebot_id) else {
+        return err_reply(ErrorCode::NotFound, "message not found");
+    };
+    let Some(peer) = conversation_peer(store, bridge, msg.conversation).await else {
+        return err_reply(ErrorCode::NotReady, "peer uid unresolved");
+    };
+    call_bridge_ack(
+        bridge,
+        RpcCall::RecallMsg {
+            peer,
+            msg_ids: vec![msg.native_msg_id.to_string()],
+        },
+    )
+    .await
+}
+
+async fn execute_get_forward(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    res_id: &str,
+) -> ControlReply {
+    let Some(msg) = find_forward_message(store, res_id) else {
+        return err_reply(ErrorCode::NotFound, "forward message not found");
+    };
+    let Some(peer) = conversation_peer(store, bridge, msg.conversation).await else {
+        return err_reply(ErrorCode::NotReady, "peer uid unresolved");
+    };
+    let root = msg.native_msg_id.to_string();
+    match expand_forward_tree(bridge, &peer, &root, MAX_FORWARD_DEPTH).await {
+        Ok(nodes) => ControlReply::Ok(ControlData::ForwardMessages { nodes }),
+        Err(EngineError::ForwardDepthExceeded(d)) => err_reply(
+            ErrorCode::LimitExceeded,
+            format!("forward depth exceeded {d}"),
+        ),
+        Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
+    }
+}
+
+fn find_forward_message(store: &EngineStore, res_id: &str) -> Option<MessageView> {
+    if let Ok(ob_id) = res_id.parse::<i32>()
+        && let Ok(Some(msg)) = store.messages().get_by_onebot_id(ob_id)
+    {
+        return Some(msg);
+    }
+    store
+        .messages()
+        .get_by_forward_res_id(res_id)
+        .ok()
+        .flatten()
+}
+
+fn resolve_file_key(store: &EngineStore, file_key: &str) -> Option<(u64, String)> {
+    if let Some((msg_part, el_part)) = file_key.split_once(':')
+        && let Ok(native_id) = msg_part.parse::<u64>()
+    {
+        return Some((native_id, el_part.to_string()));
+    }
+    if let Ok(Some(hit)) = store.messages().lookup_media_by_name(file_key) {
+        return Some(hit);
+    }
+    let tail = file_key.rsplit('/').next().unwrap_or(file_key);
+    store.messages().lookup_media_by_name(tail).ok().flatten()
+}
+
+async fn execute_get_media_by_file(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    media_cfg: &MediaConfig,
+    file_key: &str,
+    out_format: Option<&str>,
+) -> ControlReply {
+    let Some((native_id, el_part)) = resolve_file_key(store, file_key) else {
+        return err_reply(ErrorCode::NotFound, "media file not found in message index");
+    };
+    let reply = execute_get_media(store, bridge, media_cfg, native_id, &el_part).await;
+    let Some(fmt) = out_format else {
+        return reply;
+    };
+    let ControlReply::Ok(ControlData::Media(mut media)) = reply else {
+        return reply;
+    };
+    let out_dir = match crate::media::ensure_cache_root(media_cfg) {
+        Ok(dir) => dir,
+        Err(e) => return err_reply(ErrorCode::NotReady, e.to_string()),
+    };
+    match crate::transcode::decode_audio_to_format(
+        std::path::Path::new(&media.local_path),
+        fmt,
+        &out_dir,
+    )
+    .await
+    {
+        Ok(converted) => {
+            media.local_path = converted.to_string_lossy().into_owned();
+            ControlReply::Ok(ControlData::Media(media))
+        }
+        Err(EngineError::NotReady(m)) => err_reply(ErrorCode::NotReady, m),
+        Err(e) => err_reply(ErrorCode::InvalidArgument, e.to_string()),
+    }
+}
+
+async fn execute_upload_file(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    media_cfg: &MediaConfig,
+    conversation: ConversationId,
+    path_or_url: String,
+    name: String,
+) -> ControlReply {
+    let segs = vec![OutSegment::File {
+        path: path_or_url,
+        name: Some(name),
+    }];
+    let prepared = match prepare_outbound_segments(&segs, media_cfg).await {
+        Ok(p) => p,
+        Err(EngineError::MediaTooLarge(sz)) => {
+            return err_reply(ErrorCode::LimitExceeded, format!("file too large ({sz})"));
+        }
+        Err(e) => return err_reply(ErrorCode::InvalidArgument, e.to_string()),
+    };
+    let Some(peer) = conversation_peer(store, bridge, conversation).await else {
+        return err_reply(ErrorCode::NotReady, "target peer unresolved");
+    };
+    let elements = encode_out_elements(
+        &prepared.segments,
+        None,
+        &HashMap::new(),
+        &prepared.image_meta,
+        &prepared.video_meta,
+    );
+    call_bridge_ack(bridge, RpcCall::SendMsg { peer, elements }).await
+}
+
+async fn execute_get_media(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    media_cfg: &MediaConfig,
+    native_msg_id: u64,
+    element_id: &str,
+) -> ControlReply {
+    let Ok(Some(ob_id)) = store.messages().onebot_id_for_native(native_msg_id) else {
+        return err_reply(ErrorCode::NotFound, "message not found");
+    };
+    let Ok(Some(msg)) = store.messages().get_by_onebot_id(ob_id) else {
+        return err_reply(ErrorCode::NotFound, "message not found");
+    };
+    match fetch_media(store, bridge, media_cfg, &msg, element_id).await {
+        Ok(media) => ControlReply::Ok(ControlData::Media(media)),
+        Err(EngineError::MediaTooLarge(sz)) => err_reply(
+            ErrorCode::LimitExceeded,
+            format!("media exceeds size limit ({sz})"),
+        ),
+        Err(EngineError::NotFound(m)) => err_reply(ErrorCode::NotFound, m),
+        Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
+    }
+}
+
+async fn execute_send_forward(
+    ctx: &AsyncCtx,
+    conversation: ConversationId,
+    nodes: &[ForwardNode],
+) -> ControlReply {
+    if nodes.is_empty() {
+        return err_reply(ErrorCode::InvalidArgument, "forward node list is empty");
+    }
+    if nodes.len() > MAX_CUSTOM_FORWARD_NODES {
+        return err_reply(
+            ErrorCode::LimitExceeded,
+            format!("too many forward nodes ({})", nodes.len()),
+        );
+    }
+    let Some(uid) = ctx.self_uid.clone() else {
+        return err_reply(ErrorCode::NotReady, "self uid unavailable");
+    };
+    let Some(dst) = conversation_peer(&ctx.store, &ctx.bridge, conversation).await else {
+        return err_reply(ErrorCode::NotReady, "target peer unresolved");
+    };
+    let self_peer = Peer {
+        chat_type: ChatType::C2c,
+        peer_uid: uid,
+        guild_id: String::new(),
+    };
+    let res = send_custom_forward(
+        &ctx.store,
+        &ctx.bridge,
+        &ctx.media_cfg,
+        &self_peer,
+        &dst,
+        nodes,
+    )
+    .await;
+    finish_send_forward(ctx, res).await
+}
+
+async fn finish_send_forward(
+    ctx: &AsyncCtx,
+    res: Result<Option<Value>, EngineError>,
+) -> ControlReply {
+    match res {
+        Ok(raw) => {
+            let onebot_id = match raw {
+                Some(ref val) => {
+                    persist_raw_message(&ctx.store, &ctx.bridge, &ctx.event_tx, val, ctx.self_uin)
+                        .await
+                        .map(|v| v.onebot_id)
+                }
+                None => None,
+            };
+            ControlReply::Ok(ControlData::Sent {
+                job_id: 0,
+                onebot_id,
+            })
+        }
+        Err(EngineError::ForwardNodesExceeded(n)) => err_reply(
+            ErrorCode::LimitExceeded,
+            format!("too many forward nodes ({n})"),
+        ),
+        Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
+    }
+}
+
+async fn execute_group_admin(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    action: GroupAdminAction,
+) -> ControlReply {
+    let (name, params) = match encode_admin_rpc(store, bridge, action).await {
+        Ok(pair) => pair,
+        Err(reply) => return reply,
+    };
+    call_bridge_ack(
+        bridge,
+        RpcCall::GroupAdmin {
+            action: name.into(),
+            params,
+        },
+    )
+    .await
+}
+
+async fn encode_admin_rpc(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    action: GroupAdminAction,
+) -> Result<(&'static str, Value), ControlReply> {
+    if let Some(pair) = try_encode_stateless_admin(&action) {
+        return Ok(pair);
+    }
+    match action {
+        GroupAdminAction::Ban {
+            group_id,
+            user_id,
+            duration_sec,
+        } => {
+            let uid = require_uid(store, bridge, user_id).await?;
+            Ok(admin_ban_payload(group_id, uid, duration_sec))
+        }
+        GroupAdminAction::Kick {
+            group_id,
+            user_id,
+            reject_add_request,
+        } => {
+            let uid = require_uid(store, bridge, user_id).await?;
+            Ok(admin_kick_payload(group_id, uid, reject_add_request))
+        }
+        GroupAdminAction::SetCard {
+            group_id,
+            user_id,
+            card,
+        } => {
+            let uid = require_uid(store, bridge, user_id).await?;
+            Ok((
+                "set_card",
+                serde_json::json!({ "group_id": group_id, "uid": uid, "card": card }),
+            ))
+        }
+        GroupAdminAction::SetName { .. }
+        | GroupAdminAction::ApproveGroupAdd { .. }
+        | GroupAdminAction::ApproveFriendAdd { .. } => Err(err_reply(
+            ErrorCode::Internal,
+            "stateless admin action already handled",
+        )),
+    }
+}
+
+fn try_encode_stateless_admin(action: &GroupAdminAction) -> Option<(&'static str, Value)> {
+    let pair = match action {
+        GroupAdminAction::SetName {
+            group_id,
+            group_name,
+        } => (
+            "set_name",
+            serde_json::json!({ "group_id": group_id, "group_name": group_name }),
+        ),
+        GroupAdminAction::ApproveGroupAdd {
+            flag,
+            sub_type,
+            approve,
+            reason,
+        } => (
+            "approve_group_add",
+            serde_json::json!({ "flag": flag, "sub_type": sub_type, "approve": approve, "reason": reason }),
+        ),
+        GroupAdminAction::ApproveFriendAdd {
+            flag,
+            approve,
+            remark,
+        } => (
+            "approve_friend_add",
+            serde_json::json!({ "flag": flag, "approve": approve, "remark": remark }),
+        ),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+fn admin_ban_payload(group_id: u64, uid: String, duration_sec: u32) -> (&'static str, Value) {
+    (
+        "ban",
+        serde_json::json!({ "group_id": group_id, "uid": uid, "duration_sec": duration_sec }),
+    )
+}
+
+fn admin_kick_payload(
+    group_id: u64,
+    uid: String,
+    reject_add_request: bool,
+) -> (&'static str, Value) {
+    (
+        "kick",
+        serde_json::json!({ "group_id": group_id, "uid": uid, "reject_add_request": reject_add_request }),
+    )
+}
+
+async fn require_uid(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    user_id: u64,
+) -> Result<String, ControlReply> {
+    resolve_uin_to_uid(store, bridge, user_id)
+        .await
+        .ok_or_else(|| err_reply(ErrorCode::NotFound, "member uid unresolved"))
+}
+
+async fn fetch_login_list(bridge: &BridgeHandle) -> ControlReply {
+    match bridge.call(RpcCall::GetLoginList, RPC_TIMEOUT).await {
+        Ok(val) => {
+            let items = val
+                .get("LocalLoginInfoList")
+                .and_then(Value::as_array)
+                .or_else(|| val.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let accounts = items
+                .into_iter()
+                .filter_map(|v| {
+                    let uin = v.get("uin").and_then(Value::as_str)?.to_string();
+                    Some(LoginAccount {
+                        uin,
+                        nickname: v
+                            .get("nickName")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .into(),
+                        quick_login: v
+                            .get("isQuickLogin")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                })
+                .collect();
+            ControlReply::Ok(ControlData::LoginList { accounts })
+        }
+        Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
+    }
+}
+
+async fn fetch_friends(bridge: &BridgeHandle) -> ControlReply {
+    match bridge.call(RpcCall::GetFriends, RPC_TIMEOUT).await {
+        Ok(val) => {
+            let friends = parse_friends_list(&val);
+            ControlReply::Ok(ControlData::Friends { friends })
+        }
+        Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
+    }
+}
+
+fn parse_friends_list(val: &Value) -> Vec<FriendInfo> {
+    let items = val
+        .get("buddyList")
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    items
+        .iter()
+        .filter_map(|v| {
+            let uin = parse_json_u64(v.get("uin")?)?;
+            Some(FriendInfo {
+                uin,
+                uid: v
+                    .get("uid")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                nickname: v
+                    .get("nick")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                remark: v
+                    .get("remark")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+            })
+        })
+        .collect()
+}
+
+async fn fetch_groups(bridge: &BridgeHandle) -> ControlReply {
+    match bridge.call(RpcCall::GetGroups, RPC_TIMEOUT).await {
+        Ok(val) => {
+            let items = val.as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let groups = items
+                .iter()
+                .filter_map(|v| {
+                    let group_id = parse_json_u64(v.get("groupCode")?)?;
+                    Some(GroupInfo {
+                        group_id,
+                        group_name: v
+                            .get("groupName")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .into(),
+                        member_count: v.get("memberCount").and_then(Value::as_u64).unwrap_or(0)
+                            as u32,
+                        max_member_count: v.get("maxMember").and_then(Value::as_u64).unwrap_or(0)
+                            as u32,
+                    })
+                })
+                .collect();
+            ControlReply::Ok(ControlData::Groups { groups })
+        }
+        Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
+    }
+}
+
+async fn fetch_group_members(bridge: &BridgeHandle, group_id: u64) -> ControlReply {
+    let call = RpcCall::GetGroupMembers {
+        group_code: group_id.to_string(),
+    };
+    match bridge.call(call, RPC_TIMEOUT).await {
+        Ok(val) => {
+            let members = parse_group_members(&val, group_id);
+            ControlReply::Ok(ControlData::GroupMembers { members })
+        }
+        Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
+    }
+}
+
+fn parse_group_members(val: &Value, group_id: u64) -> Vec<GroupMemberInfo> {
+    let obj = val
+        .get("result")
+        .and_then(|r| r.get("infos"))
+        .unwrap_or(val);
+    let Some(map) = obj.as_object() else {
+        return Vec::new();
+    };
+    map.values()
+        .filter_map(|v| {
+            let uin = parse_json_u64(v.get("uin")?)?;
+            Some(GroupMemberInfo {
+                group_id,
+                uin,
+                uid: v
+                    .get("uid")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                nickname: v
+                    .get("nick")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                card: v
+                    .get("cardName")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                role: match v.get("role").and_then(Value::as_u64).unwrap_or(2) {
+                    4 => "owner".into(),
+                    3 => "admin".into(),
+                    _ => "member".into(),
+                },
+            })
+        })
+        .collect()
+}
+
+fn parse_json_u64(val: &Value) -> Option<u64> {
+    val.as_u64()
+        .or_else(|| val.as_str().and_then(|s| s.parse::<u64>().ok()))
+        .filter(|&u| u > 0)
+}
+
+fn pump_outbox(rt: &mut EngineRuntime) {
+    let ts = now_ms();
+    let send_timeout = rt.outbox.send_timeout();
+    while let Ok(Some(job)) = rt.outbox.pop_ready(&rt.store, ts) {
+        let store = Arc::clone(&rt.store);
+        let bridge = rt.bridge.clone();
+        let event_tx = rt.event_tx.clone();
+        let media_cfg = rt.media_config.clone();
+        let done_tx = rt.send_done_tx.clone();
+        let self_uin = rt.login.uin;
+        tokio::spawn(async move {
+            let outcome = execute_outbox_job(
+                &store,
+                &bridge,
+                &event_tx,
+                &media_cfg,
+                self_uin,
+                send_timeout,
+                job,
+            )
+            .await;
+            let _ = done_tx.send(outcome).await;
+        });
+    }
+}
+
+async fn execute_outbox_job(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    event_tx: &broadcast::Sender<ControlEvent>,
+    media_cfg: &MediaConfig,
+    self_uin: Option<u64>,
+    send_timeout: Duration,
+    job: QueuedSend,
+) -> SendOutcome {
+    let result = send_outbox_payload(
+        store,
+        bridge,
+        event_tx,
+        media_cfg,
+        self_uin,
+        send_timeout,
+        &job,
+    )
+    .await;
+    SendOutcome {
+        conversation: job.conversation,
+        job_id: job.job_id,
+        result,
+    }
+}
+
+async fn send_outbox_payload(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    event_tx: &broadcast::Sender<ControlEvent>,
+    media_cfg: &MediaConfig,
+    self_uin: Option<u64>,
+    send_timeout: Duration,
+    job: &QueuedSend,
+) -> Result<(Option<u64>, Option<i32>), String> {
+    let prepared = prepare_outbound_segments(&job.segments, media_cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(mut peer) = conversation_peer(store, bridge, job.conversation).await else {
+        return Err("peer uid unresolved".into());
+    };
+    if let (ConversationId::Private { .. }, Some(gid)) = (job.conversation, job.temp_group_id) {
+        peer.chat_type = ChatType::Temp;
+        peer.guild_id = gid.to_string();
+    }
+    let (reply_native, uid_map) = prepare_send_refs(store, bridge, &prepared.segments).await;
+    let elements = encode_out_elements(
+        &prepared.segments,
+        reply_native,
+        &uid_map,
+        &prepared.image_meta,
+        &prepared.video_meta,
+    );
+    let data = bridge
+        .call(RpcCall::SendMsg { peer, elements }, send_timeout)
+        .await
+        .map_err(|e| e.to_string())?;
+    prepared.cleanup();
+    let (native_id, raw) = validate_send_reply(&data)?;
+    let onebot_id = match raw {
+        Some(ref val) => persist_raw_message(store, bridge, event_tx, val, self_uin)
+            .await
+            .map(|v| v.onebot_id),
+        None => native_id.and_then(|n| store.messages().onebot_id_for_native(n).ok().flatten()),
+    };
+    Ok((native_id, onebot_id))
+}
+
+fn validate_send_reply(data: &Value) -> Result<(Option<u64>, Option<Value>), String> {
+    let status = data.get("sendStatus").and_then(Value::as_i64).unwrap_or(-1);
+    if status != 2 {
+        return Err(format!("host did not confirm send (status={status})"));
+    }
+    let native_id = data
+        .get("msgId")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<u64>().ok());
+    Ok((native_id, data.get("raw").cloned()))
+}
+
+fn finish_outbox_send(rt: &mut EngineRuntime, outcome: SendOutcome) {
+    let ts = now_ms();
+    let reply = match outcome.result {
+        Ok((native_id, onebot_id)) => {
+            let _ = rt.outbox.mark_sent(
+                &rt.store,
+                outcome.conversation,
+                outcome.job_id,
+                native_id,
+                onebot_id,
+                ts,
+            );
+            ControlReply::Ok(ControlData::Sent {
+                job_id: outcome.job_id,
+                onebot_id,
+            })
+        }
+        Err(err) => {
+            let _ = rt.outbox.mark_failed(
+                &rt.store,
+                outcome.conversation,
+                outcome.job_id,
+                err.clone(),
+                ts,
+            );
+            err_reply(ErrorCode::BridgeFailed, err)
+        }
+    };
+    if let Some(waiter) = rt.send_waiters.remove(&outcome.job_id) {
+        send_reply(waiter, reply);
+    }
+    pump_outbox(rt);
+}
+
+async fn prepare_send_refs(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    segments: &[OutSegment],
+) -> (Option<u64>, HashMap<u64, String>) {
+    let mut reply_native = None;
+    let mut uid_map = HashMap::new();
+    for seg in segments {
+        match seg {
+            OutSegment::Reply { message_id } => {
+                if let Ok(Some(m)) = store.messages().get_by_onebot_id(*message_id) {
+                    reply_native = Some(m.native_msg_id);
+                }
+            }
+            OutSegment::At {
+                uin: Some(u),
+                all: false,
+            } => {
+                if let Some(uid) = resolve_uin_to_uid(store, bridge, *u).await {
+                    uid_map.insert(*u, uid);
+                }
+            }
+            _ => {}
+        }
+    }
+    (reply_native, uid_map)
+}
+
+async fn conversation_peer(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    conv: ConversationId,
+) -> Option<Peer> {
+    match conv {
+        ConversationId::Group { group_id } => Some(conv.to_peer(group_id.to_string())),
+        ConversationId::Private { uin } => {
+            let uid = resolve_uin_to_uid(store, bridge, uin).await?;
+            Some(conv.to_peer(uid))
+        }
+    }
+}
+
+async fn call_bridge_ack(bridge: &BridgeHandle, call: RpcCall) -> ControlReply {
+    match bridge.call(call, RPC_TIMEOUT).await {
+        Ok(_) => ControlReply::Ok(ControlData::Ack),
+        Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
+    }
+}
+
+fn build_status(rt: &EngineRuntime) -> EngineStatusView {
+    EngineStatusView {
+        bridge_connected: rt.login.connected,
+        session_ready: rt.login.session_ready,
+        self_uin: rt.login.uin,
+        self_uid: rt.login.uid.clone(),
+        message_count: rt.store.messages().count().unwrap_or(0),
+        pending_outbox: rt.outbox.pending_len(),
+        unacked_alerts: rt
+            .store
+            .alerts()
+            .list(AlertFilter::ActiveOnly)
+            .map(|a| a.len())
+            .unwrap_or(0),
+        dropped_unresolved: rt.dropped_unresolved,
+    }
+}
+
+fn broadcast_status(rt: &EngineRuntime) {
+    let _ = rt
+        .event_tx
+        .send(ControlEvent::StatusChanged(build_status(rt)));
+}
+
+fn map_store<T>(res: Result<T, EngineError>, f: impl FnOnce(T) -> ControlData) -> ControlReply {
+    match res {
+        Ok(val) => ControlReply::Ok(f(val)),
+        Err(e) => err_reply(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+fn err_reply(code: ErrorCode, msg: impl Into<String>) -> ControlReply {
+    ControlReply::Err {
+        code,
+        message: msg.into(),
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use bridge::{BridgeFrame, RpcReply};
+    use control::ControlClient;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn send_message_waits_for_confirmation_persists_once_and_returns_onebot_id() {
+        let base = std::env::temp_dir().join(format!("cym_run_send_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let opts = test_engine_options(&base);
+        let (bridge_sock, ctrl_sock) = (opts.bridge_sock.clone(), opts.control_sock.clone());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let eng = tokio::spawn(async move { run_engine(opts, stop_rx).await });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let mock = tokio::spawn(serve_mock_send_bridge(bridge_sock));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let client = ControlClient::new(&ctrl_sock);
+        let mut events = client.subscribe_events(None).await.expect("subscribe");
+        let ob_id = send_hello_and_assert_persisted(&client).await;
+        let first = tokio::time::timeout(Duration::from_secs(1), events.next_event())
+            .await
+            .expect("first")
+            .expect("ok");
+        assert!(matches!(first, Some(ControlEvent::Message(m)) if m.onebot_id == ob_id));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), events.next_event())
+                .await
+                .is_err()
+        );
+
+        let _ = stop_tx.send(true);
+        mock.abort();
+        let _ = eng.await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    async fn send_hello_and_assert_persisted(client: &ControlClient) -> i32 {
+        let sent = client
+            .request(ControlCommand::SendMessage {
+                conversation: ConversationId::Group { group_id: 900 },
+                segments: vec![OutSegment::Text {
+                    text: "hello".into(),
+                }],
+                temp_group_id: None,
+            })
+            .await
+            .expect("send");
+        let ControlData::Sent {
+            onebot_id: Some(ob_id),
+            ..
+        } = sent
+        else {
+            panic!("expected confirmed onebot_id");
+        };
+        let ControlData::Message(view) = client
+            .request(ControlCommand::GetMessage { onebot_id: ob_id })
+            .await
+            .expect("get_msg")
+        else {
+            panic!("expected Message");
+        };
+        assert_eq!((view.native_msg_id, view.sender_uin), (777001, Some(10001)));
+        ob_id
+    }
+
+    fn test_engine_options(base: &std::path::Path) -> EngineOptions {
+        EngineOptions {
+            db_path: base.join("engine.redb"),
+            bridge_sock: base.join("bridge.sock"),
+            control_sock: base.join("control.sock"),
+            outbox_config: OutboxConfig::default(),
+            media_config: MediaConfig::default(),
+        }
+    }
+
+    fn mock_sent_raw() -> Value {
+        json!({
+            "msgId": "777001", "chatType": 2, "peerUid": "900",
+            "senderUid": "u_self", "senderUin": "10001", "sendNickName": "Bot",
+            "msgTime": "1760000000", "sendStatus": 2,
+            "elements": [{ "elementType": 1, "elementId": "e1", "textElement": { "content": "hello", "atType": 0 } }]
+        })
+    }
+
+    async fn serve_mock_send_bridge(sock: PathBuf) {
+        let (r, mut w) = UnixStream::connect(&sock)
+            .await
+            .expect("connect")
+            .into_split();
+        write_frame(
+            &mut w,
+            &BridgeFrame::Event(BridgeEvent::Hello { protocol: 1 }),
+        )
+        .await;
+        write_frame(
+            &mut w,
+            &BridgeFrame::Event(BridgeEvent::LoginReady {
+                uin: "10001".into(),
+                uid: "u_self".into(),
+            }),
+        )
+        .await;
+        let mut reader = BufReader::new(r);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let frame: BridgeFrame = serde_json::from_str(line.trim()).expect("frame");
+            line.clear();
+            let BridgeFrame::Call {
+                id,
+                call: RpcCall::SendMsg { .. },
+            } = frame
+            else {
+                continue;
+            };
+            let raw = mock_sent_raw();
+            write_frame(
+                &mut w,
+                &BridgeFrame::Event(BridgeEvent::MsgUpdate { raw: raw.clone() }),
+            )
+            .await;
+            let data = json!({ "msgId": "777001", "sendStatus": 2, "raw": raw });
+            write_frame(
+                &mut w,
+                &BridgeFrame::Reply {
+                    id,
+                    reply: RpcReply::Ok { data },
+                },
+            )
+            .await;
+        }
+    }
+
+    async fn write_frame(w: &mut tokio::net::unix::OwnedWriteHalf, frame: &BridgeFrame) {
+        let out = format!("{}\n", serde_json::to_string(frame).expect("json"));
+        w.write_all(out.as_bytes()).await.expect("write");
+    }
+}

@@ -1,0 +1,49 @@
+data_dir = "/var/lib/cymothoa"
+
+[loader]
+slot = "audit_register"
+dir = "/usr/lib/cymothoa/loaders"
+
+[host]
+display = ":99"
+home_dir = "/home/desktop"
+
+[outbox]
+min_interval_ms = 800
+max_queue_len = 128
+send_timeout_ms = 15000
+
+[media]
+max_file_bytes = 52428800
+
+[onebot]
+http_bind = "127.0.0.1:5700"
+ws_bind = "127.0.0.1:6700"
+# Set strong non-empty secrets before exposing beyond loopback.
+access_token = "replace-with-strong-token"
+post_secret = "replace-with-hmac-secret"
+heartbeat_interval_ms = 15000
+# Optional multi-adapter configuration (overrides legacy binds when present):
+# [[onebot.adapters]]
+# name = "http-main"
+# kind = "http_server"
+# host = "127.0.0.1"
+# port = 5700
+# token = "replace-with-strong-token"
+# format = "array"
+#
+# [[onebot.adapters]]
+# name = "rws-main"
+# kind = "ws_client"
+# url = "ws://127.0.0.1:8080/onebot/v11/ws"
+# token = "replace-with-strong-token"
+# role = "universal"
+# heartbeat_ms = 15000
+# reconnect_ms = 2000
+
+[webui]
+bind = "127.0.0.1:3000"
+password = "replace-with-strong-password"
+allowed_ips = ["127.0.0.1", "::1"]
+# Reverse proxies whose X-Forwarded-For is honoured, e.g. ["127.0.0.1"] behind a local Caddy.
+trusted_proxies = []

@@ -1,0 +1,17 @@
+[Unit]
+Description=Cymothoa Xvfb Display Server
+After=local-fs.target
+
+[Service]
+Type=simple
+User=desktop
+RuntimeDirectory=cymothoa-x11
+RuntimeDirectoryMode=0700
+ExecStartPre=/bin/sh -c 'xauth -q -f /run/cymothoa-x11/xauth add :99 . "$(od -An -N16 -tx1 /dev/urandom | tr -d "[:space:]")"'
+ExecStart=/usr/bin/Xvfb :99 -auth /run/cymothoa-x11/xauth -screen 0 1280x800x24 -nolisten tcp
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 30); do [ -S /tmp/.X11-unix/X99 ] && exit 0; sleep 0.2; done; exit 1'
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

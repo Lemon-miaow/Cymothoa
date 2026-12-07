@@ -1,0 +1,107 @@
+# Cymothoa OneBot v11 能力支持矩阵
+
+状态分档定义：
+- **已实机验证**：已通过离线/实机集成链路与自动化测试验证。
+- **官方 N-API 支持**：已按宿主官方 N-API 接口形态完成实现与单元测试，待实机账号联调复核。
+- **架构边界外不提供**：依赖私有发包或内存注入，明确返回 `retcode = 1501`。
+
+## 1. 传输协议与适配器
+
+| 能力 | 状态 | 说明 |
+| :--- | :--- | :--- |
+| HTTP API (`POST JSON`) | 已实机验证 | `POST /{action}` + Bearer / query 鉴权 |
+| HTTP API (`POST x-www-form-urlencoded`) | 已实机验证 | 自动转换布尔与整型常见字段 |
+| HTTP API (`GET query`) | 已实机验证 | 查询参数自动类型转换 |
+| 正向 WebSocket (`/` `/ws` `/api` `/event`) | 已实机验证 | `/api` 与 `/event` 严格角色隔离 |
+| 反向 WebSocket (`X-Self-ID` / `X-Client-Role`) | 已实机验证 | 支持 `Universal` / `API` / `Event` 与断线退避重连 |
+| HTTP POST 上报 (`X-Signature` HMAC-SHA1) | 已实机验证 | 按适配器独立配置 `post_secret` |
+| 多适配器热重载 (`[[onebot.adapters]]`) | 已实机验证 | 零重启宿主与 `engine`，原子写回 `config.toml` |
+| 消息格式 (`array` / `string` CQ 码) | 已实机验证 | 双向 CQ 解析 + `auto_escape` 兼容 |
+
+## 2. 消息段支持
+
+| 消息段 | 收 | 发 | 状态 | 说明 |
+| :--- | :---: | :---: | :--- | :--- |
+| `text` | 是 | 是 | 已实机验证 | 原生文本段与 CQ 编解码 |
+| `at` (`qq` / `all`) | 是 | 是 | 已实机验证 | 群成员 UIN 与全体成员 |
+| `reply` | 是 | 是 | 已实机验证 | 自动映射 `onebot_id` 与原生 `msgSeq` |
+| `image` (`summary` / `sub_type`) | 是 | 是 | 已实机验证 | 支持本地文件、`http(s)://`、`base64://` 与 `/media` 代理 |
+| `face` | 是 | 是 | 已实机验证 | 系统表情 `id` 双向映射（含 CQ 码） |
+| `mface` | 是 | 否 | 官方 N-API 支持 | 商城表情 `emoji_id` / `emoji_package_id` / `key` / `summary` |
+| `record` | 是 | 是 | 官方 N-API 支持 | 进程外 `ffmpeg` + SILK 转码与 magic 检测 |
+| `video` | 是 | 是 | 官方 N-API 支持 | 支持本地/URL 发送与 MP4 `mvhd` 时长探测 |
+| `file` | 是 | 是 | 官方 N-API 支持 | 文件接收与 `upload_private_file` / `upload_group_file` |
+| `forward` / `node` | 是 | 是 | 已实机验证 | 支持既有转发与 <=100 节点自定义合并转发（含事务回滚） |
+| `json` | 是 | 是 | 官方 N-API 支持 | 与合并转发卡片自动分流 |
+
+## 3. 事件上报支持
+
+| 事件 (`post_type` / `notice_type` / `request_type`) | 状态 | 说明 |
+| :--- | :--- | :--- |
+| `meta_event`: `lifecycle.connect` / `heartbeat` | 已实机验证 | 按适配器心跳周期独立触发 |
+| `message`: `private` (`friend` / `group`) / `group` (`normal`) | 已实机验证 | 附带 `card`、`role`、`message_seq`、`temp_source` |
+| `notice`: `group_recall` / `friend_recall` | 已实机验证 | 撤回事件同步更新本地状态 |
+| `notice`: `group_increase` / `group_decrease` / `group_admin` / `group_ban` / `group_card` / `group_upload` / `essence` | 官方 N-API 支持 | 经 `bridge.js` 群与文件监听转发 |
+| `notice`: `friend_add` / `notify` (`poke` / `input_status`) / `group_msg_emoji_like` | 官方 N-API 支持 | 覆盖戳一戳、输入状态、表情回应 |
+| `request`: `friend` / `group` (`add` / `invite`) | 官方 N-API 支持 | 生成 `flag` 供审批动作消费 |
+
+## 4. 动作支持矩阵
+
+### 4.1 基础消息与扩展消息
+
+| 动作 | 状态 | 说明 |
+| :--- | :--- | :--- |
+| `send_private_msg` / `send_group_msg` / `send_msg` | 已实机验证 | 兼容消息段数组、CQ 字符串与 `auto_escape` |
+| `delete_msg` / `get_msg` / `get_forward_msg` | 已实机验证 | 基于 `redb` 持久映射与原生拉取 |
+| `send_group_forward_msg` / `send_private_forward_msg` / `send_forward_msg` | 已实机验证 | 自定义节点上限 100 |
+| `get_group_msg_history` / `get_friend_msg_history` | 已实机验证 | 缺省 `message_seq` 走 `getAioFirstViewLatestMsgs`，带锚点走 `getMsgsBySeqAndCount` 并回填 `onebot_id` |
+| `mark_msg_as_read` / `mark_group_msg_as_read` / `mark_private_msg_as_read` | 已实机验证 | 调用 `setMsgRead` |
+| `set_msg_emoji_like` / `fetch_emoji_like` | 已实机验证 | 表情回应设置与拉取 |
+| `forward_friend_single_msg` / `forward_group_single_msg` | 已实机验证 | 单条消息转发（真实 `Map` 参数） |
+| `send_poke` / `group_poke` / `friend_poke` | 官方 N-API 支持 | 已对接 `sendNudge(Contact, i64, i64)`；当前宿主版本实测返回 `result = -2` |
+| `ocr_image` / `.ocr_image` | 已实机验证 | 经 `stage_single_file` 隔离校验后走 `rich_media.getScreenOCR` |
+| `set_input_status` | 官方 N-API 支持 | 调用 `sendShowInputStatusReq` |
+
+### 4.2 媒体与群文件系统
+
+| 动作 | 状态 | 说明 |
+| :--- | :--- | :--- |
+| `get_image` | 已实机验证 | 支持按真实 `file_name` / `md5` / `native_msg_id:element_id` 查询并返回 `/media` URL |
+| `get_record` / `get_file` | 官方 N-API 支持 | 返回本地缓存路径、鉴权 `/media` URL 与元数据（`get_record` 进程外 SILK 转码） |
+| `upload_private_file` / `upload_group_file` | 官方 N-API 支持 | 校验大小上限后上传 |
+| `get_group_file_system_info` / `get_group_root_files` / `get_group_files_by_folder` | 已实机验证 | 走 `getRichMediaService()` + `onGroupFileInfoUpdate`（实测拉取真实群文件列表与容量计数） |
+| `get_group_file_url` | 官方 N-API 支持 | 已对接 `getGroupFileInfo(2)`，当前宿主版本需结合下载回调链路进一步适配 |
+| `create_group_file_folder` / `delete_group_folder` / `rename_group_folder` | 官方 N-API 支持 | 群目录管理 |
+| `delete_group_file` / `move_group_file` / `rename_group_file` / `trans_group_file` | 官方 N-API 支持 | 群文件管理与转永久 |
+
+### 4.3 群管理、群资料、精华与公告
+
+| 动作 | 状态 | 说明 |
+| :--- | :--- | :--- |
+| `get_group_list` / `get_group_member_list` / `get_group_member_info` | 已实机验证 | 身份缓存 + 实时刷新 |
+| `set_group_ban` / `set_group_kick` / `set_group_card` / `set_group_name` / `set_group_add_request` | 已实机验证 | 基础群管与加群审批 |
+| `get_group_info` / `get_group_info_ex` | 已实机验证 | 合并 `getGroupDetailInfo` 与群列表摘要并规范化输出 |
+| `set_group_whole_ban` / `set_group_admin` / `set_group_leave` / `set_group_remark` | 官方 N-API 支持 | 扩展群权限与备注管理 |
+| `get_group_honor_info` / `get_group_at_all_remain` / `get_group_shut_list` / `get_group_system_msg` | 已实机验证 | 群荣誉、全员余量、禁言列表与单屏系统通知 |
+| `get_essence_msg_list` | 已实机验证 | 走 `group.fetchGroupEssenceListV2` 并规范化 |
+| `set_essence_msg` / `delete_essence_msg` | 官方 N-API 支持 | 走 `group.addGroupEssence` / `removeGroupEssence` |
+| `_get_group_notice` | 已实机验证 | 自动换取群服务 `p_skey` 并等待 `onGetGroupBulletinListResult` |
+| `_send_group_notice` / `_del_group_notice` | 官方 N-API 支持 | 群公告发布（配图经 `stage_single_file` 校验）与删除 |
+
+### 4.4 账号、好友与系统
+
+| 动作 | 状态 | 说明 |
+| :--- | :--- | :--- |
+| `get_login_info` / `get_status` / `get_version_info` / `can_send_image` / `can_send_record` | 已实机验证 | 基础元信息 |
+| `get_friend_list` / `get_friends_with_category` / `get_stranger_info` | 已实机验证 | 好友列表、分组与陌生人资料规范化输出 |
+| `set_friend_add_request` / `send_like` / `delete_friend` / `set_friend_remark` | 官方 N-API 支持 | 好友申请审批、点赞与维护 |
+| `get_cookies` / `get_csrf_token` / `get_credentials` / `get_online_clients` / `set_restart` | 已实机验证 | `tip_off.getPskey` + DJB `bkn`、`msg.getOnLineDev` 与 `engine` 优雅重启（宿主 PID 不变） |
+| `clean_cache` / `set_qq_profile` / `set_qq_avatar` | 官方 N-API 支持 | 媒体缓存清理、资料修改与受限头像上传 |
+
+### 4.5 架构边界外动作（显式拒绝 `retcode = 1501`）
+
+| 动作 | 状态 | 原因 |
+| :--- | :--- | :--- |
+| `send_packet` | 架构边界外不提供 | 原始底层发包超出官方 N-API 边界 |
+| `nc_get_packet_status` | 架构边界外不提供 | 私有发包通道状态查询 |
+| `get_rkey` | 架构边界外不提供 | 依赖非官方协议签名通道 |

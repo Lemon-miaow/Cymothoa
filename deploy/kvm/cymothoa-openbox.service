@@ -1,0 +1,16 @@
+[Unit]
+Description=Cymothoa Openbox Window Manager
+After=cymothoa-xvfb.service
+Requires=cymothoa-xvfb.service
+
+[Service]
+Type=simple
+User=desktop
+Environment=DISPLAY=:99
+Environment=XAUTHORITY=/run/cymothoa-x11/xauth
+ExecStart=/usr/bin/openbox
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+[package]
+name = "engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+bridge = { path = "../bridge" }
+control = { path = "../control" }
+futures-util.workspace = true
+libc.workspace = true
+redb.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

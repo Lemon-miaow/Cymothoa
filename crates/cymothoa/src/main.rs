@@ -1,0 +1,293 @@
+//! Single-binary entrypoint for supervisor, engine, selftest, and database tools.
+
+mod hooks;
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use control::{ControlClient, CymothoaConfig};
+use engine::{AlertFilter, EngineOptions, EngineStore, run_engine};
+use onebot::AdapterManager;
+use supervisor::{LogRing, SupervisorRuntime, run_supervisor};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use webui::{WebUiState, build_router as build_webui_router};
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        eprintln!("usage: cymothoa <supervisor|engine|db|selftest|bridge-probe> [args]");
+        return ExitCode::FAILURE;
+    };
+
+    match cmd {
+        "bridge-probe" => run_bridge_probe_cmd(args.get(1).cloned()).await,
+        "engine" => run_engine_cmd(&args[1..]).await,
+        "supervisor" => run_supervisor_cmd(&args[1..]).await,
+        "selftest" => run_selftest_cmd(&args[1..]).await,
+        "db" => run_db_cmd(&args[1..]),
+        other => {
+            eprintln!("unknown subcommand: {other}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_bridge_probe_cmd(sock_arg: Option<String>) -> ExitCode {
+    let Some(sock_path) = sock_arg else {
+        eprintln!("usage: cymothoa bridge-probe <sock-path>");
+        return ExitCode::FAILURE;
+    };
+    if let Err(err) = engine::run_bridge_probe(PathBuf::from(sock_path)).await {
+        eprintln!("bridge-probe error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+async fn run_engine_cmd(args: &[String]) -> ExitCode {
+    let cfg = match load_config_strict(flag_value(args, "--config").as_deref()) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut media_cfg = cfg.media.clone();
+    if media_cfg.cache_dir.is_none() {
+        media_cfg.cache_dir = Some(cfg.data_dir.join("media"));
+    }
+    let opts = EngineOptions {
+        db_path: flag_value(args, "--db").unwrap_or_else(|| cfg.data_dir.join("engine.redb")),
+        bridge_sock: flag_value(args, "--bridge-sock")
+            .unwrap_or_else(|| cfg.data_dir.join("bridge.sock")),
+        control_sock: flag_value(args, "--control-sock")
+            .unwrap_or_else(|| cfg.data_dir.join("control.sock")),
+        outbox_config: cfg.outbox,
+        media_config: media_cfg,
+    };
+    if let Some(parent) = opts.db_path.parent()
+        && let Err(err) = ensure_private_data_dir(parent)
+    {
+        eprintln!("data dir error: {err}");
+        return ExitCode::FAILURE;
+    }
+    for sock in [&opts.control_sock, &opts.bridge_sock] {
+        if let Some(parent) = sock.parent()
+            && let Err(err) = ensure_private_data_dir(parent)
+        {
+            eprintln!("socket dir error: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let rx = spawn_shutdown_watcher();
+    if let Err(err) = run_engine(opts, rx).await {
+        eprintln!("engine error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn load_supervisor_config(config_path: Option<&Path>) -> Result<CymothoaConfig, String> {
+    let config = load_config_strict(config_path)?;
+    config.validate_security()?;
+    ensure_private_data_dir(&config.data_dir)?;
+    Ok(config)
+}
+
+async fn run_supervisor_cmd(args: &[String]) -> ExitCode {
+    let config_path = flag_value(args, "--config");
+    let config = match load_supervisor_config(config_path.as_deref()) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Ok(self_bin) = std::env::current_exe() else {
+        eprintln!("failed to resolve current binary path");
+        return ExitCode::FAILURE;
+    };
+    let control_sock = config.data_dir.join("control.sock");
+    let logs = LogRing::new(500);
+    let shutdown = spawn_shutdown_watcher();
+    let (manager, tasks) = match bind_and_spawn_services(
+        &config,
+        config_path.as_deref(),
+        &control_sock,
+        logs.clone(),
+        &shutdown,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("bind error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let rt = SupervisorRuntime {
+        config,
+        config_path,
+        self_bin,
+        control_sock,
+        logs,
+    };
+    let res = run_supervisor(rt, shutdown).await;
+    manager.shutdown_all().await;
+    for t in tasks {
+        t.abort();
+    }
+    if let Err(err) = res {
+        eprintln!("supervisor error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+async fn bind_and_spawn_services(
+    cfg: &CymothoaConfig,
+    config_path: Option<&Path>,
+    control_sock: &Path,
+    logs: LogRing,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<(AdapterManager, Vec<tokio::task::JoinHandle<()>>), String> {
+    let client = ControlClient::new(control_sock);
+    let manager = AdapterManager::new(client.clone(), shutdown.clone());
+    manager.reload(cfg.onebot.effective_adapters()).await?;
+
+    let ui_l = TcpListener::bind(&cfg.webui.bind)
+        .await
+        .map_err(|e| format!("{}: {e}", cfg.webui.bind))?;
+    let net_admin = Arc::new(hooks::LiveNetworkAdmin::new(
+        manager.clone(),
+        cfg.clone(),
+        config_path.map(Path::to_path_buf),
+    ));
+    let action_runner = Arc::new(hooks::OneBotActionRunner::new(
+        client.clone(),
+        manager.clone(),
+    ));
+    let ui_state = WebUiState::with_runtime(client, Arc::new(cfg.clone()), logs)
+        .with_hooks(net_admin, action_runner);
+    let ui_handle = spawn_bound_server(ui_l, build_webui_router(ui_state), shutdown.clone());
+    Ok((manager, vec![ui_handle]))
+}
+
+fn spawn_bound_server(
+    listener: TcpListener,
+    router: axum::Router,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let svc = router.into_make_service_with_connect_info::<SocketAddr>();
+        let _ = axum::serve(listener, svc)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.changed().await;
+            })
+            .await;
+    })
+}
+
+fn spawn_shutdown_watcher() -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let ctrl_c = tokio::signal::ctrl_c();
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = async {
+                if let Some(s) = sigterm.as_mut() {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+        let _ = tx.send(true);
+    });
+    rx
+}
+
+async fn run_selftest_cmd(args: &[String]) -> ExitCode {
+    let sock = flag_value(args, "--control-sock")
+        .unwrap_or_else(|| PathBuf::from("/tmp/cym_control.sock"));
+    let target_group = flag_value(args, "--target-group")
+        .and_then(|p| p.to_str().and_then(|s| s.parse::<u64>().ok()));
+    let opts = selftest::SelftestOptions {
+        control_sock: sock,
+        target_group,
+    };
+    match selftest::run_suite_with_options(&opts).await {
+        Ok(report) => {
+            println!("selftest passed: {} checks", report.passed.len());
+            for name in report.passed {
+                println!("  [PASS] {name}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("selftest failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_db_cmd(args: &[String]) -> ExitCode {
+    if args.first().map(String::as_str) != Some("dump") {
+        eprintln!("usage: cymothoa db dump <db-path>");
+        return ExitCode::FAILURE;
+    }
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: cymothoa db dump <db-path>");
+        return ExitCode::FAILURE;
+    };
+    let Ok(store) = EngineStore::open(&PathBuf::from(path)) else {
+        eprintln!("failed to open database: {path}");
+        return ExitCode::FAILURE;
+    };
+    let count = store.messages().count().unwrap_or(0);
+    let outbox = store.outbox().list(20).unwrap_or_default();
+    let alerts = store
+        .alerts()
+        .list(AlertFilter::IncludeAcked)
+        .unwrap_or_default();
+    println!(
+        "messages={count} outbox={} alerts={}",
+        outbox.len(),
+        alerts.len()
+    );
+    ExitCode::SUCCESS
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<PathBuf> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| PathBuf::from(&w[1]))
+}
+
+fn ensure_private_data_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if dir != Path::new("/tmp") && dir != Path::new("/var/tmp") {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn load_config_strict(path: Option<&Path>) -> Result<CymothoaConfig, String> {
+    let Some(p) = path else {
+        return Ok(CymothoaConfig::default());
+    };
+    let raw = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    toml::from_str(&raw).map_err(|e| format!("{}: {e}", p.display()))
+}

@@ -1,0 +1,17 @@
+[Unit]
+Description=Cymothoa Supervisor Service
+After=network-online.target cymothoa-xvfb.service cymothoa-openbox.service
+Requires=cymothoa-xvfb.service cymothoa-openbox.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=desktop
+Environment=DISPLAY=:99
+Environment=XAUTHORITY=/run/cymothoa-x11/xauth
+ExecStart=/usr/local/bin/cymothoa supervisor --config /etc/cymothoa/config.toml
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

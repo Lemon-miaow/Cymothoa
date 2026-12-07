@@ -1,0 +1,936 @@
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use control::{
+    AlertSeverity, AlertView, ConversationId, ConversationRecord, MediaView, MessageOrder,
+    MessageSegment, MessageView, OutSegment, OutboxStatus, OutboxView,
+};
+use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
+use serde::{Deserialize, Serialize};
+
+use crate::error::EngineError;
+use crate::outbox::QueuedSend;
+
+const MESSAGES: TableDefinition<(&str, i64, u64), &[u8]> = TableDefinition::new("messages");
+const MSG_BY_NATIVE: TableDefinition<u64, &[u8]> = TableDefinition::new("msg_by_native");
+const ONEBOT_IDS: TableDefinition<i32, u64> = TableDefinition::new("onebot_ids");
+const NATIVE_BY_ONEBOT: TableDefinition<u64, i32> = TableDefinition::new("native_by_onebot");
+const FORWARD_INDEX: TableDefinition<&str, u64> = TableDefinition::new("forward_index");
+const CONVERSATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("conversations");
+const UID_TO_UIN: TableDefinition<&str, u64> = TableDefinition::new("uid_to_uin");
+const UIN_TO_UID: TableDefinition<u64, &str> = TableDefinition::new("uin_to_uid");
+const OUTBOX: TableDefinition<u64, &[u8]> = TableDefinition::new("outbox");
+const MEDIA: TableDefinition<&str, &[u8]> = TableDefinition::new("media");
+const MEDIA_BY_NAME: TableDefinition<&str, &[u8]> = TableDefinition::new("media_by_name");
+const ALERTS: TableDefinition<u64, &[u8]> = TableDefinition::new("alerts");
+const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+
+const META_NEXT_ONEBOT_ID: &str = "next_onebot_id";
+const META_NEXT_JOB_ID: &str = "next_job_id";
+const META_NEXT_ALERT_ID: &str = "next_alert_id";
+
+#[derive(Debug, Clone)]
+pub struct NewMessage {
+    pub native_msg_id: u64,
+    pub conversation: ConversationId,
+    pub peer_uid: String,
+    pub sender_uin: Option<u64>,
+    pub sender_uid: String,
+    pub sender_name: String,
+    pub sender_card: Option<String>,
+    pub sender_role: Option<String>,
+    pub msg_seq: Option<u64>,
+    pub temp_group_id: Option<u64>,
+    pub msg_time_ms: i64,
+    pub segments: Vec<MessageSegment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NativeIndex {
+    conv_key: String,
+    msg_time_ms: i64,
+    onebot_id: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MediaPointer {
+    native_msg_id: u64,
+    element_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredOutbox {
+    view: OutboxView,
+    #[serde(default)]
+    segments: Vec<OutSegment>,
+    #[serde(default)]
+    temp_group_id: Option<u64>,
+}
+
+/// Persistent single-file redb store owned by the engine process.
+pub struct EngineStore {
+    db: Database,
+}
+
+impl EngineStore {
+    pub fn open(path: &Path) -> Result<Self, EngineError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let db = Database::create(path)?;
+        std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
+        init_tables(&db)?;
+        Ok(Self { db })
+    }
+
+    pub fn messages(&self) -> MessageRepo<'_> {
+        MessageRepo { db: &self.db }
+    }
+
+    pub fn identities(&self) -> IdentityRepo<'_> {
+        IdentityRepo { db: &self.db }
+    }
+
+    pub fn outbox(&self) -> OutboxRepo<'_> {
+        OutboxRepo { db: &self.db }
+    }
+
+    pub fn media(&self) -> MediaRepo<'_> {
+        MediaRepo { db: &self.db }
+    }
+
+    pub fn alerts(&self) -> AlertRepo<'_> {
+        AlertRepo { db: &self.db }
+    }
+}
+
+pub struct MessageRepo<'a> {
+    db: &'a Database,
+}
+
+impl MessageRepo<'_> {
+    pub fn save(&self, msg: &NewMessage) -> Result<MessageView, EngineError> {
+        let (view, _) = self.save_if_new(msg)?;
+        Ok(view)
+    }
+
+    /// Saves a message idempotently and reports whether a new row was inserted.
+    pub fn save_if_new(&self, msg: &NewMessage) -> Result<(MessageView, bool), EngineError> {
+        let tx = self.db.begin_write()?;
+        let res = insert_message_tx(&tx, msg)?;
+        tx.commit()?;
+        Ok(res)
+    }
+
+    pub fn mark_recalled(&self, native_msg_id: u64) -> Result<Option<MessageView>, EngineError> {
+        let tx = self.db.begin_write()?;
+        let updated = mark_recalled_tx(&tx, native_msg_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn get_by_onebot_id(&self, onebot_id: i32) -> Result<Option<MessageView>, EngineError> {
+        let rx = self.db.begin_read()?;
+        let ob_ids = rx.open_table(ONEBOT_IDS)?;
+        let Some(native) = ob_ids.get(onebot_id)? else {
+            return Ok(None);
+        };
+        read_message_by_native(&rx, native.value())
+    }
+
+    pub fn get_by_forward_res_id(&self, res_id: &str) -> Result<Option<MessageView>, EngineError> {
+        let rx = self.db.begin_read()?;
+        let fwd = rx.open_table(FORWARD_INDEX)?;
+        let Some(native) = fwd.get(res_id)? else {
+            return Ok(None);
+        };
+        read_message_by_native(&rx, native.value())
+    }
+
+    pub fn onebot_id_for_native(&self, native_msg_id: u64) -> Result<Option<i32>, EngineError> {
+        let rx = self.db.begin_read()?;
+        let tbl = rx.open_table(NATIVE_BY_ONEBOT)?;
+        Ok(tbl.get(native_msg_id)?.map(|v| v.value()))
+    }
+
+    pub fn lookup_media_by_name(&self, name: &str) -> Result<Option<(u64, String)>, EngineError> {
+        let rx = self.db.begin_read()?;
+        let tbl = rx.open_table(MEDIA_BY_NAME)?;
+        let Some(raw) = tbl.get(name)? else {
+            return Ok(None);
+        };
+        let ptr: MediaPointer = serde_json::from_slice(raw.value())?;
+        Ok(Some((ptr.native_msg_id, ptr.element_id)))
+    }
+
+    pub fn list(
+        &self,
+        conversation: Option<ConversationId>,
+        after_onebot_id: Option<i32>,
+        before_onebot_id: Option<i32>,
+        order: MessageOrder,
+        limit: usize,
+    ) -> Result<Vec<MessageView>, EngineError> {
+        let rx = self.db.begin_read()?;
+        let ob_ids = rx.open_table(ONEBOT_IDS)?;
+        match order {
+            MessageOrder::Forward => {
+                list_forward(&rx, &ob_ids, conversation, after_onebot_id, limit)
+            }
+            MessageOrder::Recent => {
+                list_recent(&rx, &ob_ids, conversation, before_onebot_id, limit)
+            }
+        }
+    }
+
+    pub fn count(&self) -> Result<u64, EngineError> {
+        let rx = self.db.begin_read()?;
+        let tbl = rx.open_table(ONEBOT_IDS)?;
+        Ok(tbl.len()?)
+    }
+}
+
+pub struct IdentityRepo<'a> {
+    db: &'a Database,
+}
+
+impl IdentityRepo<'_> {
+    pub fn lookup_uin(&self, uid: &str) -> Result<Option<u64>, EngineError> {
+        let rx = self.db.begin_read()?;
+        let tbl = rx.open_table(UID_TO_UIN)?;
+        Ok(tbl.get(uid)?.map(|v| v.value()))
+    }
+
+    pub fn lookup_uid(&self, uin: u64) -> Result<Option<String>, EngineError> {
+        let rx = self.db.begin_read()?;
+        let tbl = rx.open_table(UIN_TO_UID)?;
+        Ok(tbl.get(uin)?.map(|v| v.value().to_string()))
+    }
+
+    pub fn put(&self, pairs: &[(String, u64)]) -> Result<(), EngineError> {
+        let tx = self.db.begin_write()?;
+        put_identities_tx(&tx, pairs)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+pub struct OutboxRepo<'a> {
+    db: &'a Database,
+}
+
+impl OutboxRepo<'_> {
+    pub fn create(
+        &self,
+        conversation: ConversationId,
+        segments: &[OutSegment],
+        temp_group_id: Option<u64>,
+        now_ms: i64,
+    ) -> Result<OutboxView, EngineError> {
+        let tx = self.db.begin_write()?;
+        let record = create_outbox_tx(&tx, conversation, segments, temp_group_id, now_ms)?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    pub fn update_status(
+        &self,
+        job_id: u64,
+        status: OutboxStatus,
+        now_ms: i64,
+        native_msg_id: Option<u64>,
+        onebot_id: Option<i32>,
+        error: Option<String>,
+    ) -> Result<(), EngineError> {
+        let tx = self.db.begin_write()?;
+        update_outbox_tx(&tx, job_id, status, now_ms, native_msg_id, onebot_id, error)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Marks in-flight Sending jobs Unknown and returns persisted Queued jobs for replay.
+    pub fn recover_on_start(&self, now_ms: i64) -> Result<(usize, Vec<QueuedSend>), EngineError> {
+        let tx = self.db.begin_write()?;
+        let result = recover_outbox_tx(&tx, now_ms)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn list(&self, limit: usize) -> Result<Vec<OutboxView>, EngineError> {
+        let rx = self.db.begin_read()?;
+        let outbox = rx.open_table(OUTBOX)?;
+        let mut out = Vec::new();
+        for entry in outbox.iter()?.rev() {
+            let (_, v) = entry?;
+            let stored: StoredOutbox = serde_json::from_slice(v.value())?;
+            out.push(stored.view);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub struct MediaRepo<'a> {
+    db: &'a Database,
+}
+
+impl MediaRepo<'_> {
+    pub fn save(&self, media: &MediaView) -> Result<(), EngineError> {
+        let key = format!("{}:{}", media.native_msg_id, media.element_id);
+        let bytes = serde_json::to_vec(media)?;
+        let tx = self.db.begin_write()?;
+        tx.open_table(MEDIA)?
+            .insert(key.as_str(), bytes.as_slice())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get(
+        &self,
+        native_msg_id: u64,
+        element_id: &str,
+    ) -> Result<Option<MediaView>, EngineError> {
+        let key = format!("{native_msg_id}:{element_id}");
+        let rx = self.db.begin_read()?;
+        let tbl = rx.open_table(MEDIA)?;
+        match tbl.get(key.as_str())? {
+            Some(raw) => Ok(Some(serde_json::from_slice(raw.value())?)),
+            None => Ok(None),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertFilter {
+    ActiveOnly,
+    IncludeAcked,
+}
+
+pub struct AlertRepo<'a> {
+    db: &'a Database,
+}
+
+impl AlertRepo<'_> {
+    pub fn raise(
+        &self,
+        key: &str,
+        severity: AlertSeverity,
+        message: &str,
+        now_ms: i64,
+    ) -> Result<AlertView, EngineError> {
+        let tx = self.db.begin_write()?;
+        let alert = raise_alert_tx(&tx, key, severity, message, now_ms)?;
+        tx.commit()?;
+        Ok(alert)
+    }
+
+    pub fn ack(&self, alert_id: u64) -> Result<bool, EngineError> {
+        let tx = self.db.begin_write()?;
+        let found = ack_alert_tx(&tx, alert_id)?;
+        tx.commit()?;
+        Ok(found)
+    }
+
+    pub fn list(&self, filter: AlertFilter) -> Result<Vec<AlertView>, EngineError> {
+        let rx = self.db.begin_read()?;
+        let alerts = rx.open_table(ALERTS)?;
+        let mut out = Vec::new();
+        for entry in alerts.iter()?.rev() {
+            let (_, v) = entry?;
+            let rec: AlertView = serde_json::from_slice(v.value())?;
+            if filter == AlertFilter::IncludeAcked || !rec.acked {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn init_tables(db: &Database) -> Result<(), EngineError> {
+    let tx = db.begin_write()?;
+    {
+        let _ = tx.open_table(MESSAGES)?;
+        let _ = tx.open_table(MSG_BY_NATIVE)?;
+        let _ = tx.open_table(ONEBOT_IDS)?;
+        let _ = tx.open_table(NATIVE_BY_ONEBOT)?;
+        let _ = tx.open_table(FORWARD_INDEX)?;
+        let _ = tx.open_table(CONVERSATIONS)?;
+        let _ = tx.open_table(UID_TO_UIN)?;
+        let _ = tx.open_table(UIN_TO_UID)?;
+        let _ = tx.open_table(OUTBOX)?;
+        let _ = tx.open_table(MEDIA)?;
+        let _ = tx.open_table(MEDIA_BY_NAME)?;
+        let _ = tx.open_table(ALERTS)?;
+        let _ = tx.open_table(META)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn list_forward(
+    rx: &redb::ReadTransaction,
+    ob_ids: &redb::ReadOnlyTable<i32, u64>,
+    conversation: Option<ConversationId>,
+    after_onebot_id: Option<i32>,
+    limit: usize,
+) -> Result<Vec<MessageView>, EngineError> {
+    let start = after_onebot_id.map_or(1, |id| id.saturating_add(1));
+    let mut out = Vec::new();
+    for entry in ob_ids.range(start..)? {
+        let (_, native_guard) = entry?;
+        if let Some(msg) = read_message_by_native(rx, native_guard.value())?
+            && conversation.is_none_or(|c| c == msg.conversation)
+        {
+            out.push(msg);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn list_recent(
+    rx: &redb::ReadTransaction,
+    ob_ids: &redb::ReadOnlyTable<i32, u64>,
+    conversation: Option<ConversationId>,
+    before_onebot_id: Option<i32>,
+    limit: usize,
+) -> Result<Vec<MessageView>, EngineError> {
+    let mut out = Vec::new();
+    let iter = match before_onebot_id {
+        Some(before) => ob_ids.range(..before)?,
+        None => ob_ids.iter()?,
+    };
+    for entry in iter.rev() {
+        let (_, native_guard) = entry?;
+        if let Some(msg) = read_message_by_native(rx, native_guard.value())?
+            && conversation.is_none_or(|c| c == msg.conversation)
+        {
+            out.push(msg);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn insert_message_tx(
+    tx: &redb::WriteTransaction,
+    msg: &NewMessage,
+) -> Result<(MessageView, bool), EngineError> {
+    let mut msgs = tx.open_table(MESSAGES)?;
+    let mut by_native = tx.open_table(MSG_BY_NATIVE)?;
+    if let Some(existing) = lookup_existing_message(&by_native, &msgs, msg.native_msg_id)? {
+        return Ok((existing, false));
+    }
+
+    let mut meta = tx.open_table(META)?;
+    let raw_id = next_counter(&mut meta, META_NEXT_ONEBOT_ID)?;
+    let onebot_id = i32::try_from(raw_id)
+        .map_err(|_| EngineError::Storage("onebot_id counter overflowed i32".into()))?;
+    let conv_key = msg.conversation.key();
+    let view = build_message_view(msg, onebot_id);
+    let encoded = serde_json::to_vec(&view)?;
+    let index = serde_json::to_vec(&NativeIndex {
+        conv_key: conv_key.clone(),
+        msg_time_ms: msg.msg_time_ms,
+        onebot_id,
+    })?;
+
+    msgs.insert(
+        (conv_key.as_str(), msg.msg_time_ms, msg.native_msg_id),
+        encoded.as_slice(),
+    )?;
+    by_native.insert(msg.native_msg_id, index.as_slice())?;
+    tx.open_table(ONEBOT_IDS)?
+        .insert(onebot_id, msg.native_msg_id)?;
+    tx.open_table(NATIVE_BY_ONEBOT)?
+        .insert(msg.native_msg_id, onebot_id)?;
+    upsert_conversation_tx(tx, &conv_key, msg)?;
+    index_forward_segments_tx(tx, msg)?;
+    index_media_segments_tx(tx, msg)?;
+    if let Some(uin) = msg.sender_uin {
+        put_identities_tx(tx, &[(msg.sender_uid.clone(), uin)])?;
+    }
+    Ok((view, true))
+}
+
+fn upsert_conversation_tx(
+    tx: &redb::WriteTransaction,
+    conv_key: &str,
+    msg: &NewMessage,
+) -> Result<(), EngineError> {
+    let mut convs = tx.open_table(CONVERSATIONS)?;
+    let existing_title = convs
+        .get(conv_key)?
+        .and_then(|v| serde_json::from_slice::<ConversationRecord>(v.value()).ok())
+        .map(|r| r.title);
+    let title = match msg.conversation {
+        ConversationId::Group { group_id } => {
+            existing_title.unwrap_or_else(|| format!("Group {group_id}"))
+        }
+        ConversationId::Private { .. } => msg.sender_name.clone(),
+    };
+    let rec = serde_json::to_vec(&ConversationRecord {
+        id: msg.conversation,
+        peer_uid: msg.peer_uid.clone(),
+        title,
+        last_msg_time_ms: msg.msg_time_ms,
+    })?;
+    convs.insert(conv_key, rec.as_slice())?;
+    Ok(())
+}
+
+fn index_forward_segments_tx(
+    tx: &redb::WriteTransaction,
+    msg: &NewMessage,
+) -> Result<(), EngineError> {
+    let mut fwd = tx.open_table(FORWARD_INDEX)?;
+    for seg in &msg.segments {
+        if let MessageSegment::Forward { res_id, .. } = seg {
+            fwd.insert(res_id.as_str(), msg.native_msg_id)?;
+        }
+    }
+    Ok(())
+}
+
+fn index_media_segments_tx(
+    tx: &redb::WriteTransaction,
+    msg: &NewMessage,
+) -> Result<(), EngineError> {
+    let mut by_name = tx.open_table(MEDIA_BY_NAME)?;
+    for seg in &msg.segments {
+        let (el_id, file_name, md5) = match seg {
+            MessageSegment::Image {
+                element_id,
+                file_name,
+                md5,
+                ..
+            }
+            | MessageSegment::File {
+                element_id,
+                file_name,
+                md5,
+                ..
+            } => (element_id.as_str(), file_name.as_str(), md5.as_deref()),
+            MessageSegment::Record {
+                element_id,
+                file_name,
+                ..
+            }
+            | MessageSegment::Video {
+                element_id,
+                file_name,
+                ..
+            } => (element_id.as_str(), file_name.as_str(), None),
+            _ => continue,
+        };
+        if el_id.is_empty() {
+            continue;
+        }
+        let ptr = serde_json::to_vec(&MediaPointer {
+            native_msg_id: msg.native_msg_id,
+            element_id: el_id.to_string(),
+        })?;
+        if !file_name.is_empty() {
+            by_name.insert(file_name, ptr.as_slice())?;
+        }
+        if let Some(hash) = md5.filter(|h| !h.is_empty()) {
+            by_name.insert(hash, ptr.as_slice())?;
+        }
+    }
+    Ok(())
+}
+
+fn build_message_view(msg: &NewMessage, onebot_id: i32) -> MessageView {
+    MessageView {
+        onebot_id,
+        native_msg_id: msg.native_msg_id,
+        conversation: msg.conversation,
+        sender_uin: msg.sender_uin,
+        sender_uid: msg.sender_uid.clone(),
+        sender_name: msg.sender_name.clone(),
+        sender_card: msg.sender_card.clone(),
+        sender_role: msg.sender_role.clone(),
+        msg_seq: msg.msg_seq,
+        temp_group_id: msg.temp_group_id,
+        msg_time_ms: msg.msg_time_ms,
+        segments: msg.segments.clone(),
+        recalled: false,
+    }
+}
+
+fn lookup_existing_message(
+    by_native: &redb::Table<u64, &[u8]>,
+    msgs: &redb::Table<(&str, i64, u64), &[u8]>,
+    native_msg_id: u64,
+) -> Result<Option<MessageView>, EngineError> {
+    let Some(existing) = by_native.get(native_msg_id)? else {
+        return Ok(None);
+    };
+    let idx: NativeIndex = serde_json::from_slice(existing.value())?;
+    let Some(raw) = msgs.get((idx.conv_key.as_str(), idx.msg_time_ms, native_msg_id))? else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_slice(raw.value())?))
+}
+
+fn mark_recalled_tx(
+    tx: &redb::WriteTransaction,
+    native_msg_id: u64,
+) -> Result<Option<MessageView>, EngineError> {
+    let by_native = tx.open_table(MSG_BY_NATIVE)?;
+    let Some(idx_raw) = by_native.get(native_msg_id)? else {
+        return Ok(None);
+    };
+    let idx: NativeIndex = serde_json::from_slice(idx_raw.value())?;
+    let mut msgs = tx.open_table(MESSAGES)?;
+    let mut view: MessageView = {
+        let Some(msg_raw) = msgs.get((idx.conv_key.as_str(), idx.msg_time_ms, native_msg_id))?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_slice(msg_raw.value())?
+    };
+    view.recalled = true;
+    let bytes = serde_json::to_vec(&view)?;
+    msgs.insert(
+        (idx.conv_key.as_str(), idx.msg_time_ms, native_msg_id),
+        bytes.as_slice(),
+    )?;
+    Ok(Some(view))
+}
+
+fn put_identities_tx(
+    tx: &redb::WriteTransaction,
+    pairs: &[(String, u64)],
+) -> Result<(), EngineError> {
+    let mut u2n = tx.open_table(UID_TO_UIN)?;
+    let mut n2u = tx.open_table(UIN_TO_UID)?;
+    for (uid, uin) in pairs {
+        if uid.is_empty() || *uin == 0 {
+            continue;
+        }
+        u2n.insert(uid.as_str(), *uin)?;
+        n2u.insert(*uin, uid.as_str())?;
+    }
+    Ok(())
+}
+
+fn create_outbox_tx(
+    tx: &redb::WriteTransaction,
+    conversation: ConversationId,
+    segments: &[OutSegment],
+    temp_group_id: Option<u64>,
+    now_ms: i64,
+) -> Result<OutboxView, EngineError> {
+    let mut meta = tx.open_table(META)?;
+    let job_id = next_counter(&mut meta, META_NEXT_JOB_ID)?;
+    let view = OutboxView {
+        job_id,
+        conversation,
+        status: OutboxStatus::Queued,
+        created_ms: now_ms,
+        updated_ms: now_ms,
+        native_msg_id: None,
+        onebot_id: None,
+        error: None,
+    };
+    let stored = StoredOutbox {
+        view: view.clone(),
+        segments: segments.to_vec(),
+        temp_group_id,
+    };
+    let bytes = serde_json::to_vec(&stored)?;
+    tx.open_table(OUTBOX)?.insert(job_id, bytes.as_slice())?;
+    Ok(view)
+}
+
+fn update_outbox_tx(
+    tx: &redb::WriteTransaction,
+    job_id: u64,
+    status: OutboxStatus,
+    now_ms: i64,
+    native_msg_id: Option<u64>,
+    onebot_id: Option<i32>,
+    error: Option<String>,
+) -> Result<(), EngineError> {
+    let mut outbox = tx.open_table(OUTBOX)?;
+    let mut stored: StoredOutbox = {
+        let Some(raw) = outbox.get(job_id)? else {
+            return Ok(());
+        };
+        serde_json::from_slice(raw.value())?
+    };
+    stored.view.status = status;
+    stored.view.updated_ms = now_ms;
+    if native_msg_id.is_some() {
+        stored.view.native_msg_id = native_msg_id;
+    }
+    if onebot_id.is_some() {
+        stored.view.onebot_id = onebot_id;
+    }
+    stored.view.error = error;
+    let bytes = serde_json::to_vec(&stored)?;
+    outbox.insert(job_id, bytes.as_slice())?;
+    Ok(())
+}
+
+fn recover_outbox_tx(
+    tx: &redb::WriteTransaction,
+    now_ms: i64,
+) -> Result<(usize, Vec<QueuedSend>), EngineError> {
+    let mut recovered = Vec::new();
+    let mut queued = Vec::new();
+    {
+        let outbox = tx.open_table(OUTBOX)?;
+        for entry in outbox.iter()? {
+            let (k, v) = entry?;
+            let mut stored: StoredOutbox = serde_json::from_slice(v.value())?;
+            if stored.view.status == OutboxStatus::Queued {
+                queued.push(QueuedSend {
+                    job_id: stored.view.job_id,
+                    conversation: stored.view.conversation,
+                    segments: stored.segments,
+                    temp_group_id: stored.temp_group_id,
+                });
+                continue;
+            }
+            if stored.view.status == OutboxStatus::Sending {
+                stored.view.status = OutboxStatus::Unknown;
+                stored.view.updated_ms = now_ms;
+                stored.view.error = Some("engine restarted during send".into());
+                recovered.push((k.value(), serde_json::to_vec(&stored)?));
+            }
+        }
+    }
+    let count = recovered.len();
+    let mut outbox = tx.open_table(OUTBOX)?;
+    for (k, bytes) in recovered {
+        outbox.insert(k, bytes.as_slice())?;
+    }
+    Ok((count, queued))
+}
+
+fn raise_alert_tx(
+    tx: &redb::WriteTransaction,
+    key: &str,
+    severity: AlertSeverity,
+    message: &str,
+    now_ms: i64,
+) -> Result<AlertView, EngineError> {
+    let mut alerts = tx.open_table(ALERTS)?;
+    if let Some(existing) = find_active_alert(&alerts, key)? {
+        return Ok(existing);
+    }
+    let mut meta = tx.open_table(META)?;
+    let alert_id = next_counter(&mut meta, META_NEXT_ALERT_ID)?;
+    let alert = AlertView {
+        alert_id,
+        key: key.to_string(),
+        severity,
+        message: message.to_string(),
+        created_ms: now_ms,
+        acked: false,
+    };
+    let bytes = serde_json::to_vec(&alert)?;
+    alerts.insert(alert_id, bytes.as_slice())?;
+    Ok(alert)
+}
+
+fn find_active_alert(
+    alerts: &redb::Table<u64, &[u8]>,
+    key: &str,
+) -> Result<Option<AlertView>, EngineError> {
+    for entry in alerts.iter()? {
+        let (_, v) = entry?;
+        let existing: AlertView = serde_json::from_slice(v.value())?;
+        if existing.key == key && !existing.acked {
+            return Ok(Some(existing));
+        }
+    }
+    Ok(None)
+}
+
+fn ack_alert_tx(tx: &redb::WriteTransaction, alert_id: u64) -> Result<bool, EngineError> {
+    let mut alerts = tx.open_table(ALERTS)?;
+    let mut rec: AlertView = {
+        let Some(raw) = alerts.get(alert_id)? else {
+            return Ok(false);
+        };
+        serde_json::from_slice(raw.value())?
+    };
+    rec.acked = true;
+    let bytes = serde_json::to_vec(&rec)?;
+    alerts.insert(alert_id, bytes.as_slice())?;
+    Ok(true)
+}
+
+fn read_message_by_native(
+    rx: &redb::ReadTransaction,
+    native_id: u64,
+) -> Result<Option<MessageView>, EngineError> {
+    let by_native = rx.open_table(MSG_BY_NATIVE)?;
+    let Some(idx_raw) = by_native.get(native_id)? else {
+        return Ok(None);
+    };
+    let idx: NativeIndex = serde_json::from_slice(idx_raw.value())?;
+    let msgs = rx.open_table(MESSAGES)?;
+    match msgs.get((idx.conv_key.as_str(), idx.msg_time_ms, native_id))? {
+        Some(raw) => Ok(Some(serde_json::from_slice(raw.value())?)),
+        None => Ok(None),
+    }
+}
+
+fn next_counter(meta: &mut redb::Table<&str, u64>, key: &str) -> Result<u64, EngineError> {
+    let next = meta.get(key)?.map_or(1, |v| v.value() + 1);
+    meta.insert(key, next)?;
+    Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static STORE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_db(label: &str) -> PathBuf {
+        let n = STORE_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("cym_store_{label}_{}_{n}.redb", std::process::id()))
+    }
+
+    #[test]
+    fn saves_messages_atomically_and_indexes_forwards() {
+        let path = temp_db("atomic");
+        let store = EngineStore::open(&path).expect("open");
+        let msg = NewMessage {
+            native_msg_id: 5001,
+            conversation: ConversationId::Group { group_id: 999 },
+            peer_uid: "999".into(),
+            sender_uin: Some(12345),
+            sender_uid: "u_alice".into(),
+            sender_name: "Alice".into(),
+            sender_card: None,
+            sender_role: None,
+            msg_seq: None,
+            temp_group_id: None,
+            msg_time_ms: 1_700_000_000_000,
+            segments: vec![MessageSegment::Forward {
+                res_id: "res_99".into(),
+                root_msg_id: 5001,
+                summary: vec![],
+            }],
+        };
+        let saved = store.messages().save(&msg).expect("save");
+        assert_eq!(saved.onebot_id, 1);
+        assert_eq!(
+            store.identities().lookup_uin("u_alice").expect("uin"),
+            Some(12345)
+        );
+        assert!(
+            store
+                .messages()
+                .get_by_forward_res_id("res_99")
+                .expect("fwd")
+                .is_some()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn deduplicates_and_acknowledges_alerts() {
+        let path = temp_db("alerts");
+        let store = EngineStore::open(&path).expect("open");
+        let a1 = store
+            .alerts()
+            .raise("kicked", AlertSeverity::Error, "kicked", 10)
+            .expect("a1");
+        let a2 = store
+            .alerts()
+            .raise("kicked", AlertSeverity::Error, "kicked", 20)
+            .expect("a2");
+        assert_eq!(a1.alert_id, a2.alert_id);
+        assert!(store.alerts().ack(a1.alert_id).expect("ack"));
+        assert!(
+            store
+                .alerts()
+                .list(AlertFilter::ActiveOnly)
+                .expect("active")
+                .is_empty()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn sample_image_msg(idx: u64) -> NewMessage {
+        NewMessage {
+            native_msg_id: 7000 + idx,
+            conversation: ConversationId::Group { group_id: 42 },
+            peer_uid: "42".into(),
+            sender_uin: Some(100),
+            sender_uid: "u_100".into(),
+            sender_name: "U".into(),
+            sender_card: None,
+            sender_role: None,
+            msg_seq: Some(idx),
+            temp_group_id: None,
+            msg_time_ms: 1_700_000_000_000 + idx as i64,
+            segments: vec![MessageSegment::Image {
+                element_id: format!("el_{idx}"),
+                file_name: format!("pic_{idx}.png"),
+                path: None,
+                md5: Some(format!("md5_{idx}")),
+                size: 123,
+                is_gif: false,
+                summary: None,
+                sub_type: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn indexes_media_by_file_name_and_paginates_recent_descending() {
+        let path = temp_db("media_page");
+        let store = EngineStore::open(&path).expect("open");
+        for idx in 1..=3u64 {
+            store.messages().save(&sample_image_msg(idx)).expect("save");
+        }
+        assert_eq!(
+            store
+                .messages()
+                .lookup_media_by_name("pic_2.png")
+                .expect("name"),
+            Some((7002, "el_2".into()))
+        );
+        assert_eq!(
+            store.messages().lookup_media_by_name("md5_3").expect("md5"),
+            Some((7003, "el_3".into()))
+        );
+        let page1 = store
+            .messages()
+            .list(None, None, None, MessageOrder::Recent, 2)
+            .expect("page1");
+        assert_eq!(
+            page1.iter().map(|m| m.onebot_id).collect::<Vec<_>>(),
+            vec![3, 2]
+        );
+        let page2 = store
+            .messages()
+            .list(None, None, Some(2), MessageOrder::Recent, 2)
+            .expect("page2");
+        assert_eq!(
+            page2.iter().map(|m| m.onebot_id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+}

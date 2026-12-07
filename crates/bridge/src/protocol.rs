@@ -1,0 +1,192 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+/// Prefix byte requesting bootstrap JS delivery before NDJSON mode.
+pub const BOOTSTRAP_REQUEST_BYTE: u8 = b'B';
+
+/// Prefix byte starting an NDJSON session frame.
+pub const SESSION_FIRST_BYTE: u8 = b'{';
+
+/// Maximum allowed bytes for a single incoming NDJSON frame.
+pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+const MAX_BOOTSTRAP_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Error)]
+pub enum BridgeError {
+    #[error("bootstrap script exceeds 256 KiB limit ({0} bytes)")]
+    ScriptTooLarge(usize),
+    #[error("incoming frame exceeds {MAX_LINE_BYTES} byte limit ({0} bytes)")]
+    LineTooLong(usize),
+    #[error("unexpected connection prefix byte: 0x{0:02x}")]
+    UnexpectedFirstByte(u8),
+    #[error("bridge session disconnected")]
+    Disconnected,
+    #[error("bridge RPC timed out")]
+    Timeout,
+    #[error("bridge RPC failed: {0}")]
+    RpcFailed(String),
+    #[error("json codec error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatType {
+    C2c,
+    Group,
+    Temp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Peer {
+    pub chat_type: ChatType,
+    pub peer_uid: String,
+    #[serde(default)]
+    pub guild_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BridgeFrame {
+    Event(BridgeEvent),
+    Call { id: u64, call: RpcCall },
+    Reply { id: u64, reply: RpcReply },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum BridgeEvent {
+    Hello { protocol: u32 },
+    LoginConnected,
+    QrCode { url: String },
+    QrScanned,
+    LoginReady { uin: String, uid: String },
+    SessionReady,
+    KickedOffline { tips: String },
+    RecvMsg { raw: Value },
+    MsgUpdate { raw: Value },
+    MsgRecall { raw: Value },
+    RichMediaComplete { raw: Value },
+    BuddyReq { raw: Value },
+    GroupNotify { raw: Value },
+    GroupMemberChange { raw: Value },
+    GroupDetailChange { raw: Value },
+    GroupEssenceChange { raw: Value },
+    GroupFileUpload { raw: Value },
+    SysMsg { raw: Value },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum RpcCall {
+    GetLoginState,
+    GetLoginList,
+    RefreshQr,
+    QuickLogin {
+        uin: String,
+    },
+    SendMsg {
+        peer: Peer,
+        elements: Vec<Value>,
+    },
+    RecallMsg {
+        peer: Peer,
+        msg_ids: Vec<String>,
+    },
+    GetMultiMsg {
+        peer: Peer,
+        root_msg_id: String,
+        parent_msg_id: String,
+    },
+    MultiForward {
+        src: Peer,
+        dst: Peer,
+        msg_ids: Vec<String>,
+    },
+    DownloadRichMedia {
+        params: Value,
+    },
+    UidToUin {
+        uids: Vec<String>,
+    },
+    UinToUid {
+        uins: Vec<String>,
+    },
+    GetSelfInfo,
+    GetFriends,
+    GetGroups,
+    GetGroupMembers {
+        group_code: String,
+    },
+    GroupAdmin {
+        action: String,
+        params: Value,
+    },
+    ServiceCall {
+        service: String,
+        fn_name: String,
+        args: Vec<Value>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RpcReply {
+    Ok { data: Value },
+    Err { message: String },
+}
+
+/// Encodes a length-prefixed payload expected by the C entry loader.
+pub fn encode_bootstrap_frame(script: &str) -> Result<Vec<u8>, BridgeError> {
+    let bytes = script.as_bytes();
+    let len = u32::try_from(bytes.len()).map_err(|_| BridgeError::ScriptTooLarge(bytes.len()))?;
+    if bytes.len() > MAX_BOOTSTRAP_BYTES {
+        return Err(BridgeError::ScriptTooLarge(bytes.len()));
+    }
+    let mut out = Vec::with_capacity(4 + bytes.len());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_frame_prefixes_little_endian_length() {
+        let frame = encode_bootstrap_frame("(() => {})").expect("tiny script fits");
+        assert_eq!(&frame[..4], &(10u32.to_le_bytes()));
+        assert_eq!(&frame[4..], b"(() => {})");
+    }
+
+    #[test]
+    fn bootstrap_frame_rejects_oversized_script() {
+        let huge = "a".repeat(MAX_BOOTSTRAP_BYTES + 1);
+        let err = encode_bootstrap_frame(&huge).expect_err("oversized script must fail");
+        assert!(matches!(err, BridgeError::ScriptTooLarge(_)));
+    }
+
+    #[test]
+    fn bridge_frame_round_trips_ndjson() {
+        let frame = BridgeFrame::Call {
+            id: 7,
+            call: RpcCall::GetMultiMsg {
+                peer: Peer {
+                    chat_type: ChatType::Group,
+                    peer_uid: "123456789".into(),
+                    guild_id: String::new(),
+                },
+                root_msg_id: "100".into(),
+                parent_msg_id: "200".into(),
+            },
+        };
+        let encoded = serde_json::to_string(&frame).expect("serialize frame");
+        let decoded: BridgeFrame = serde_json::from_str(&encoded).expect("deserialize frame");
+        assert_eq!(decoded, frame);
+    }
+}

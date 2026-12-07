@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ ! -x /opt/QQ/qq ]; then
+  : "${HOST_PKG_URL:?HOST_PKG_URL is required on first start}"
+  : "${HOST_PKG_SHA256:?HOST_PKG_SHA256 is required to verify host package}"
+  tmp_deb="$(mktemp /tmp/host_pkg.XXXXXX.deb)"
+  trap 'rm -f "$tmp_deb"' EXIT
+  curl --proto '=https' --tlsv1.2 -fsSL "$HOST_PKG_URL" -o "$tmp_deb"
+  echo "${HOST_PKG_SHA256}  ${tmp_deb}" | sha256sum -c -
+  apt-get update && apt-get install -y --no-install-recommends "$tmp_deb"
+  rm -f "$tmp_deb"
+  trap - EXIT
+fi
+
+if [ "$(id -u)" -eq 0 ]; then
+  mkdir -p /var/lib/cymothoa
+  chown -R cymothoa:cymothoa /var/lib/cymothoa
+  chmod 700 /var/lib/cymothoa
+  exec su -s /bin/bash cymothoa -c 'exec /usr/local/bin/entrypoint.sh'
+fi
+
+export XAUTHORITY="${HOME:?HOME must be set}/.Xauthority"
+xauth -q -f "$XAUTHORITY" add :99 . "$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')"
+Xvfb :99 -auth "$XAUTHORITY" -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 &
+for _ in $(seq 1 30); do
+  [ -S /tmp/.X11-unix/X99 ] && break
+  sleep 0.2
+done
+DISPLAY=:99 openbox >/dev/null 2>&1 &
+exec /usr/local/bin/cymothoa supervisor --config /etc/cymothoa/config.toml

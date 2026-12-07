@@ -1,0 +1,1230 @@
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use base64::Engine as _;
+use bridge::{BridgeHandle, ChatType, RpcCall};
+use control::{ConversationId, MediaConfig, MediaView, MessageSegment, MessageView, OutSegment};
+use futures_util::StreamExt;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::error::EngineError;
+use crate::identity::resolve_uin_to_uid;
+use crate::store::EngineStore;
+use crate::transcode::{VideoMeta, prepare_outbound_audio, prepare_outbound_video};
+
+const MEDIA_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_MEDIA_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_HTTP_REDIRECTS: usize = 5;
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
+const HEADER_SNIFF_BYTES: usize = 64 * 1024;
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+// Nonblocking keeps a planted FIFO from hanging the open.
+const SAFE_OPEN_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+
+/// Parsed image header dimensions and host picType code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageMeta {
+    pub width: u32,
+    pub height: u32,
+    pub pic_type: u32,
+    pub ext: &'static str,
+}
+
+/// Outbound segments rewritten to staged local files, with automatic temp-file cleanup.
+pub struct PreparedOutbound {
+    pub segments: Vec<OutSegment>,
+    pub image_meta: HashMap<String, ImageMeta>,
+    pub video_meta: HashMap<String, VideoMeta>,
+    temp_files: Vec<PathBuf>,
+}
+
+/// Single staged file (local confined path, base64, or HTTP download) with automatic cleanup.
+pub struct StagedFile {
+    pub path: String,
+    temp_file: Option<PathBuf>,
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if let Some(p) = &self.temp_file {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Stages a single media/file argument for extended RPCs (OCR, avatar, notice image).
+pub async fn stage_single_file(source: &str, cfg: &MediaConfig) -> Result<StagedFile, EngineError> {
+    let mut prepared = PreparedOutbound {
+        segments: Vec::new(),
+        image_meta: HashMap::new(),
+        video_meta: HashMap::new(),
+        temp_files: Vec::new(),
+    };
+    let path = stage_outbound_source(source, cfg, MediaKind::Image, &mut prepared).await?;
+    let temp_file = prepared.temp_files.pop();
+    Ok(StagedFile { path, temp_file })
+}
+
+impl PreparedOutbound {
+    pub fn cleanup(self) {
+        drop(self);
+    }
+}
+
+impl Drop for PreparedOutbound {
+    fn drop(&mut self) {
+        for path in &self.temp_files {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaKind {
+    Image,
+    File,
+    Record,
+}
+
+/// Inspects image magic bytes and dimensions without full decoding.
+pub fn inspect_image_header(bytes: &[u8]) -> Option<ImageMeta> {
+    parse_png(bytes)
+        .or_else(|| parse_gif(bytes))
+        .or_else(|| parse_jpeg(bytes))
+        .or_else(|| parse_webp(bytes))
+        .or_else(|| parse_bmp(bytes))
+        .filter(|m| m.width > 0 && m.height > 0)
+}
+
+fn parse_png(bytes: &[u8]) -> Option<ImageMeta> {
+    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some(ImageMeta {
+        width,
+        height,
+        pic_type: 1001,
+        ext: "png",
+    })
+}
+
+fn parse_gif(bytes: &[u8]) -> Option<ImageMeta> {
+    if bytes.len() < 10 || (&bytes[0..6] != b"GIF87a" && &bytes[0..6] != b"GIF89a") {
+        return None;
+    }
+    let width = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+    let height = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+    Some(ImageMeta {
+        width,
+        height,
+        pic_type: 2000,
+        ext: "gif",
+    })
+}
+
+fn is_jpeg_sof(marker: u8) -> bool {
+    matches!(
+        marker,
+        0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+    )
+}
+
+fn parse_jpeg(bytes: &[u8]) -> Option<ImageMeta> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 1 < bytes.len() {
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        if is_jpeg_sof(marker) && seg_len >= 7 {
+            let height = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let width = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            return Some(ImageMeta {
+                width,
+                height,
+                pic_type: 1000,
+                ext: "jpg",
+            });
+        }
+        i += seg_len;
+    }
+    None
+}
+
+fn parse_webp(bytes: &[u8]) -> Option<ImageMeta> {
+    if bytes.len() < 30 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let (width, height) = match &bytes[12..16] {
+        b"VP8 " if bytes[23..26] == [0x9d, 0x01, 0x2a] => (
+            (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32,
+            (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32,
+        ),
+        b"VP8L" => {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+        }
+        b"VP8X" => (
+            u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]) + 1,
+            u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]) + 1,
+        ),
+        _ => return None,
+    };
+    Some(ImageMeta {
+        width,
+        height,
+        pic_type: 1002,
+        ext: "webp",
+    })
+}
+
+fn parse_bmp(bytes: &[u8]) -> Option<ImageMeta> {
+    if bytes.len() < 26 || &bytes[0..2] != b"BM" {
+        return None;
+    }
+    let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+    let height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+    Some(ImageMeta {
+        width,
+        height,
+        pic_type: 1005,
+        ext: "bmp",
+    })
+}
+
+/// Resolves outbound base64, HTTP(S), file URI, or local media segments into staged files.
+pub async fn prepare_outbound_segments(
+    segments: &[OutSegment],
+    cfg: &MediaConfig,
+) -> Result<PreparedOutbound, EngineError> {
+    let mut prepared = PreparedOutbound {
+        segments: Vec::with_capacity(segments.len()),
+        image_meta: HashMap::new(),
+        video_meta: HashMap::new(),
+        temp_files: Vec::new(),
+    };
+    for seg in segments {
+        let next = prepare_single_segment(seg, cfg, &mut prepared).await?;
+        prepared.segments.push(next);
+    }
+    Ok(prepared)
+}
+
+async fn prepare_single_segment(
+    seg: &OutSegment,
+    cfg: &MediaConfig,
+    out: &mut PreparedOutbound,
+) -> Result<OutSegment, EngineError> {
+    match seg {
+        OutSegment::Image {
+            path_or_url,
+            summary,
+            sub_type,
+        } => {
+            let path = stage_outbound_source(path_or_url, cfg, MediaKind::Image, out).await?;
+            Ok(OutSegment::Image {
+                path_or_url: path,
+                summary: summary.clone(),
+                sub_type: *sub_type,
+            })
+        }
+        OutSegment::Video { path_or_url } => {
+            let path = stage_outbound_source(path_or_url, cfg, MediaKind::File, out).await?;
+            let stage_dir = ensure_cache_root(cfg)?;
+            let meta = prepare_outbound_video(Path::new(&path), &stage_dir).await;
+            if let Some(thumb) = &meta.thumb_path {
+                out.temp_files.push(thumb.clone());
+            }
+            out.video_meta.insert(path.clone(), meta);
+            Ok(OutSegment::Video { path_or_url: path })
+        }
+        OutSegment::Record { path_or_url } => {
+            let staged = stage_outbound_source(path_or_url, cfg, MediaKind::Record, out).await?;
+            let stage_dir = ensure_cache_root(cfg)?;
+            let final_path = prepare_outbound_audio(Path::new(&staged), &stage_dir).await?;
+            let final_str = final_path.to_string_lossy().into_owned();
+            if final_str != staged {
+                out.temp_files.push(final_path);
+            }
+            Ok(OutSegment::Record {
+                path_or_url: final_str,
+            })
+        }
+        OutSegment::File { path, name } => {
+            let staged = stage_outbound_source(path, cfg, MediaKind::File, out).await?;
+            Ok(OutSegment::File {
+                path: staged,
+                name: name.clone().or_else(|| local_file_name(path)),
+            })
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+async fn stage_outbound_source(
+    source: &str,
+    cfg: &MediaConfig,
+    kind: MediaKind,
+    out: &mut PreparedOutbound,
+) -> Result<String, EngineError> {
+    if let Some(b64) = source.strip_prefix("base64://") {
+        return stage_base64(b64, cfg, kind, out);
+    }
+    if source.starts_with("http://") || source.starts_with("https://") {
+        return stage_http(source, cfg, kind, out).await;
+    }
+    stage_local_copy(Path::new(strip_file_uri(source)), cfg, kind, out).await
+}
+
+// The host reads the private copy, so later swaps in upload_dir cannot redirect it.
+async fn stage_local_copy(
+    local: &Path,
+    cfg: &MediaConfig,
+    kind: MediaKind,
+    out: &mut PreparedOutbound,
+) -> Result<String, EngineError> {
+    let allowed_root = outbound_allowed_root(cfg)
+        .ok_or_else(|| EngineError::NotFound("outbound upload_dir is not configured".into()))?;
+    let src = open_confined_upload(local, &allowed_root, cfg.max_file_bytes)?;
+    let dest = next_stage_path(cfg, staged_extension(local))?;
+    out.temp_files.push(dest.clone());
+    let copy_dest = dest.clone();
+    let max_bytes = cfg.max_file_bytes;
+    tokio::task::spawn_blocking(move || stream_copy_and_hash(src, &copy_dest, max_bytes))
+        .await
+        .map_err(|e| EngineError::Storage(e.to_string()))??;
+    let path_str = dest.to_string_lossy().into_owned();
+    if kind == MediaKind::Image
+        && let Some(meta) = sniff_file_image_header(&dest)
+    {
+        out.image_meta.insert(path_str.clone(), meta);
+    }
+    Ok(path_str)
+}
+
+fn staged_extension(path: &Path) -> &str {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("bin")
+}
+
+fn local_file_name(source: &str) -> Option<String> {
+    let is_remote = source.starts_with("base64://")
+        || source.starts_with("http://")
+        || source.starts_with("https://");
+    if is_remote {
+        return None;
+    }
+    Path::new(strip_file_uri(source))
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+}
+
+fn strip_file_uri(source: &str) -> &str {
+    if let Some(rest) = source.strip_prefix("file://localhost") {
+        return rest;
+    }
+    source.strip_prefix("file://").unwrap_or(source)
+}
+
+fn stage_base64(
+    encoded: &str,
+    cfg: &MediaConfig,
+    kind: MediaKind,
+    out: &mut PreparedOutbound,
+) -> Result<String, EngineError> {
+    let compact: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
+    let est_bytes = (compact.len() as u64 / 4).saturating_mul(3);
+    if est_bytes > cfg.max_file_bytes.saturating_add(3) {
+        return Err(EngineError::MediaTooLarge(est_bytes));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&compact)
+        .map_err(|e| EngineError::Decode(format!("invalid base64 media: {e}")))?;
+    if bytes.len() as u64 > cfg.max_file_bytes {
+        return Err(EngineError::MediaTooLarge(bytes.len() as u64));
+    }
+    let meta = if kind == MediaKind::Image {
+        inspect_image_header(&bytes)
+    } else {
+        None
+    };
+    let ext = meta.map_or("bin", |m| m.ext);
+    let dest = next_stage_path(cfg, ext)?;
+    fs::write(&dest, &bytes)?;
+    out.temp_files.push(dest.clone());
+    let path_str = dest.to_string_lossy().into_owned();
+    if let Some(m) = meta {
+        out.image_meta.insert(path_str.clone(), m);
+    }
+    Ok(path_str)
+}
+
+/// Returns whether an IP address is globally routable (blocks loopback, private, CGNAT, link-local).
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+fn is_public_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, c, _] = v4.octets();
+    let is_cgnat = a == 100 && (b & 0xC0) == 64;
+    let is_bench = a == 198 && (b & 0xFE) == 18;
+    let is_ietf_protocol = a == 192 && b == 0 && c == 0;
+    let is_6to4_relay = a == 192 && b == 88 && c == 99;
+    !(v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || a == 0
+        || is_cgnat
+        || is_bench
+        || is_ietf_protocol
+        || is_6to4_relay
+        || a >= 240)
+}
+
+fn is_public_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(v4) = embedded_ipv4(v6) {
+        return is_public_ipv4(v4);
+    }
+    let s = v6.segments();
+    let is_global_unicast = (s[0] & 0xe000) == 0x2000;
+    let is_special_2001 = s[0] == 0x2001 && s[1] < 0x0200;
+    let is_doc = (s[0] == 0x2001 && s[1] == 0x0db8) || (s[0] == 0x3fff && s[1] < 0x1000);
+    let is_6to4 = s[0] == 0x2002;
+    is_global_unicast && !is_special_2001 && !is_doc && !is_6to4
+}
+
+// Mapped, compatible and NAT64 addresses reach the embedded IPv4 host.
+fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = v6.segments();
+    let low = Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7]));
+    match s {
+        [0, 0, 0, 0, 0, 0xffff | 0, _, _] | [0x64, 0xff9b, 0, 0, 0, 0, _, _] => Some(low),
+        _ => None,
+    }
+}
+
+async fn resolve_public_url(
+    raw: &str,
+) -> Result<(reqwest::Url, String, Vec<SocketAddr>), EngineError> {
+    let parsed =
+        reqwest::Url::parse(raw).map_err(|_| EngineError::NotFound("invalid media url".into()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(EngineError::NotFound("unsupported media url scheme".into()));
+    }
+    let Some(host_raw) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err(EngineError::NotFound("media url missing host".into()));
+    };
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| EngineError::NotFound("media url missing port".into()))?;
+    let host = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let addrs = resolve_checked_addrs(&host, port).await?;
+    Ok((parsed, host, addrs))
+}
+
+async fn resolve_checked_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, EngineError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err(EngineError::NotFound(
+                "media url resolves to non-public address".into(),
+            ));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| EngineError::NotFound(format!("media host lookup failed: {e}")))?
+        .collect();
+    if addrs.is_empty() || addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
+        return Err(EngineError::NotFound(
+            "media url resolves to non-public address".into(),
+        ));
+    }
+    Ok(addrs)
+}
+
+async fn fetch_public_http(url: &str) -> Result<reqwest::Response, EngineError> {
+    let mut current = url.to_string();
+    for _ in 0..=MAX_HTTP_REDIRECTS {
+        let (parsed, host, addrs) = resolve_public_url(&current).await?;
+        // A proxy would re-resolve the host and bypass the pinned addresses.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(HTTP_MEDIA_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(&host, &addrs)
+            .build()
+            .map_err(|e| EngineError::Io(std::io::Error::other(e.to_string())))?;
+        let resp = client
+            .get(parsed.clone())
+            .send()
+            .await
+            .map_err(|e| EngineError::NotFound(format!("media download failed: {e}")))?;
+        if !resp.status().is_redirection() {
+            return Ok(resp);
+        }
+        current = next_redirect_url(&parsed, &resp)?;
+    }
+    Err(EngineError::NotFound("too many media redirects".into()))
+}
+
+fn next_redirect_url(base: &reqwest::Url, resp: &reqwest::Response) -> Result<String, EngineError> {
+    let loc = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| EngineError::NotFound("redirect missing location".into()))?;
+    base.join(loc)
+        .map(|u| u.to_string())
+        .map_err(|_| EngineError::NotFound("invalid redirect location".into()))
+}
+
+async fn stage_http(
+    url: &str,
+    cfg: &MediaConfig,
+    kind: MediaKind,
+    out: &mut PreparedOutbound,
+) -> Result<String, EngineError> {
+    let resp = fetch_public_http(url).await?;
+    if !resp.status().is_success() {
+        return Err(EngineError::NotFound(format!(
+            "media download HTTP {}",
+            resp.status()
+        )));
+    }
+    if let Some(len) = resp.content_length()
+        && len > cfg.max_file_bytes
+    {
+        return Err(EngineError::MediaTooLarge(len));
+    }
+
+    let tmp = next_stage_path(cfg, "part")?;
+    let write_res = write_http_stream(resp, &tmp, cfg.max_file_bytes).await;
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    finalize_http_stage(tmp, cfg, kind, out)
+}
+
+async fn write_http_stream(
+    resp: reqwest::Response,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<(), EngineError> {
+    let mut file = File::create(dest)?;
+    let mut stream = resp.bytes_stream();
+    let mut total = 0u64;
+    while let Some(chunk) = stream.next().await {
+        let data = chunk.map_err(|e| EngineError::NotFound(format!("media stream failed: {e}")))?;
+        total = total.saturating_add(data.len() as u64);
+        if total > max_bytes {
+            return Err(EngineError::MediaTooLarge(total));
+        }
+        file.write_all(&data)?;
+    }
+    file.flush()?;
+    Ok(())
+}
+
+fn finalize_http_stage(
+    tmp: PathBuf,
+    cfg: &MediaConfig,
+    kind: MediaKind,
+    out: &mut PreparedOutbound,
+) -> Result<String, EngineError> {
+    let meta = if kind == MediaKind::Image {
+        sniff_file_image_header(&tmp)
+    } else {
+        None
+    };
+    let final_path = match meta {
+        Some(m) => {
+            let renamed = next_stage_path(cfg, m.ext)?;
+            fs::rename(&tmp, &renamed)?;
+            renamed
+        }
+        None => tmp,
+    };
+    out.temp_files.push(final_path.clone());
+    let path_str = final_path.to_string_lossy().into_owned();
+    if let Some(m) = meta {
+        out.image_meta.insert(path_str.clone(), m);
+    }
+    Ok(path_str)
+}
+
+fn sniff_file_image_header(path: &Path) -> Option<ImageMeta> {
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(1024);
+    file.take(HEADER_SNIFF_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    inspect_image_header(&buf)
+}
+
+fn outbound_allowed_root(cfg: &MediaConfig) -> Option<PathBuf> {
+    cfg.upload_dir.clone()
+}
+
+fn next_stage_path(cfg: &MediaConfig, ext: &str) -> Result<PathBuf, EngineError> {
+    let canon = ensure_cache_root(cfg)?;
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    Ok(canon.join(format!("out_{}_{seq}.{ext}", std::process::id())))
+}
+
+/// Validates outbound file/image/record paths against the configured upload directory.
+pub fn validate_outbound_segments(
+    segments: &[OutSegment],
+    cfg: &MediaConfig,
+) -> Result<(), EngineError> {
+    for seg in segments {
+        let path_str = match seg {
+            OutSegment::Image { path_or_url, .. }
+            | OutSegment::Record { path_or_url }
+            | OutSegment::Video { path_or_url } => path_or_url,
+            OutSegment::File { path, .. } => path,
+            OutSegment::Text { .. }
+            | OutSegment::At { .. }
+            | OutSegment::Reply { .. }
+            | OutSegment::Face { .. }
+            | OutSegment::Json { .. } => continue,
+        };
+        if path_str.starts_with("base64://")
+            || path_str.starts_with("http://")
+            || path_str.starts_with("https://")
+        {
+            continue;
+        }
+        let allowed_root = outbound_allowed_root(cfg)
+            .ok_or_else(|| EngineError::NotFound("outbound upload_dir is not configured".into()))?;
+        let local = strip_file_uri(path_str);
+        open_confined_upload(Path::new(local), &allowed_root, cfg.max_file_bytes)?;
+    }
+    Ok(())
+}
+
+// The inode check rejects paths swapped between open and canonicalize.
+fn open_confined_upload(
+    path: &Path,
+    allowed_root: &Path,
+    max_bytes: u64,
+) -> Result<File, EngineError> {
+    let root_canon = fs::canonicalize(allowed_root)
+        .map_err(|_| EngineError::NotFound("outbound upload directory unavailable".into()))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(SAFE_OPEN_FLAGS)
+        .open(path)
+        .map_err(|_| EngineError::NotFound("outbound media file not found".into()))?;
+    let opened = file.metadata()?;
+    check_upload_metadata(&opened, max_bytes)?;
+    let canon = fs::canonicalize(path)?;
+    let resolved = fs::metadata(&canon)?;
+    let same_file = opened.dev() == resolved.dev() && opened.ino() == resolved.ino();
+    if !canon.starts_with(&root_canon) || !same_file {
+        return Err(EngineError::NotFound(
+            "outbound media path outside upload root".into(),
+        ));
+    }
+    Ok(file)
+}
+
+fn check_upload_metadata(meta: &fs::Metadata, max_bytes: u64) -> Result<(), EngineError> {
+    if !meta.file_type().is_file() {
+        return Err(EngineError::NotFound(
+            "outbound media must be a regular file".into(),
+        ));
+    }
+    // A hard link could alias a file outside the upload root.
+    if meta.nlink() != 1 {
+        return Err(EngineError::NotFound(
+            "outbound media must not be hard-linked".into(),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(EngineError::MediaTooLarge(meta.len()));
+    }
+    Ok(())
+}
+
+/// Fetches cached or on-demand media into a confined cache dir with atomic size-capped copy.
+pub async fn fetch_media(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    cfg: &MediaConfig,
+    msg: &MessageView,
+    element_id: &str,
+) -> Result<MediaView, EngineError> {
+    let cache_root = ensure_cache_root(cfg)?;
+    if let Some(cached) = store.media().get(msg.native_msg_id, element_id)?
+        && is_confined_regular_file(Path::new(&cached.local_path), &cache_root)
+    {
+        return Ok(cached);
+    }
+
+    let (file_name, reported_size, existing_path) = find_media_meta(msg, element_id)?;
+    if reported_size > cfg.max_file_bytes {
+        return Err(EngineError::MediaTooLarge(reported_size));
+    }
+
+    let source_path = match existing_path {
+        Some(p) if is_regular_non_symlink(Path::new(&p)) => p,
+        _ => download_via_bridge(store, bridge, msg, element_id).await?,
+    };
+    if is_inside_upload_dir(Path::new(&source_path), cfg) {
+        return Err(EngineError::NotFound(
+            "media source lies in the writable upload_dir".into(),
+        ));
+    }
+
+    let src = PathBuf::from(source_path);
+    let max_bytes = cfg.max_file_bytes;
+    let msg_id = msg.native_msg_id;
+    let el_owned = element_id.to_string();
+    let (dest, actual_size, digest) = tokio::task::spawn_blocking(move || {
+        copy_and_hash_bounded(&src, &cache_root, msg_id, &el_owned, max_bytes)
+    })
+    .await
+    .map_err(|e| EngineError::Storage(e.to_string()))??;
+
+    let view = MediaView {
+        native_msg_id: msg.native_msg_id,
+        element_id: element_id.to_string(),
+        file_name,
+        local_path: dest.to_string_lossy().into_owned(),
+        size: actual_size,
+        sha256: Some(digest),
+        md5: None,
+    };
+    store.media().save(&view)?;
+    Ok(view)
+}
+
+pub(crate) fn ensure_cache_root(cfg: &MediaConfig) -> Result<PathBuf, EngineError> {
+    let root = cfg
+        .cache_dir
+        .as_deref()
+        .ok_or_else(|| EngineError::NotReady("media cache_dir is not configured".into()))?;
+    fs::create_dir_all(root)?;
+    fs::set_permissions(root, Permissions::from_mode(0o700))?;
+    let canon = fs::canonicalize(root)?;
+    if is_inside_upload_dir(&canon, cfg) {
+        return Err(EngineError::NotReady(
+            "media cache_dir must lie outside upload_dir".into(),
+        ));
+    }
+    Ok(canon)
+}
+
+// Lexical match: an attacker may have swapped parts of this path for symlinks.
+fn is_inside_upload_dir(path: &Path, cfg: &MediaConfig) -> bool {
+    let Some(upload) = cfg.upload_dir.as_deref() else {
+        return false;
+    };
+    path.starts_with(upload) || fs::canonicalize(upload).is_ok_and(|canon| path.starts_with(canon))
+}
+
+fn is_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn is_confined_regular_file(path: &Path, cache_root: &Path) -> bool {
+    is_regular_non_symlink(path)
+        && fs::canonicalize(path).is_ok_and(|canon| canon.starts_with(cache_root))
+}
+
+fn copy_and_hash_bounded(
+    src: &Path,
+    cache_root: &Path,
+    native_msg_id: u64,
+    element_id: &str,
+    max_bytes: u64,
+) -> Result<(PathBuf, u64, String), EngineError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(SAFE_OPEN_FLAGS)
+        .open(src)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(EngineError::NotFound(
+            "media source is not a regular file".into(),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(EngineError::MediaTooLarge(meta.len()));
+    }
+
+    let safe_el: String = element_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = cache_root.join(format!(".tmp_{native_msg_id}_{safe_el}_{seq}"));
+    let final_path = cache_root.join(format!("{native_msg_id}_{safe_el}.bin"));
+    let copy_res = stream_copy_and_hash(file, &tmp_path, max_bytes);
+    let (written, digest) = match copy_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+    fs::rename(&tmp_path, &final_path)?;
+    Ok((fs::canonicalize(&final_path)?, written, digest))
+}
+
+fn stream_copy_and_hash(
+    src_file: File,
+    tmp_path: &Path,
+    max_bytes: u64,
+) -> Result<(u64, String), EngineError> {
+    let mut reader = BufReader::new(src_file.take(max_bytes.saturating_add(1)));
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp_path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; HASH_CHUNK_BYTES];
+    let mut total = 0u64;
+
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > max_bytes {
+            return Err(EngineError::MediaTooLarge(total));
+        }
+        out.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+    }
+    out.flush()?;
+    Ok((total, hex::encode(hasher.finalize())))
+}
+
+fn find_media_meta(
+    msg: &MessageView,
+    element_id: &str,
+) -> Result<(String, u64, Option<String>), EngineError> {
+    for seg in &msg.segments {
+        match seg {
+            MessageSegment::Image {
+                element_id: id,
+                file_name,
+                path,
+                size,
+                ..
+            }
+            | MessageSegment::File {
+                element_id: id,
+                file_name,
+                path,
+                size,
+                ..
+            }
+            | MessageSegment::Record {
+                element_id: id,
+                file_name,
+                path,
+                size,
+                ..
+            }
+            | MessageSegment::Video {
+                element_id: id,
+                file_name,
+                path,
+                size,
+                ..
+            } if id == element_id => {
+                return Ok((file_name.clone(), *size, path.clone()));
+            }
+            _ => {}
+        }
+    }
+    Err(EngineError::NotFound(format!("media element {element_id}")))
+}
+
+async fn download_via_bridge(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    msg: &MessageView,
+    element_id: &str,
+) -> Result<String, EngineError> {
+    let peer_uid = match msg.conversation {
+        ConversationId::Group { group_id } => group_id.to_string(),
+        ConversationId::Private { uin } => resolve_uin_to_uid(store, bridge, uin)
+            .await
+            .ok_or_else(|| EngineError::NotReady("private peer uid unresolved".into()))?,
+    };
+    let params = json!({
+        "fileModelId": "0",
+        "downSourceType": 0,
+        "downloadSourceType": 0,
+        "triggerType": 1,
+        "msgId": msg.native_msg_id.to_string(),
+        "chatType": match msg.conversation.chat_type() {
+            ChatType::C2c => 1,
+            ChatType::Group => 2,
+            ChatType::Temp => 100,
+        },
+        "peerUid": peer_uid,
+        "elementId": element_id,
+        "thumbSize": 0,
+        "downloadType": 2,
+        "filePath": ""
+    });
+    let reply = bridge
+        .call(RpcCall::DownloadRichMedia { params }, MEDIA_RPC_TIMEOUT)
+        .await?;
+    let path = reply
+        .get("filePath")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| EngineError::NotFound("downloaded filePath missing".into()))?;
+    Ok(path.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use bridge::BridgeServer;
+
+    use super::*;
+
+    static MEDIA_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_path(label: &str, ext: &str) -> PathBuf {
+        let n = MEDIA_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "cym_media_{label}_{}_{n}.{ext}",
+            std::process::id()
+        ))
+    }
+
+    fn split_dirs(label: &str) -> (PathBuf, MediaConfig) {
+        let base = temp_path(label, "dir");
+        fs::create_dir_all(base.join("cache")).expect("mkdir cache");
+        fs::create_dir_all(base.join("upload")).expect("mkdir upload");
+        let cfg = MediaConfig {
+            max_file_bytes: 1024,
+            cache_dir: Some(base.join("cache")),
+            upload_dir: Some(base.join("upload")),
+        };
+        (base, cfg)
+    }
+
+    fn file_message(path: Option<String>, size: u64) -> MessageView {
+        MessageView {
+            onebot_id: 1,
+            native_msg_id: 77,
+            conversation: ConversationId::Group { group_id: 1 },
+            sender_uin: Some(100),
+            sender_uid: "u1".into(),
+            sender_name: "A".into(),
+            sender_card: None,
+            sender_role: None,
+            msg_seq: None,
+            temp_group_id: None,
+            msg_time_ms: 1_700_000_000_000,
+            segments: vec![MessageSegment::File {
+                element_id: "e1".into(),
+                file_name: "big.bin".into(),
+                path,
+                md5: None,
+                size,
+            }],
+            recalled: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn short_circuits_oversized_media_and_blocks_outside_outbound_paths() {
+        let db = temp_path("size", "redb");
+        let sock = temp_path("size", "sock");
+        let (base, cfg) = split_dirs("size");
+        let store = EngineStore::open(&db).expect("open store");
+        let (_server, handle, _events) = BridgeServer::bind(&sock).expect("bind");
+
+        let outside = vec![OutSegment::File {
+            path: "/etc/hosts".into(),
+            name: None,
+        }];
+        assert!(validate_outbound_segments(&outside, &cfg).is_err());
+
+        let err = fetch_media(&store, &handle, &cfg, &file_message(None, 2048), "e1")
+            .await
+            .expect_err("oversized media must fail closed");
+        assert!(matches!(err, EngineError::MediaTooLarge(2048)));
+
+        let in_upload = base.join("upload").join("sent.bin");
+        fs::write(&in_upload, b"x").expect("write");
+        let msg = file_message(Some(in_upload.to_string_lossy().into_owned()), 1);
+        let err = fetch_media(&store, &handle, &cfg, &msg, "e1")
+            .await
+            .expect_err("upload_dir sources must be refused");
+        assert!(matches!(err, EngineError::NotFound(_)));
+        let _ = fs::remove_file(&db);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn stages_private_copy_of_uploads_and_rejects_aliases() {
+        let (base, cfg) = split_dirs("alias");
+        let upload = base.join("upload");
+        let original = upload.join("report.txt");
+        fs::write(&original, b"hello").expect("write");
+        let prepared = prepare_outbound_segments(
+            &[OutSegment::File {
+                path: original.to_string_lossy().into_owned(),
+                name: None,
+            }],
+            &cfg,
+        )
+        .await
+        .expect("prepare");
+        let OutSegment::File { path, name } = &prepared.segments[0] else {
+            panic!("expected file");
+        };
+        let cache = fs::canonicalize(base.join("cache")).expect("canon");
+        assert!(Path::new(path).starts_with(&cache));
+        assert_eq!(name.as_deref(), Some("report.txt"));
+        fs::write(&original, b"swapped").expect("rewrite");
+        assert_eq!(fs::read(path).expect("read staged"), b"hello");
+
+        let secret = base.join("secret.txt");
+        fs::write(&secret, b"secret").expect("write secret");
+        std::os::unix::fs::symlink(&secret, upload.join("link.txt")).expect("symlink");
+        std::os::unix::fs::symlink(&base, upload.join("dirlink")).expect("dir symlink");
+        fs::hard_link(&secret, upload.join("hard.txt")).expect("hard link");
+        for name in ["link.txt", "dirlink/secret.txt", "hard.txt"] {
+            let seg = OutSegment::File {
+                path: upload.join(name).to_string_lossy().into_owned(),
+                name: None,
+            };
+            let res = prepare_outbound_segments(&[seg], &cfg).await;
+            assert!(matches!(res, Err(EngineError::NotFound(_))), "{name}");
+        }
+        prepared.cleanup();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refuses_cache_dir_inside_upload_dir() {
+        let (base, mut cfg) = split_dirs("nested");
+        cfg.cache_dir = Some(base.join("upload").join("cache"));
+        assert!(matches!(
+            ensure_cache_root(&cfg),
+            Err(EngineError::NotReady(_))
+        ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn sample_png_base64(width: u32, height: u32) -> String {
+        let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        png.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        format!(
+            "base64://{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        )
+    }
+
+    #[tokio::test]
+    async fn prepares_base64_and_file_uri_and_cleans_up_temp_files() {
+        let (stage, cfg) = split_dirs("stage");
+        let local_gif = stage.join("upload").join("anim.gif");
+        fs::write(&local_gif, b"GIF89a\x08\x00\x04\x00").expect("write gif");
+        let segs = vec![
+            OutSegment::Image {
+                path_or_url: sample_png_base64(16, 24),
+                summary: None,
+                sub_type: None,
+            },
+            OutSegment::Image {
+                path_or_url: format!("file://{}", local_gif.display()),
+                summary: None,
+                sub_type: None,
+            },
+        ];
+        let prepared = prepare_outbound_segments(&segs, &cfg)
+            .await
+            .expect("prepare");
+        let OutSegment::Image {
+            path_or_url: p0, ..
+        } = &prepared.segments[0]
+        else {
+            panic!("expected image");
+        };
+        let OutSegment::Image {
+            path_or_url: p1, ..
+        } = &prepared.segments[1]
+        else {
+            panic!("expected image");
+        };
+        let p0_path = PathBuf::from(p0);
+        assert!(p0_path.exists());
+        assert_eq!(prepared.image_meta.get(p0).map(|m| m.pic_type), Some(1001));
+        assert_eq!(prepared.image_meta.get(p1).map(|m| m.pic_type), Some(2000));
+        let p1_path = PathBuf::from(p1);
+        let cache = fs::canonicalize(stage.join("cache")).expect("canon");
+        assert!(p1_path.starts_with(&cache));
+        prepared.cleanup();
+        assert!(!p0_path.exists());
+        assert!(!p1_path.exists());
+        assert!(local_gif.exists());
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_base64_before_decoding() {
+        let cfg = MediaConfig {
+            max_file_bytes: 1024,
+            cache_dir: None,
+            upload_dir: None,
+        };
+        let huge = format!("base64://{}", "A".repeat(2048));
+        let err = prepare_outbound_segments(
+            &[OutSegment::Image {
+                path_or_url: huge,
+                summary: None,
+                sub_type: None,
+            }],
+            &cfg,
+        )
+        .await;
+        assert!(matches!(err, Err(EngineError::MediaTooLarge(_))));
+    }
+
+    #[test]
+    fn public_ip_guard_blocks_internal_ranges() {
+        assert!(!is_public_ip("127.0.0.1".parse().expect("ip")));
+        assert!(!is_public_ip("10.0.0.1".parse().expect("ip")));
+        assert!(!is_public_ip("172.16.5.4".parse().expect("ip")));
+        assert!(!is_public_ip("192.168.1.1".parse().expect("ip")));
+        assert!(!is_public_ip("169.254.169.254".parse().expect("ip")));
+        assert!(!is_public_ip("100.64.0.1".parse().expect("ip")));
+        assert!(!is_public_ip("::1".parse().expect("ip")));
+        assert!(!is_public_ip("fc00::1".parse().expect("ip")));
+        assert!(!is_public_ip("fe80::1".parse().expect("ip")));
+        assert!(!is_public_ip("::ffff:127.0.0.1".parse().expect("ip")));
+        assert!(is_public_ip("8.8.8.8".parse().expect("ip")));
+        assert!(is_public_ip("2606:4700:4700::1111".parse().expect("ip")));
+    }
+
+    #[test]
+    fn public_ip_guard_blocks_ipv6_tunnels_and_embedded_ipv4() {
+        for blocked in [
+            "64:ff9b::7f00:1",
+            "64:ff9b::a0a:1",
+            "64:ff9b:1::a0a:1",
+            "::127.0.0.1",
+            "::",
+            "2002:7f00:1::1",
+            "2001::1",
+            "2001:2::1",
+            "fec0::1",
+            "ff02::1",
+            "3fff::1",
+            "192.0.0.170",
+        ] {
+            assert!(!is_public_ip(blocked.parse().expect("ip")), "{blocked}");
+        }
+        assert!(is_public_ip("64:ff9b::808:808".parse().expect("ip")));
+        assert!(is_public_ip("2400:3200::1".parse().expect("ip")));
+    }
+
+    #[tokio::test]
+    async fn blocks_ssrf_urls_and_requires_explicit_upload_dir() {
+        let stage = temp_path("ssrf", "dir");
+        fs::create_dir_all(&stage).expect("mkdir");
+        let cached = stage.join("secret.bin");
+        fs::write(&cached, b"secret").expect("write");
+
+        let cfg = MediaConfig {
+            max_file_bytes: 1024,
+            cache_dir: Some(stage.clone()),
+            upload_dir: None,
+        };
+        let local_err = validate_outbound_segments(
+            &[OutSegment::File {
+                path: cached.to_string_lossy().into_owned(),
+                name: None,
+            }],
+            &cfg,
+        )
+        .expect_err("must reject local path without upload_dir");
+        assert!(matches!(local_err, EngineError::NotFound(_)));
+
+        for url in [
+            "http://127.0.0.1:1/x",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:127.0.0.1]:80/x",
+        ] {
+            let res = prepare_outbound_segments(
+                &[OutSegment::Image {
+                    path_or_url: url.into(),
+                    summary: None,
+                    sub_type: None,
+                }],
+                &cfg,
+            )
+            .await;
+            assert!(matches!(res, Err(EngineError::NotFound(_))));
+        }
+        let _ = fs::remove_dir_all(&stage);
+    }
+}

@@ -1,0 +1,10 @@
+#!/bin/sh
+# C compiler for the x86_64 musl target, used by crates with C parts such as ring.
+for arg; do
+  shift
+  case "$arg" in
+    --target=*) ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+done
+exec zig cc -target x86_64-linux-musl "$@"

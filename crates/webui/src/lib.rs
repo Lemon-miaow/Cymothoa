@@ -1,0 +1,793 @@
+//! Web administration console built on axum and maud.
+
+pub mod access;
+pub mod assets;
+mod handlers_ext;
+pub mod hooks;
+pub mod pages;
+pub mod pages_network;
+pub mod pages_ops;
+pub mod view;
+pub mod widgets;
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::extract::rejection::FormRejection;
+use axum::extract::{ConnectInfo, Extension, Form, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use control::{
+    ControlClient, ControlCommand, ControlData, CymothoaConfig, LogRing, MessageOrder, OutSegment,
+    OutboxConfig, WebUiConfig,
+};
+use serde::Deserialize;
+
+use crate::access::{
+    LoginRateLimiter, SessionStore, client_ip, constant_time_eq, extract_session_cookie,
+    is_authenticated, is_https_request, is_ip_allowed, is_trusted_host, is_valid_origin,
+};
+use crate::assets::{APP_CSS, APP_JS};
+use crate::hooks::{ActionRunner, NetworkAdmin, StaticNetworkAdmin, UnwiredActionRunner};
+use crate::view::{
+    format_conversation, format_conversation_key, parse_conversation_filter, parse_debug_target,
+};
+
+const SCREEN_CACHE_TTL: Duration = Duration::from_millis(500);
+const SCREEN_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct CachedScreen {
+    pub captured_at: Instant,
+    pub png: Vec<u8>,
+}
+
+pub type ScreenCache = Arc<tokio::sync::Mutex<Option<CachedScreen>>>;
+
+#[derive(Clone)]
+pub struct WebUiState {
+    pub client: ControlClient,
+    pub config: Arc<WebUiConfig>,
+    pub full_config: Arc<CymothoaConfig>,
+    pub logs: LogRing,
+    pub sessions: SessionStore,
+    pub login_limiter: LoginRateLimiter,
+    pub screen_cache: ScreenCache,
+    pub network: Arc<dyn NetworkAdmin>,
+    pub actions: Arc<dyn ActionRunner>,
+    pub takeover: Arc<AtomicBool>,
+}
+
+impl WebUiState {
+    pub fn new(client: ControlClient, config: Arc<WebUiConfig>) -> Self {
+        let full = CymothoaConfig {
+            webui: (*config).clone(),
+            ..CymothoaConfig::default()
+        };
+        Self::with_runtime(client, Arc::new(full), LogRing::new(200))
+    }
+
+    pub fn with_runtime(
+        client: ControlClient,
+        full_config: Arc<CymothoaConfig>,
+        logs: LogRing,
+    ) -> Self {
+        let config = Arc::new(full_config.webui.clone());
+        let network: Arc<dyn NetworkAdmin> =
+            Arc::new(StaticNetworkAdmin::from_config(&full_config.onebot));
+        Self {
+            client,
+            config,
+            full_config,
+            logs,
+            sessions: SessionStore::default(),
+            login_limiter: LoginRateLimiter::default(),
+            screen_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            network,
+            actions: Arc::new(UnwiredActionRunner),
+            takeover: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn with_hooks(
+        mut self,
+        network: Arc<dyn NetworkAdmin>,
+        actions: Arc<dyn ActionRunner>,
+    ) -> Self {
+        self.network = network;
+        self.actions = actions;
+        self
+    }
+}
+
+/// Builds the administration console router with IP allowlist, auth, CSRF, and SSE guards.
+pub fn build_router(state: WebUiState) -> Router {
+    let protected = protected_routes().layer(middleware::from_fn_with_state(
+        state.clone(),
+        auth_and_csrf_mw,
+    ));
+
+    Router::new()
+        .route("/assets/app.css", get(css_asset))
+        .route("/assets/app.js", get(js_asset))
+        .route("/auth", get(auth_page_handler))
+        .route("/login/auth", post(issue_session_handler))
+        .merge(protected)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            ip_allowlist_mw,
+        ))
+        .with_state(state)
+}
+
+fn protected_routes() -> Router<WebUiState> {
+    Router::new()
+        .route("/", get(overview_handler))
+        .route("/login", get(login_handler))
+        .route("/login/refresh-qr", post(refresh_qr_handler))
+        .route("/login/quick", post(quick_login_handler))
+        .route("/logout", post(logout_handler))
+        .route("/messages", get(messages_handler))
+        .route(
+            "/media/{native_msg_id}/{element_id}",
+            get(handlers_ext::media_proxy_handler),
+        )
+        .route("/outbox", get(outbox_handler))
+        .route("/outbox/config", post(outbox_config_handler))
+        .route("/network", get(handlers_ext::network_handler))
+        .route(
+            "/network/adapters/add",
+            post(handlers_ext::add_adapter_handler),
+        )
+        .route(
+            "/network/adapters/toggle",
+            post(handlers_ext::toggle_adapter_handler),
+        )
+        .route(
+            "/network/adapters/delete",
+            post(handlers_ext::delete_adapter_handler),
+        )
+        .route("/debug", get(debug_handler))
+        .route("/debug/send", post(debug_send_handler))
+        .route("/debug/action", post(handlers_ext::debug_action_handler))
+        .route("/alerts", get(alerts_handler))
+        .route("/alerts/{id}/ack", post(ack_alert_handler))
+        .route("/logs", get(logs_handler))
+        .route("/screen", get(handlers_ext::screen_page_handler))
+        .route(
+            "/screen/takeover",
+            post(handlers_ext::screen_takeover_handler),
+        )
+        .route("/screen/input", post(handlers_ext::screen_input_handler))
+        .route("/system", get(system_handler))
+        .route("/screen.png", get(screen_png_handler))
+        .route("/events/stream", get(sse_handler))
+}
+
+async fn css_asset() -> impl IntoResponse {
+    (
+        [
+            ("content-type", "text/css; charset=utf-8"),
+            ("cache-control", "no-cache"),
+        ],
+        APP_CSS,
+    )
+}
+
+async fn js_asset() -> impl IntoResponse {
+    (
+        [
+            ("content-type", "application/javascript; charset=utf-8"),
+            ("cache-control", "no-cache"),
+        ],
+        APP_JS,
+    )
+}
+
+async fn ip_allowlist_mw(State(state): State<WebUiState>, req: Request, next: Next) -> Response {
+    if !state.config.allowed_ips.is_empty() {
+        let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let client = client_ip(addr.ip(), req.headers(), &state.config.trusted_proxies);
+        if !is_ip_allowed(client, &state.config.allowed_ips) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    next.run(req).await
+}
+
+async fn auth_and_csrf_mw(State(state): State<WebUiState>, req: Request, next: Next) -> Response {
+    if !is_trusted_host(&state.config.password, req.headers()) {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
+    if !is_authenticated(&state.config.password, &state.sessions, req.headers()) {
+        if wants_html(req.headers()) {
+            return Redirect::to("/auth").into_response();
+        }
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if req.method() == Method::POST && !is_valid_origin(req.headers()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
+}
+
+fn wants_html(headers: &HeaderMap) -> bool {
+    headers
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("text/html"))
+}
+
+#[derive(Deserialize, Default)]
+struct AuthQuery {
+    err: Option<String>,
+}
+
+async fn auth_page_handler(Query(q): Query<AuthQuery>) -> impl IntoResponse {
+    pages::render_auth(q.err.is_some())
+}
+
+#[derive(Deserialize, Default)]
+struct AuthForm {
+    #[serde(default)]
+    password: String,
+}
+
+async fn issue_session_handler(
+    State(state): State<WebUiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    form: Result<Form<AuthForm>, FormRejection>,
+) -> Response {
+    if !is_valid_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let peer = connect_info
+        .map(|Extension(ci)| ci.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let client_ip = client_ip(peer, &headers, &state.config.trusted_proxies);
+    if !state.login_limiter.is_allowed(client_ip) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let form = form.ok();
+    let from_form = form.is_some();
+    let provided = extract_auth_password(&headers, form.map(|Form(f)| f.password));
+    let expected = &state.config.password;
+    if !expected.is_empty() && !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        state.login_limiter.record_failure(client_ip);
+        return if from_form {
+            Redirect::to("/auth?err=1").into_response()
+        } else {
+            StatusCode::UNAUTHORIZED.into_response()
+        };
+    }
+    state.login_limiter.clear(client_ip);
+    let Ok(token) = state.sessions.issue() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let secure = if is_https_request(&headers) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!("cym_session={token}; HttpOnly; SameSite=Strict; Path=/{secure}");
+    let mut resp = if from_form {
+        Redirect::to("/").into_response()
+    } else {
+        StatusCode::NO_CONTENT.into_response()
+    };
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert("set-cookie", val);
+    }
+    resp
+}
+
+fn extract_auth_password(headers: &HeaderMap, form_pw: Option<String>) -> String {
+    if let Some(pw) = form_pw {
+        return pw;
+    }
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_string()
+}
+
+async fn logout_handler(State(state): State<WebUiState>, headers: HeaderMap) -> Response {
+    if let Some(cookie) = headers.get("cookie").and_then(|v| v.to_str().ok())
+        && let Some(tok) = extract_session_cookie(cookie)
+    {
+        state.sessions.revoke(tok);
+    }
+    let secure = if is_https_request(&headers) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!("cym_session=; HttpOnly; SameSite=Strict; Path=/{secure}; Max-Age=0");
+    let mut resp = Redirect::to("/auth").into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert("set-cookie", val);
+    }
+    resp
+}
+
+async fn overview_handler(State(state): State<WebUiState>) -> impl IntoResponse {
+    let status = match state.client.request(ControlCommand::GetStatus).await {
+        Ok(ControlData::Status(s)) => s,
+        _ => Default::default(),
+    };
+    let login = match state.client.request(ControlCommand::GetLoginState).await {
+        Ok(ControlData::LoginState(l)) => l,
+        _ => Default::default(),
+    };
+    pages::render_overview(&status, &login)
+}
+
+async fn login_handler(State(state): State<WebUiState>) -> impl IntoResponse {
+    let login = match state.client.request(ControlCommand::GetLoginState).await {
+        Ok(ControlData::LoginState(s)) => s,
+        _ => Default::default(),
+    };
+    let accounts = match state.client.request(ControlCommand::GetLoginList).await {
+        Ok(ControlData::LoginList { accounts }) => accounts,
+        _ => Vec::new(),
+    };
+    pages::render_login(&login, &accounts)
+}
+
+async fn refresh_qr_handler(State(state): State<WebUiState>) -> impl IntoResponse {
+    let _ = state.client.request(ControlCommand::RefreshQr).await;
+    Redirect::to("/login")
+}
+
+#[derive(Deserialize)]
+struct QuickLoginForm {
+    uin: String,
+}
+
+async fn quick_login_handler(
+    State(state): State<WebUiState>,
+    Form(form): Form<QuickLoginForm>,
+) -> impl IntoResponse {
+    let uin = form.uin.trim().to_string();
+    if !uin.is_empty() {
+        let _ = state
+            .client
+            .request(ControlCommand::QuickLogin { uin })
+            .await;
+    }
+    Redirect::to("/login")
+}
+
+#[derive(Deserialize, Default)]
+struct MessagesQuery {
+    conv: Option<String>,
+    before: Option<i32>,
+}
+
+async fn messages_handler(
+    State(state): State<WebUiState>,
+    Query(q): Query<MessagesQuery>,
+) -> impl IntoResponse {
+    let conversation = q.conv.as_deref().and_then(parse_conversation_filter);
+    let cmd = ControlCommand::GetMessages {
+        conversation,
+        after_onebot_id: None,
+        before_onebot_id: q.before,
+        order: MessageOrder::Recent,
+        limit: 50,
+    };
+    let msgs = match state.client.request(cmd).await {
+        Ok(ControlData::Messages { messages }) => messages,
+        _ => Vec::new(),
+    };
+    let mut conv_map = BTreeMap::new();
+    for m in &msgs {
+        conv_map.insert(
+            format_conversation_key(m.conversation),
+            format_conversation(m.conversation),
+        );
+    }
+    if let Some(conv) = conversation {
+        conv_map.insert(format_conversation_key(conv), format_conversation(conv));
+    }
+    let next_cursor = (msgs.len() >= 50)
+        .then(|| msgs.last().map(|m| m.onebot_id))
+        .flatten();
+    let conv_options: Vec<(String, String)> = conv_map.into_iter().collect();
+    pages::render_messages(&msgs, q.conv.as_deref(), next_cursor, &conv_options)
+}
+
+async fn outbox_handler(State(state): State<WebUiState>) -> impl IntoResponse {
+    let jobs = match state
+        .client
+        .request(ControlCommand::GetOutbox { limit: 50 })
+        .await
+    {
+        Ok(ControlData::Outbox { jobs }) => jobs,
+        _ => Vec::new(),
+    };
+    pages::render_outbox(&jobs, &state.full_config.outbox)
+}
+
+#[derive(Deserialize)]
+struct OutboxConfigForm {
+    min_interval_ms: u64,
+    max_queue_len: usize,
+    send_timeout_ms: u64,
+}
+
+async fn outbox_config_handler(
+    State(state): State<WebUiState>,
+    Form(form): Form<OutboxConfigForm>,
+) -> impl IntoResponse {
+    let config = OutboxConfig {
+        min_interval_ms: form.min_interval_ms,
+        max_queue_len: form.max_queue_len.max(1),
+        send_timeout_ms: form.send_timeout_ms.max(1000),
+    };
+    let _ = state
+        .client
+        .request(ControlCommand::UpdateOutboxConfig { config })
+        .await;
+    Redirect::to("/outbox")
+}
+
+#[derive(Deserialize, Default)]
+struct DebugQuery {
+    res: Option<String>,
+}
+
+async fn debug_handler(Query(q): Query<DebugQuery>) -> impl IntoResponse {
+    pages_ops::render_debug(q.res.as_deref(), None, None, None)
+}
+
+#[derive(Deserialize)]
+struct DebugSendForm {
+    target_type: String,
+    target_id: String,
+    text: String,
+}
+
+async fn debug_send_handler(
+    State(state): State<WebUiState>,
+    Form(form): Form<DebugSendForm>,
+) -> impl IntoResponse {
+    let Some(conversation) = parse_debug_target(&form.target_type, &form.target_id) else {
+        return pages_ops::render_debug(Some("目标编号无效"), None, None, None);
+    };
+    let cmd = ControlCommand::SendMessage {
+        conversation,
+        segments: vec![OutSegment::Text { text: form.text }],
+        temp_group_id: None,
+    };
+    let msg = match state.client.request(cmd).await {
+        Ok(ControlData::Sent { job_id, onebot_id }) => {
+            format!("已提交 job_id={job_id} message_id={onebot_id:?}")
+        }
+        Ok(_) => "返回结构异常".into(),
+        Err(err) => format!("发送失败: {err}"),
+    };
+    pages_ops::render_debug(Some(&msg), None, None, None)
+}
+
+async fn alerts_handler(State(state): State<WebUiState>) -> impl IntoResponse {
+    let alerts = match state
+        .client
+        .request(ControlCommand::GetAlerts {
+            include_acked: true,
+        })
+        .await
+    {
+        Ok(ControlData::Alerts { alerts }) => alerts,
+        _ => Vec::new(),
+    };
+    pages::render_alerts(&alerts)
+}
+
+async fn ack_alert_handler(
+    State(state): State<WebUiState>,
+    Path(alert_id): Path<u64>,
+) -> impl IntoResponse {
+    let _ = state
+        .client
+        .request(ControlCommand::AckAlert { alert_id })
+        .await;
+    Redirect::to("/alerts")
+}
+
+async fn logs_handler(State(state): State<WebUiState>) -> impl IntoResponse {
+    let lines = state.logs.snapshot(200);
+    pages_ops::render_logs(&lines)
+}
+
+async fn system_handler(State(state): State<WebUiState>) -> impl IntoResponse {
+    pages_ops::render_system(&state.full_config)
+}
+
+async fn screen_png_handler(State(state): State<WebUiState>) -> Response {
+    let mut guard = state.screen_cache.lock().await;
+    if let Some(cached) = guard.as_ref()
+        && cached.captured_at.elapsed() < SCREEN_CACHE_TTL
+    {
+        return png_response(cached.png.clone());
+    }
+    let display = &state.full_config.host.display;
+    let mut cmd = tokio::process::Command::new("import");
+    cmd.args(["-window", "root", "png:-"])
+        .env("DISPLAY", display)
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(SCREEN_CMD_TIMEOUT, cmd.output()).await;
+    match out {
+        Ok(Ok(o)) if o.status.success() && !o.stdout.is_empty() => {
+            *guard = Some(CachedScreen {
+                captured_at: Instant::now(),
+                png: o.stdout.clone(),
+            });
+            png_response(o.stdout)
+        }
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+fn png_response(bytes: Vec<u8>) -> Response {
+    (
+        [("content-type", "image/png"), ("cache-control", "no-store")],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn sse_handler(State(state): State<WebUiState>) -> impl IntoResponse {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(32);
+    tokio::spawn(forward_sse_events(state.client.clone(), tx));
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+async fn forward_sse_events(
+    client: ControlClient,
+    tx: tokio::sync::mpsc::Sender<Result<SseEvent, Infallible>>,
+) {
+    let Ok(mut stream) = client.subscribe_events(None).await else {
+        return;
+    };
+    loop {
+        tokio::select! {
+            _ = tx.closed() => return,
+            next = stream.next_event() => match next {
+                Ok(Some(ev)) => {
+                    let Ok(json) = serde_json::to_string(&ev) else { continue };
+                    if tx.send(Ok(SseEvent::default().data(json))).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(None) | Err(_) => return,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use control::{ConversationId, LoginAccount, LoginStateView, MessageSegment, MessageView};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    fn test_app(password: &str) -> Router {
+        let mut full = CymothoaConfig::default();
+        full.webui.password = password.into();
+        full.webui.allowed_ips = vec!["127.0.0.1".into()];
+        let logs = LogRing::new(16);
+        logs.push("[host] booted");
+        let state = WebUiState::with_runtime(
+            ControlClient::new("/tmp/nonexistent_cym_ui.sock"),
+            Arc::new(full),
+            logs,
+        );
+        build_router(state)
+    }
+
+    #[tokio::test]
+    async fn enforces_ip_allowlist_auth_and_strict_csrf() {
+        let app = test_app("secret");
+        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234);
+
+        let mut blocked_req = HttpRequest::get("/").body(Body::empty()).expect("req");
+        blocked_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)),
+                1234,
+            )));
+        assert_eq!(
+            app.clone()
+                .oneshot(blocked_req)
+                .await
+                .expect("resp")
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let missing_ci = app
+            .clone()
+            .oneshot(HttpRequest::get("/").body(Body::empty()).expect("req"))
+            .await
+            .expect("resp");
+        assert_eq!(missing_ci.status(), StatusCode::FORBIDDEN);
+
+        let mut unauth_req = HttpRequest::get("/").body(Body::empty()).expect("req");
+        unauth_req.extensions_mut().insert(ConnectInfo(local));
+        assert_eq!(
+            app.clone()
+                .oneshot(unauth_req)
+                .await
+                .expect("resp")
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut csrf_req = HttpRequest::post("/network/adapters/add")
+            .header("authorization", "Bearer secret")
+            .header("host", "127.0.0.1:3000")
+            .body(Body::empty())
+            .expect("req");
+        csrf_req.extensions_mut().insert(ConnectInfo(local));
+        assert_eq!(
+            app.oneshot(csrf_req).await.expect("resp").status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn adapter_mutation_validates_and_screen_input_requires_takeover() {
+        let app = test_app("secret");
+        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234);
+
+        // Invalid adapter (ws_client with http:// URL) redirects with err query.
+        let mut bad_ad = HttpRequest::post("/network/adapters/add")
+            .header("authorization", "Bearer secret")
+            .header("host", "127.0.0.1:3000")
+            .header("origin", "http://127.0.0.1:3000")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(
+                "name=bad&kind=ws_client&url=http://wrong&heartbeat_ms=15000&reconnect_ms=2000",
+            ))
+            .expect("req");
+        bad_ad.extensions_mut().insert(ConnectInfo(local));
+        let resp = app.clone().oneshot(bad_ad).await.expect("resp");
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(
+            resp.headers()["location"]
+                .to_str()
+                .expect("loc")
+                .starts_with("/network?err=")
+        );
+
+        // Screen input is forbidden while takeover is disabled.
+        let mut input_req = HttpRequest::post("/screen/input")
+            .header("authorization", "Bearer secret")
+            .header("host", "127.0.0.1:3000")
+            .header("origin", "http://127.0.0.1:3000")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("kind=key&key=Return"))
+            .expect("req");
+        input_req.extensions_mut().insert(ConnectInfo(local));
+        assert_eq!(
+            app.oneshot(input_req).await.expect("resp").status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn renders_qr_svg_and_escapes_untrusted_html() {
+        let msg = MessageView {
+            onebot_id: 1,
+            native_msg_id: 10,
+            conversation: ConversationId::Group { group_id: 99 },
+            sender_uin: Some(12345),
+            sender_uid: "u1".into(),
+            sender_name: "<script>alert(1)</script>".into(),
+            sender_card: None,
+            sender_role: None,
+            msg_seq: None,
+            temp_group_id: None,
+            msg_time_ms: 1_700_000_000_000,
+            segments: vec![
+                MessageSegment::Text {
+                    text: "<b>xss</b>".into(),
+                },
+                MessageSegment::Image {
+                    element_id: "e1".into(),
+                    file_name: "a.png".into(),
+                    md5: None,
+                    size: 10,
+                    is_gif: false,
+                    path: None,
+                    summary: None,
+                    sub_type: None,
+                },
+            ],
+            recalled: false,
+        };
+        let html = pages::render_messages(&[msg], None, Some(1), &[]).into_string();
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("/media/10/e1"));
+
+        let login = LoginStateView {
+            qr_url: Some("https://login.example/p?k=test".into()),
+            ..LoginStateView::default()
+        };
+        let acc = LoginAccount {
+            uin: "1000000002".into(),
+            nickname: "Tester".into(),
+            quick_login: true,
+        };
+        let login_html = pages::render_login(&login, &[acc]).into_string();
+        assert!(login_html.contains("<svg"));
+        assert!(login_html.contains("1000000002"));
+    }
+
+    #[tokio::test]
+    async fn rejects_dash_prefixed_keysym_and_rate_limits_login() {
+        let app = test_app("secret");
+        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234);
+
+        let mut enable = HttpRequest::post("/screen/takeover")
+            .header("authorization", "Bearer secret")
+            .header("host", "127.0.0.1:3000")
+            .header("origin", "http://127.0.0.1:3000")
+            .body(Body::empty())
+            .expect("req");
+        enable.extensions_mut().insert(ConnectInfo(local));
+        let _ = app.clone().oneshot(enable).await.expect("enable");
+
+        let mut bad_key = HttpRequest::post("/screen/input")
+            .header("authorization", "Bearer secret")
+            .header("host", "127.0.0.1:3000")
+            .header("origin", "http://127.0.0.1:3000")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("kind=key&key=--repeat"))
+            .expect("req");
+        bad_key.extensions_mut().insert(ConnectInfo(local));
+        assert_eq!(
+            app.clone().oneshot(bad_key).await.expect("resp").status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        for attempt in 0..11 {
+            let mut auth = HttpRequest::post("/login/auth")
+                .header("host", "127.0.0.1:3000")
+                .header("origin", "http://127.0.0.1:3000")
+                .header("authorization", "Bearer wrong")
+                .body(Body::empty())
+                .expect("req");
+            auth.extensions_mut().insert(ConnectInfo(local));
+            let st = app.clone().oneshot(auth).await.expect("resp").status();
+            let expected = match attempt {
+                0..10 => StatusCode::UNAUTHORIZED,
+                _ => StatusCode::TOO_MANY_REQUESTS,
+            };
+            assert_eq!(st, expected);
+        }
+    }
+}

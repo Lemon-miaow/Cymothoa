@@ -1,0 +1,29 @@
+//! Shared domain types, configuration, and engine control socket protocol.
+
+mod actions;
+mod client;
+mod config;
+mod events;
+mod logs;
+mod protocol;
+mod types;
+
+pub use actions::{AccountAction, FileAction, GroupExtAction, MessageAction};
+pub use bridge::{ChatType, Peer};
+pub use client::{ControlClient, ControlEventStream, MAX_CONTROL_LINE_BYTES, read_bounded_line};
+pub use config::{
+    AdapterConfig, AdapterKind, AdapterRuntimeStatus, CymothoaConfig, HostConfig, LoaderConfig,
+    MediaConfig, OneBotConfig, WebUiConfig, WsRole, is_loopback_host,
+};
+pub use events::{EmojiLikeItem, MessageFormat, NoticeEvent, RequestEvent};
+pub use logs::LogRing;
+pub use protocol::{
+    ControlCommand, ControlData, ControlError, ControlEvent, ControlFrame, ControlReply,
+    ControlRequest, ErrorCode, GroupAdminAction,
+};
+pub use types::{
+    AccountInfo, AlertSeverity, AlertView, ConversationId, ConversationRecord, EngineStatusView,
+    ForwardNode, ForwardNodeView, FriendInfo, GroupInfo, GroupMemberInfo, IdentityStatus,
+    LoginAccount, LoginStateView, MediaView, MessageOrder, MessageSegment, MessageView, NoticeKind,
+    OutSegment, OutboxConfig, OutboxStatus, OutboxView,
+};

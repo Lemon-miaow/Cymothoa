@@ -1,0 +1,9 @@
+[alias]
+xtask = "run --package xtask --"
+
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+
+[env]
+CC_x86_64_unknown_linux_musl = { value = "tools/zig-cc-musl", relative = true }
+AR_x86_64_unknown_linux_musl = { value = "tools/zig-ar", relative = true }

@@ -1,0 +1,19 @@
+#cloud-config
+package_update: true
+packages:
+  - xvfb
+  - xauth
+  - openbox
+  - ca-certificates
+  - curl
+
+users:
+  - name: desktop
+    shell: /bin/bash
+    create_home: true
+
+runcmd:
+  - mkdir -p /etc/cymothoa /var/lib/cymothoa /usr/lib/cymothoa/loaders
+  - chown -R desktop:desktop /var/lib/cymothoa
+  - systemctl daemon-reload
+  - systemctl enable cymothoa-xvfb.service cymothoa-openbox.service cymothoa.service
