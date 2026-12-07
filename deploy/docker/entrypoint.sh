@@ -2,8 +2,8 @@
 set -euo pipefail
 
 if [ ! -x /opt/QQ/qq ]; then
-  : "${HOST_PKG_URL:?HOST_PKG_URL is required on first start}"
-  : "${HOST_PKG_SHA256:?HOST_PKG_SHA256 is required to verify host package}"
+  : "${HOST_PKG_URL:=https://qqdl.gtimg.cn/qqfile/QQNT/9.9.37/beta/816b3c79/linuxqq_3.2.35-54395_amd64.deb}"
+  : "${HOST_PKG_SHA256:=7de03862327abbd16da27130413698c9517782b27194afc593bc3abf9b55f9ac}"
   tmp_deb="$(mktemp /tmp/host_pkg.XXXXXX.deb)"
   trap 'rm -f "$tmp_deb"' EXIT
   curl --proto '=https' --tlsv1.2 -fsSL "$HOST_PKG_URL" -o "$tmp_deb"
