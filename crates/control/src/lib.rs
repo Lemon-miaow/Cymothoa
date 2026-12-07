@@ -6,6 +6,8 @@ mod config;
 mod events;
 mod logs;
 mod protocol;
+mod secrets;
+mod source;
 mod types;
 
 pub use actions::{AccountAction, FileAction, GroupExtAction, MessageAction};
@@ -21,6 +23,8 @@ pub use protocol::{
     ControlCommand, ControlData, ControlError, ControlEvent, ControlFrame, ControlReply,
     ControlRequest, ErrorCode, GroupAdminAction,
 };
+pub use secrets::{GeneratedSecrets, fill_listener_tokens};
+pub use source::{allows_any_source, is_source_allowed, local_network_sources};
 pub use types::{
     AccountInfo, AlertSeverity, AlertView, ConversationId, ConversationRecord, EngineStatusView,
     ForwardNode, ForwardNodeView, FriendInfo, GroupInfo, GroupMemberInfo, IdentityStatus,

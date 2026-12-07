@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use control::{ControlClient, CymothoaConfig};
+use control::{ControlClient, CymothoaConfig, GeneratedSecrets, allows_any_source};
 use engine::{AlertFilter, EngineOptions, EngineStore, run_engine};
 use onebot::AdapterManager;
-use supervisor::{LogRing, SupervisorRuntime, run_supervisor};
+use supervisor::{LogRing, SupervisorRuntime, load_or_create_secrets, run_supervisor};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use webui::{WebUiState, build_router as build_webui_router};
@@ -91,16 +91,44 @@ async fn run_engine_cmd(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn load_supervisor_config(config_path: Option<&Path>) -> Result<CymothoaConfig, String> {
-    let config = load_config_strict(config_path)?;
-    config.validate_security()?;
+fn load_supervisor_config(
+    config_path: Option<&Path>,
+) -> Result<(CymothoaConfig, GeneratedSecrets), String> {
+    let mut config = load_config_strict(config_path)?;
     ensure_private_data_dir(&config.data_dir)?;
-    Ok(config)
+    let secrets = load_or_create_secrets(&config.data_dir).map_err(|e| e.to_string())?;
+    config.fill_missing_secrets(&secrets);
+    config.validate_security()?;
+    report_generated_secrets(&config, &secrets);
+    warn_open_sources(&config);
+    Ok((config, secrets))
+}
+
+fn report_generated_secrets(cfg: &CymothoaConfig, secrets: &GeneratedSecrets) {
+    if cfg.webui.password == secrets.webui_password {
+        eprintln!("generated console password: {}", secrets.webui_password);
+    }
+    let adapters = cfg.onebot.effective_adapters();
+    if adapters.iter().any(|a| a.token == secrets.onebot_token) {
+        eprintln!("generated onebot access token: {}", secrets.onebot_token);
+    }
+}
+
+fn warn_open_sources(cfg: &CymothoaConfig) {
+    let lists = [
+        ("webui.allowed_ips", &cfg.webui.allowed_ips),
+        ("onebot.allowed_ips", &cfg.onebot.allowed_ips),
+    ];
+    for (field, entries) in lists {
+        if allows_any_source(entries) {
+            eprintln!("warning: {field} accepts connections from any address");
+        }
+    }
 }
 
 async fn run_supervisor_cmd(args: &[String]) -> ExitCode {
     let config_path = flag_value(args, "--config");
-    let config = match load_supervisor_config(config_path.as_deref()) {
+    let (config, secrets) = match load_supervisor_config(config_path.as_deref()) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("config error: {err}");
@@ -118,6 +146,7 @@ async fn run_supervisor_cmd(args: &[String]) -> ExitCode {
         &config,
         config_path.as_deref(),
         &control_sock,
+        &secrets.onebot_token,
         logs.clone(),
         &shutdown,
     )
@@ -153,11 +182,16 @@ async fn bind_and_spawn_services(
     cfg: &CymothoaConfig,
     config_path: Option<&Path>,
     control_sock: &Path,
+    generated_token: &str,
     logs: LogRing,
     shutdown: &watch::Receiver<bool>,
 ) -> Result<(AdapterManager, Vec<tokio::task::JoinHandle<()>>), String> {
     let client = ControlClient::new(control_sock);
-    let manager = AdapterManager::new(client.clone(), shutdown.clone());
+    let manager = AdapterManager::new(
+        client.clone(),
+        shutdown.clone(),
+        cfg.onebot.allowed_ips.clone(),
+    );
     manager.reload(cfg.onebot.effective_adapters()).await?;
 
     let ui_l = TcpListener::bind(&cfg.webui.bind)
@@ -167,6 +201,7 @@ async fn bind_and_spawn_services(
         manager.clone(),
         cfg.clone(),
         config_path.map(Path::to_path_buf),
+        generated_token.to_owned(),
     ));
     let action_runner = Arc::new(hooks::OneBotActionRunner::new(
         client.clone(),
@@ -290,4 +325,34 @@ fn load_config_strict(path: Option<&Path>) -> Result<CymothoaConfig, String> {
     };
     let raw = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
     toml::from_str(&raw).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONTAINER_CONFIG: &str = include_str!("../../../deploy/docker/config.toml");
+
+    #[test]
+    fn container_config_starts_with_generated_secrets_and_reuses_them() {
+        let dir = std::env::temp_dir().join(format!("cym_boot_{}", std::process::id()));
+        let data_dir = dir.join("data");
+        let config_path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let raw = CONTAINER_CONFIG.replace("/var/lib/cymothoa", &data_dir.to_string_lossy());
+        std::fs::write(&config_path, raw).expect("write test config");
+
+        let (cfg, secrets) = load_supervisor_config(Some(&config_path)).expect("first boot");
+        assert_eq!(cfg.webui.password, secrets.webui_password);
+        assert_eq!(secrets.webui_password.len(), 32);
+        let adapters = cfg.onebot.effective_adapters();
+        assert!(!adapters.is_empty());
+        assert!(adapters.iter().all(|a| a.token == secrets.onebot_token));
+
+        let (_, again) = load_supervisor_config(Some(&config_path)).expect("second boot");
+        assert_eq!(again.webui_password, secrets.webui_password);
+        assert_eq!(again.onebot_token, secrets.onebot_token);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

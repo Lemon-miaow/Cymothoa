@@ -55,11 +55,16 @@ pub struct AdapterManager {
     signal_tx: broadcast::Sender<HubSignal>,
     self_id_tx: watch::Sender<u64>,
     ready_tx: watch::Sender<bool>,
+    allowed_ips: Arc<Vec<String>>,
     inner: Arc<Mutex<ManagerInner>>,
 }
 
 impl AdapterManager {
-    pub fn new(client: ControlClient, shutdown: watch::Receiver<bool>) -> Self {
+    pub fn new(
+        client: ControlClient,
+        shutdown: watch::Receiver<bool>,
+        allowed_ips: Vec<String>,
+    ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
@@ -73,6 +78,7 @@ impl AdapterManager {
             signal_tx: signal_tx.clone(),
             self_id_tx: self_id_tx.clone(),
             ready_tx: ready_tx.clone(),
+            allowed_ips: Arc::new(allowed_ips),
             inner: Arc::new(Mutex::new(ManagerInner {
                 configured: Vec::new(),
                 running: HashMap::new(),
@@ -259,7 +265,7 @@ impl AdapterManager {
         let (event_tx, _) = broadcast::channel(16);
         let state = OneBotState {
             client: self.client.clone(),
-            config: Arc::new(adapter_to_onebot_config(&adapter)),
+            config: Arc::new(adapter_to_onebot_config(&adapter, &self.allowed_ips)),
             event_tx,
             self_id_rx: self.self_id_tx.subscribe(),
             media_base,
@@ -298,7 +304,7 @@ impl AdapterManager {
         ));
         let state = OneBotState {
             client: self.client.clone(),
-            config: Arc::new(adapter_to_onebot_config(&adapter)),
+            config: Arc::new(adapter_to_onebot_config(&adapter, &self.allowed_ips)),
             event_tx,
             self_id_rx: self.self_id_tx.subscribe(),
             media_base,
@@ -522,12 +528,13 @@ fn record_error(errors: &Arc<StdMutex<AdapterErrorState>>, msg: String) {
     }
 }
 
-fn adapter_to_onebot_config(adapter: &AdapterConfig) -> OneBotConfig {
+fn adapter_to_onebot_config(adapter: &AdapterConfig, allowed_ips: &[String]) -> OneBotConfig {
     OneBotConfig {
         access_token: adapter.token.clone(),
         post_secret: adapter.post_secret.clone(),
         heartbeat_interval_ms: adapter.heartbeat_ms,
         message_format: adapter.format,
+        allowed_ips: allowed_ips.to_vec(),
         ..OneBotConfig::default()
     }
 }
@@ -682,7 +689,11 @@ mod tests {
     #[tokio::test]
     async fn hot_reloads_http_adapter_releases_port_and_rejects_invalid_config() {
         let (stop_tx, stop_rx) = watch::channel(false);
-        let mgr = AdapterManager::new(ControlClient::new("/tmp/nonexistent_cym_mgr.sock"), stop_rx);
+        let mgr = AdapterManager::new(
+            ControlClient::new("/tmp/nonexistent_cym_mgr.sock"),
+            stop_rx,
+            control::local_network_sources(),
+        );
 
         let port1 = free_port().await;
         let port2 = free_port().await;
@@ -739,7 +750,11 @@ mod tests {
     #[tokio::test]
     async fn rolls_back_previous_adapter_when_reload_bind_fails() {
         let (stop_tx, stop_rx) = watch::channel(false);
-        let mgr = AdapterManager::new(ControlClient::new("/tmp/nonexistent_cym_rb.sock"), stop_rx);
+        let mgr = AdapterManager::new(
+            ControlClient::new("/tmp/nonexistent_cym_rb.sock"),
+            stop_rx,
+            control::local_network_sources(),
+        );
         let port = free_port().await;
         let initial = AdapterConfig {
             name: "http-1".into(),

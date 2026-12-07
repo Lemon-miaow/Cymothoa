@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::events::MessageFormat;
+use crate::source::{local_network_sources, validate_sources};
 use crate::types::OutboxConfig;
 
 /// Returns true when the bind address targets a loopback interface.
@@ -46,6 +47,8 @@ impl CymothoaConfig {
                 self.webui.bind
             ));
         }
+        validate_sources("webui.allowed_ips", &self.webui.allowed_ips)?;
+        validate_sources("onebot.allowed_ips", &self.onebot.allowed_ips)?;
         OneBotConfig::validate_adapters(&self.onebot.effective_adapters())
     }
 }
@@ -351,6 +354,7 @@ pub struct OneBotConfig {
     pub message_format: MessageFormat,
     #[serde(default)]
     pub adapters: Vec<AdapterConfig>,
+    pub allowed_ips: Vec<String>,
 }
 
 impl Default for OneBotConfig {
@@ -365,6 +369,7 @@ impl Default for OneBotConfig {
             heartbeat_interval_ms: 15_000,
             message_format: MessageFormat::Array,
             adapters: Vec::new(),
+            allowed_ips: local_network_sources(),
         }
     }
 }
@@ -465,7 +470,7 @@ impl Default for WebUiConfig {
         Self {
             bind: "127.0.0.1:3000".into(),
             password: String::new(),
-            allowed_ips: vec!["127.0.0.1".into(), "::1".into()],
+            allowed_ips: local_network_sources(),
             trusted_proxies: Vec::new(),
         }
     }
@@ -487,6 +492,7 @@ mod tests {
             heartbeat_interval_ms: 10_000,
             message_format: MessageFormat::String,
             adapters: Vec::new(),
+            allowed_ips: Vec::new(),
         };
         let list = cfg.effective_adapters();
         assert_eq!(list.len(), 4);
@@ -553,5 +559,8 @@ mod tests {
 
         cfg.onebot.access_token = "strong-ob-token".into();
         assert!(cfg.validate_security().is_ok());
+
+        cfg.onebot.allowed_ips = vec!["lan".into()];
+        assert!(cfg.validate_security().is_err());
     }
 }

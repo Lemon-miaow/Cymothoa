@@ -6,7 +6,7 @@ use crate::widgets::{badge, card, page_shell_with_header};
 
 pub fn render_network(
     statuses: &[AdapterRuntimeStatus],
-    _adapters: &[AdapterConfig],
+    adapters: &[AdapterConfig],
     flash_err: Option<&str>,
     flash_ok: Option<&str>,
 ) -> Markup {
@@ -38,7 +38,7 @@ pub fn render_network(
                 div class="value" { (error_total) }
             }
         }
-        (card("OneBot v11 适配器列表", render_adapter_table(statuses)))
+        (card("OneBot v11 适配器列表", render_adapter_table(statuses, adapters)))
     };
     page_shell_with_header(
         "网络适配器",
@@ -50,7 +50,7 @@ pub fn render_network(
     )
 }
 
-fn render_adapter_table(statuses: &[AdapterRuntimeStatus]) -> Markup {
+fn render_adapter_table(statuses: &[AdapterRuntimeStatus], adapters: &[AdapterConfig]) -> Markup {
     html! {
         @if statuses.is_empty() {
             div class="empty-state" { "暂无已配置的 OneBot 适配器，点击右上角按钮即可在线添加。" }
@@ -70,7 +70,7 @@ fn render_adapter_table(statuses: &[AdapterRuntimeStatus]) -> Markup {
                     }
                     tbody {
                         @for st in statuses {
-                            (render_adapter_row(st))
+                            (render_adapter_row(st, adapter_token(adapters, &st.name)))
                         }
                     }
                 }
@@ -79,7 +79,12 @@ fn render_adapter_table(statuses: &[AdapterRuntimeStatus]) -> Markup {
     }
 }
 
-fn render_adapter_row(st: &AdapterRuntimeStatus) -> Markup {
+fn adapter_token<'a>(adapters: &'a [AdapterConfig], name: &str) -> Option<&'a str> {
+    let adapter = adapters.iter().find(|a| a.name == name)?;
+    (!adapter.token.is_empty()).then_some(adapter.token.as_str())
+}
+
+fn render_adapter_row(st: &AdapterRuntimeStatus, token: Option<&str>) -> Markup {
     let st_badge = adapter_badge(st.enabled, st.running, st.last_error.is_some());
     let kind_cls = format!("kind-pill kind-{}", st.kind.as_str());
     html! {
@@ -90,6 +95,10 @@ fn render_adapter_row(st: &AdapterRuntimeStatus) -> Markup {
                 code { (st.endpoint) }
                 " "
                 button type="button" class="secondary btn-sm" data-copy=(st.endpoint) { "复制" }
+                @if let Some(token) = token {
+                    " "
+                    button type="button" class="secondary btn-sm" data-copy=(token) { "复制令牌" }
+                }
             }
             td class="muted" { (format!("{:?} · {}", st.format, st.role.header_value())) }
             td { (badge(&st_badge)) }

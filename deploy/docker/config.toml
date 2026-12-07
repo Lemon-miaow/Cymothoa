@@ -1,0 +1,12 @@
+# Container defaults. Empty secrets are generated into data_dir on first start.
+data_dir = "/var/lib/cymothoa"
+
+[host]
+home_dir = "/home/desktop"
+
+[onebot]
+http_bind = "0.0.0.0:5700"
+ws_bind = "0.0.0.0:6700"
+
+[webui]
+bind = "0.0.0.0:3000"

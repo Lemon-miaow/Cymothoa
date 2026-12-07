@@ -27,13 +27,13 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use control::{
     ControlClient, ControlCommand, ControlData, CymothoaConfig, LogRing, MessageOrder, OutSegment,
-    OutboxConfig, WebUiConfig,
+    OutboxConfig, WebUiConfig, is_source_allowed,
 };
 use serde::Deserialize;
 
 use crate::access::{
     LoginRateLimiter, SessionStore, client_ip, constant_time_eq, extract_session_cookie,
-    is_authenticated, is_https_request, is_ip_allowed, is_trusted_host, is_valid_origin,
+    is_authenticated, is_https_request, is_trusted_host, is_valid_origin,
 };
 use crate::assets::{APP_CSS, APP_JS};
 use crate::hooks::{ActionRunner, NetworkAdmin, StaticNetworkAdmin, UnwiredActionRunner};
@@ -192,14 +192,12 @@ async fn js_asset() -> impl IntoResponse {
 }
 
 async fn ip_allowlist_mw(State(state): State<WebUiState>, req: Request, next: Next) -> Response {
-    if !state.config.allowed_ips.is_empty() {
-        let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
-            return StatusCode::FORBIDDEN.into_response();
-        };
-        let client = client_ip(addr.ip(), req.headers(), &state.config.trusted_proxies);
-        if !is_ip_allowed(client, &state.config.allowed_ips) {
-            return StatusCode::FORBIDDEN.into_response();
-        }
+    let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let client = client_ip(addr.ip(), req.headers(), &state.config.trusted_proxies);
+    if !is_source_allowed(client, &state.config.allowed_ips) {
+        return StatusCode::FORBIDDEN.into_response();
     }
     next.run(req).await
 }

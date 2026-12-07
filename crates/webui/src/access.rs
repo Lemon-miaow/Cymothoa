@@ -116,17 +116,6 @@ pub fn is_https_request(headers: &HeaderMap) -> bool {
         .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
 }
 
-/// Validates whether a canonicalized client IP is permitted by the configured allowlist.
-pub fn is_ip_allowed(client_ip: IpAddr, allowed: &[String]) -> bool {
-    if allowed.is_empty() {
-        return true;
-    }
-    let canonical = client_ip.to_canonical().to_string();
-    allowed
-        .iter()
-        .any(|entry| entry == "*" || entry == &canonical)
-}
-
 /// Validates bearer password or issued session cookie using constant-time comparison.
 pub fn is_authenticated(
     expected_password: &str,
@@ -242,9 +231,9 @@ mod tests {
         let mapped = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 0x0001));
         let remote = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
         let allow = vec!["127.0.0.1".into()];
-        assert!(is_ip_allowed(local, &allow));
-        assert!(is_ip_allowed(mapped, &allow));
-        assert!(!is_ip_allowed(remote, &allow));
+        assert!(control::is_source_allowed(local, &allow));
+        assert!(control::is_source_allowed(mapped, &allow));
+        assert!(!control::is_source_allowed(remote, &allow));
 
         let mut headers = HeaderMap::new();
         headers.insert("host", HeaderValue::from_static("127.0.0.1:3000"));

@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use control::{AdapterConfig, AdapterRuntimeStatus, ControlClient, CymothoaConfig, OneBotConfig};
+use control::{
+    AdapterConfig, AdapterRuntimeStatus, ControlClient, CymothoaConfig, OneBotConfig,
+    fill_listener_tokens,
+};
 use onebot::{AdapterManager, dispatch_action};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -12,6 +15,7 @@ pub struct LiveNetworkAdmin {
     manager: AdapterManager,
     config: Arc<Mutex<CymothoaConfig>>,
     config_path: Option<PathBuf>,
+    generated_token: String,
 }
 
 impl LiveNetworkAdmin {
@@ -19,11 +23,13 @@ impl LiveNetworkAdmin {
         manager: AdapterManager,
         config: CymothoaConfig,
         config_path: Option<PathBuf>,
+        generated_token: String,
     ) -> Self {
         Self {
             manager,
             config: Arc::new(Mutex::new(config)),
             config_path,
+            generated_token,
         }
     }
 }
@@ -37,8 +43,12 @@ impl NetworkAdmin for LiveNetworkAdmin {
         Box::pin(async move { self.manager.current_adapters().await })
     }
 
-    fn apply_adapters(&self, adapters: Vec<AdapterConfig>) -> BoxFuture<'_, Result<(), String>> {
+    fn apply_adapters(
+        &self,
+        mut adapters: Vec<AdapterConfig>,
+    ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
+            fill_listener_tokens(&mut adapters, &self.generated_token);
             OneBotConfig::validate_adapters(&adapters)?;
             self.manager.reload(adapters.clone()).await?;
             let mut guard = self.config.lock().await;

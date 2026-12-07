@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -12,7 +13,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use control::{
     AdapterKind, ControlClient, ControlCommand, ControlData, ControlError, ErrorCode, OneBotConfig,
-    WsRole,
+    WsRole, is_source_allowed,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
@@ -68,6 +69,10 @@ pub fn build_router(state: OneBotState) -> Router {
         .route("/media/{native_msg_id}/{element_id}", get(get_media))
         .route("/{action}", post(http_action_post).get(http_action_get))
         .layer(middleware::from_fn(reject_cross_site_mw))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            reject_foreign_source_mw,
+        ))
         .with_state(state)
 }
 
@@ -77,6 +82,10 @@ pub fn build_http_router(state: OneBotState) -> Router {
         .route("/media/{native_msg_id}/{element_id}", get(get_media))
         .route("/{action}", post(http_action_post).get(http_action_get))
         .layer(middleware::from_fn(reject_cross_site_mw))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            reject_foreign_source_mw,
+        ))
         .with_state(state)
 }
 
@@ -88,7 +97,26 @@ pub fn build_ws_router(state: OneBotState) -> Router {
         .route("/api", get(ws_upgrade_api))
         .route("/event", get(ws_upgrade_event))
         .layer(middleware::from_fn(reject_cross_site_mw))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            reject_foreign_source_mw,
+        ))
         .with_state(state)
+}
+
+async fn reject_foreign_source_mw(
+    State(state): State<OneBotState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    if !peer.is_some_and(|ip| is_source_allowed(ip, &state.config.allowed_ips)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
 }
 
 async fn reject_cross_site_mw(req: Request, next: Next) -> Response {
@@ -467,6 +495,7 @@ fn map_media_error(code: ErrorCode) -> StatusCode {
 mod tests {
     use std::time::Duration;
 
+    use axum::Extension;
     use axum::http::Request;
     use futures_util::{SinkExt, StreamExt};
     use tokio::net::TcpListener;
@@ -493,10 +522,37 @@ mod tests {
         (state, event_tx)
     }
 
+    fn app_from(state: OneBotState, peer: [u8; 4]) -> Router {
+        build_router(state).layer(Extension(ConnectInfo(SocketAddr::from((peer, 40000)))))
+    }
+
+    fn local_app(state: OneBotState) -> Router {
+        app_from(state, [127, 0, 0, 1])
+    }
+
+    #[tokio::test]
+    async fn rejects_sources_outside_allowed_ranges() {
+        let request = || {
+            Request::get("/get_version_info?access_token=tok123")
+                .body(Body::empty())
+                .expect("req")
+        };
+        let (state, _) = test_state("tok123");
+        let public = app_from(state.clone(), [8, 8, 8, 8]).oneshot(request());
+        assert_eq!(public.await.expect("resp").status(), StatusCode::FORBIDDEN);
+        let lan = app_from(state.clone(), [192, 168, 1, 20]).oneshot(request());
+        assert_eq!(lan.await.expect("resp").status(), StatusCode::OK);
+        let missing_peer = build_router(state).oneshot(request());
+        assert_eq!(
+            missing_peer.await.expect("resp").status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
     #[tokio::test]
     async fn enforces_auth_status_codes_and_routes_version_info() {
         let (state, _) = test_state("tok123");
-        let app = build_router(state);
+        let app = local_app(state);
 
         let unauth = app
             .clone()
@@ -546,7 +602,7 @@ mod tests {
         assert_eq!(numeric_msg["emoji_id"], json!("76"));
 
         let (state, _) = test_state("");
-        let app = build_router(state);
+        let app = local_app(state);
         let resp = app
             .oneshot(
                 Request::post("/get_version_info")
@@ -565,7 +621,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, build_router(state)).await;
+            let svc = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
+            let _ = axum::serve(listener, svc).await;
         });
 
         let (mut api_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api"))
@@ -616,7 +673,7 @@ mod tests {
     #[tokio::test]
     async fn blocks_cross_site_browser_requests_and_allows_same_origin() {
         let (state, _) = test_state("");
-        let app = build_router(state);
+        let app = local_app(state);
 
         let r1 = Request::get("/get_version_info")
             .header("host", "127.0.0.1:5700")
@@ -662,7 +719,7 @@ mod tests {
     #[tokio::test]
     async fn tokenless_endpoints_refuse_rebound_host_names() {
         let (state, _) = test_state("");
-        let app = build_router(state);
+        let app = local_app(state);
         let rebound = Request::get("/get_version_info")
             .header("host", "rebind.example:5700")
             .header("origin", "http://rebind.example:5700")
@@ -682,7 +739,7 @@ mod tests {
             .header("host", "bot.example:5700")
             .body(Body::empty())
             .expect("req");
-        let app = build_router(state);
+        let app = local_app(state);
         assert_eq!(
             app.oneshot(named).await.expect("named").status(),
             StatusCode::OK
