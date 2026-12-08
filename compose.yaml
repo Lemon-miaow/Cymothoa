@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: deploy/docker/Dockerfile
-    image: cymothoa:local
+    image: ghcr.io/lemon-miaow/cymothoa:latest
     restart: unless-stopped
     shm_size: 1gb
     # Docker-published ports bypass host firewalls; keep them on loopback.

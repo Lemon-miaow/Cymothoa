@@ -32,11 +32,10 @@ OneBot 客户端 ─┐
 
 ### Docker Compose
 
-需要 stable Rust（edition 2024）、Zig 与 Docker，镜像为 x86_64。在仓库根目录执行：
+镜像为 x86_64，发布在 `ghcr.io/lemon-miaow/cymothoa`。在仓库根目录执行：
 
 ```sh
-cargo xtask dist
-docker compose up -d --build
+docker compose up -d
 docker compose logs cymothoa | grep generated
 ```
 
@@ -48,7 +47,16 @@ docker compose logs cymothoa | grep generated
 
 默认下载的是已验证版本的宿主安装包，并校验 SHA-256。换用其他版本时同时设置 `HOST_PKG_URL` 与 `HOST_PKG_SHA256` 环境变量；运行版本不在已验证列表时，控制台「运行日志」页会给出警告。
 
+升级执行 `docker compose pull && docker compose up -d`。从源码构建镜像需要 stable Rust（edition 2024）、Zig 与 Docker：
+
+```sh
+cargo xtask dist
+docker compose up -d --build
+```
+
 ### systemd
+
+[Releases](https://github.com/Lemon-miaow/Cymothoa/releases) 提供 `cymothoa-<版本>-x86_64-linux.tar.gz`，内含静态二进制、入口 `loaders/audit_register.so` 与 `deploy/kvm/`。二进制放到 `/usr/local/bin/cymothoa`，入口放到 `/usr/lib/cymothoa/loaders/`。
 
 `deploy/kvm/` 提供 Xvfb、openbox、cymothoa 三个 unit，以及 cloud-init 模板与示例配置。二进制部署默认只监听本机。
 
