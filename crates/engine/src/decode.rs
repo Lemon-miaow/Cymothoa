@@ -9,6 +9,30 @@ use crate::error::EngineError;
 use crate::media::ImageMeta;
 use crate::transcode::VideoMeta;
 
+// Fallback sticker summary when the caller gives none.
+const MARKET_FACE_DEFAULT_NAME: &str = "[商城表情]";
+const MSG_TYPE_GRAY_TIP: u64 = 5;
+const ELEMENT_GRAY_TIP: u64 = 8;
+const SEND_STATUS_FAILED: i64 = 0;
+
+/// Reports whether a raw record is a delivered chat message.
+pub fn is_chat_record(raw: &Value) -> bool {
+    if raw.get("sendStatus").and_then(Value::as_i64) == Some(SEND_STATUS_FAILED) {
+        return false;
+    }
+    if raw.get("msgType").and_then(Value::as_u64) == Some(MSG_TYPE_GRAY_TIP) {
+        return false;
+    }
+    let elements = raw.get("elements").and_then(Value::as_array);
+    let only_tips = elements.is_some_and(|els| {
+        !els.is_empty()
+            && els
+                .iter()
+                .all(|el| el.get("elementType").and_then(Value::as_u64) == Some(ELEMENT_GRAY_TIP))
+    });
+    !only_tips
+}
+
 /// Decoded host message prior to identity resolution and persistence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedMessage {
@@ -84,12 +108,18 @@ pub fn encode_out_elements(
     uin_to_uid: &HashMap<u64, String>,
     image_meta: &HashMap<String, ImageMeta>,
     video_meta: &HashMap<String, VideoMeta>,
+    record_secs: &HashMap<String, u32>,
 ) -> Vec<Value> {
     let mut out = Vec::with_capacity(segments.len());
     for seg in segments {
-        if let Some(el) =
-            encode_single_segment(seg, reply_native_id, uin_to_uid, image_meta, video_meta)
-        {
+        if let Some(el) = encode_single_segment(
+            seg,
+            reply_native_id,
+            uin_to_uid,
+            image_meta,
+            video_meta,
+            record_secs,
+        ) {
             out.push(el);
         }
     }
@@ -102,12 +132,9 @@ fn encode_single_segment(
     uin_to_uid: &HashMap<u64, String>,
     image_meta: &HashMap<String, ImageMeta>,
     video_meta: &HashMap<String, VideoMeta>,
+    record_secs: &HashMap<String, u32>,
 ) -> Option<Value> {
     match seg {
-        OutSegment::Text { text } => Some(json!({
-            "elementType": 1, "elementId": "",
-            "textElement": { "content": text, "atType": 0, "atUid": "", "atNtUid": "" }
-        })),
         OutSegment::At { uin, all } => {
             let target = if *all {
                 AtTarget::All
@@ -122,10 +149,6 @@ fn encode_single_segment(
                 "replyElement": { "replayMsgId": id.to_string(), "replayMsgSeq": "0" }
             })
         }),
-        OutSegment::Face { id } => Some(json!({
-            "elementType": 6, "elementId": "",
-            "faceElement": { "faceIndex": id, "faceType": 1 }
-        })),
         OutSegment::Image {
             path_or_url,
             summary,
@@ -136,20 +159,45 @@ fn encode_single_segment(
             *sub_type,
             image_meta,
         )),
-        OutSegment::File { path, name } => Some(json!({
+        OutSegment::Video { path_or_url } => Some(encode_video_segment(path_or_url, video_meta)),
+        OutSegment::Record { path_or_url } => Some(encode_record_segment(path_or_url, record_secs)),
+        other => encode_plain_segment(other),
+    }
+}
+
+fn encode_plain_segment(seg: &OutSegment) -> Option<Value> {
+    let element = match seg {
+        OutSegment::Text { text } => json!({
+            "elementType": 1, "elementId": "",
+            "textElement": { "content": text, "atType": 0, "atUid": "", "atNtUid": "" }
+        }),
+        OutSegment::Face { id } => json!({
+            "elementType": 6, "elementId": "",
+            "faceElement": { "faceIndex": id, "faceType": 1 }
+        }),
+        OutSegment::File { path, name } => json!({
             "elementType": 3, "elementId": "",
             "fileElement": { "filePath": path, "fileName": name.clone().unwrap_or_default() }
-        })),
-        OutSegment::Record { path_or_url } => Some(json!({
-            "elementType": 4, "elementId": "",
-            "pttElement": { "filePath": path_or_url }
-        })),
-        OutSegment::Video { path_or_url } => Some(encode_video_segment(path_or_url, video_meta)),
-        OutSegment::Json { data } => Some(json!({
+        }),
+        OutSegment::Json { data } => json!({
             "elementType": 10, "elementId": "",
             "arkElement": { "bytesData": data }
-        })),
-    }
+        }),
+        OutSegment::MarketFace {
+            package_id,
+            emoji_id,
+            key,
+            summary,
+        } => json!({
+            "elementType": 11, "elementId": "",
+            "marketFaceElement": {
+                "emojiPackageId": package_id, "emojiId": emoji_id, "key": key,
+                "faceName": summary.as_deref().unwrap_or(MARKET_FACE_DEFAULT_NAME),
+            }
+        }),
+        _ => return None,
+    };
+    Some(element)
 }
 
 fn encode_pic_segment(
@@ -178,6 +226,14 @@ fn encode_pic_segment(
             "summary": summary.unwrap_or_default(),
         }
     })
+}
+
+fn encode_record_segment(path: &str, record_secs: &HashMap<String, u32>) -> Value {
+    let mut ptt = json!({ "filePath": path });
+    if let Some(secs) = record_secs.get(path) {
+        ptt["duration"] = json!(secs);
+    }
+    json!({ "elementType": 4, "elementId": "", "pttElement": ptt })
 }
 
 fn encode_video_segment(path: &str, video_meta: &HashMap<String, VideoMeta>) -> Value {
@@ -322,6 +378,7 @@ fn decode_file(file: &Value, element_id: String) -> Option<MessageSegment> {
         path: field_str(file, "filePath").filter(|s| !s.is_empty()),
         md5: field_str(file, "fileMd5").filter(|s| !s.is_empty()),
         size: parse_u64_field(file, "fileSize").unwrap_or(0),
+        file_id: field_str(file, "fileUuid").filter(|s| !s.is_empty()),
     })
 }
 
@@ -469,6 +526,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn skips_gray_tips_and_failed_sends_as_chat_records() {
+        let text = json!({ "elementType": 1, "textElement": { "content": "hi" } });
+        let tip = json!({ "elementType": 8, "grayTipElement": { "subElementType": 17 } });
+        let chat = json!({ "msgType": 2, "sendStatus": 2, "elements": [text] });
+        assert!(is_chat_record(&chat));
+        assert!(!is_chat_record(
+            &json!({ "msgType": 2, "sendStatus": 0, "elements": [text] })
+        ));
+        assert!(!is_chat_record(&json!({ "msgType": 5, "elements": [tip] })));
+        assert!(!is_chat_record(&json!({ "msgType": 2, "elements": [tip] })));
+        assert!(is_chat_record(
+            &json!({ "msgType": 2, "elements": [tip, text] })
+        ));
+    }
+
+    #[test]
+    fn decodes_file_uuid_as_file_id() {
+        let file = json!({ "fileName": "a.pdf", "fileSize": "12", "fileUuid": "/abc-123" });
+        let Some(MessageSegment::File { file_id, size, .. }) = decode_file(&file, "e1".into())
+        else {
+            panic!("file element must decode");
+        };
+        assert_eq!(file_id.as_deref(), Some("/abc-123"));
+        assert_eq!(size, 12);
+    }
+
+    #[test]
     fn decodes_text_at_reply_pic_and_forward_without_fabricating_uin() {
         let raw = json!({
             "msgId": "7412345678901234567",
@@ -583,9 +667,27 @@ mod tests {
             &HashMap::new(),
             &meta,
             &HashMap::new(),
+            &HashMap::new(),
         );
         assert_eq!(els[0]["picElement"]["picWidth"], 64);
         assert_eq!(els[0]["picElement"]["picType"], 2000);
         assert_eq!(els[0]["picElement"]["fileName"], "cat.gif");
+    }
+
+    #[test]
+    fn encodes_outbound_voice_duration_when_known() {
+        let secs = HashMap::from([("/tmp/a.silk".to_string(), 7)]);
+        let voices = [
+            OutSegment::Record {
+                path_or_url: "/tmp/a.silk".into(),
+            },
+            OutSegment::Record {
+                path_or_url: "/tmp/b.amr".into(),
+            },
+        ];
+        let (no_uids, no_images, no_videos) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let els = encode_out_elements(&voices, None, &no_uids, &no_images, &no_videos, &secs);
+        assert_eq!(els[0]["pttElement"]["duration"], 7);
+        assert!(els[1]["pttElement"].get("duration").is_none());
     }
 }

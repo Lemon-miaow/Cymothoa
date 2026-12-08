@@ -159,7 +159,7 @@
         break;
       }
     }
-    if (status !== 2 && status !== 0 && status !== 3) return;
+    if (status !== 2 && status !== 0) return;
     for (let i = 0; i < sendWaiters.length; i++) {
       const w = sendWaiters[i];
       const matched = w.uniqueId ? guildId === w.uniqueId : w.peerUid === peerUid;
@@ -594,13 +594,28 @@
     return dest;
   }
 
+  function contentName(md5, srcPath) {
+    return `${md5}${path.extname(srcPath)}`;
+  }
+
+  // Video thumbnails live in the Thumb sibling of the video's Ori directory.
+  function placeVideoThumb(videoPath, videoMd5, srcThumb) {
+    const marker = `${path.sep}Ori${path.sep}`;
+    const thumbDir = path.dirname(videoPath.replace(marker, `${path.sep}Thumb${path.sep}`));
+    fs.mkdirSync(thumbDir, { recursive: true });
+    const dest = path.join(thumbDir, `${videoMd5}_0.png`);
+    fs.copyFileSync(srcThumb, dest);
+    const { md5, size } = fileMd5AndSize(dest);
+    return { path: dest, md5, size };
+  }
+
   async function prepareElement(el, ntPeer) {
     const svc = getMsgService();
     if (el?.elementType === 2 && el.picElement?.sourcePath) {
       const pic = el.picElement;
       const srcPath = String(pic.sourcePath);
       const { md5, size } = fileMd5AndSize(srcPath);
-      const fileName = pic.fileName || path.basename(srcPath);
+      const fileName = contentName(md5, srcPath);
       const mediaPath = copyToRichMediaPath(svc, srcPath, md5, fileName, 2, Number(pic.picSubType || 0));
       return {
         elementType: 2,
@@ -631,7 +646,7 @@
         elementId: '',
         fileElement: {
           fileName: f.fileName || path.basename(srcPath),
-          folderId: '',
+          folderId: String(f.folderId || ''),
           filePath: srcPath,
           fileSize: String(stat.size),
         },
@@ -641,7 +656,7 @@
       const ptt = el.pttElement;
       const srcPath = String(ptt.filePath);
       const { md5, size } = fileMd5AndSize(srcPath);
-      const fileName = ptt.fileName || path.basename(srcPath);
+      const fileName = contentName(md5, srcPath);
       const mediaPath = copyToRichMediaPath(svc, srcPath, md5, fileName, 4, 0);
       return {
         elementType: 4,
@@ -665,40 +680,27 @@
         },
       };
     }
-    if (el?.elementType === 5 && el.videoElement?.filePath) {
+    if (el?.elementType === 5 && el.videoElement?.filePath && el.videoElement?.thumbPath) {
       const vid = el.videoElement;
       const srcPath = String(vid.filePath);
       const { md5, size } = fileMd5AndSize(srcPath);
-      const fileName = vid.fileName || path.basename(srcPath);
+      const fileName = contentName(md5, srcPath);
       const mediaPath = copyToRichMediaPath(svc, srcPath, md5, fileName, 5, 0);
-      let thumbMd5 = '';
-      let thumbSize = 0;
-      const thumbMap = new Map();
-      if (vid.thumbPath && fs.existsSync(String(vid.thumbPath))) {
-        const tSrc = String(vid.thumbPath);
-        const tInfo = fileMd5AndSize(tSrc);
-        thumbMd5 = tInfo.md5;
-        thumbSize = tInfo.size;
-        const tDest = copyToRichMediaPath(svc, tSrc, thumbMd5, path.basename(tSrc), 5, 1);
-        thumbMap.set(0, tDest);
-      }
+      const thumb = placeVideoThumb(mediaPath, md5, String(vid.thumbPath));
       return {
         elementType: 5,
         elementId: '',
         videoElement: {
-          filePath: mediaPath,
           fileName,
+          filePath: mediaPath,
           videoMd5: md5,
-          thumbMd5,
+          thumbMd5: thumb.md5,
           fileTime: Number(vid.fileTime || 0),
-          thumbSize,
-          fileFormat: 2,
-          fileSize: String(size),
+          thumbPath: new Map([[0, thumb.path]]),
+          thumbSize: thumb.size,
           thumbWidth: Number(vid.thumbWidth || 0),
           thumbHeight: Number(vid.thumbHeight || 0),
-          busiType: 0,
-          subBusiType: 0,
-          thumbPath: thumbMap,
+          fileSize: String(size),
         },
       };
     }
@@ -742,22 +744,27 @@
     }
 
     let entry;
+    const waitMs = Number(call.wait_ms) > 0 ? Number(call.wait_ms) : SEND_WAIT_MS;
     const waitPromise = new Promise((resolve, reject) => {
       entry = { peerUid: ntPeer.peerUid, uniqueId, resolve, reject, timer: null };
       entry.timer = setTimeout(() => {
         removeWaiter(sendWaiters, entry);
         reject(new Error('sendMsg confirmation timed out'));
-      }, SEND_WAIT_MS);
+      }, waitMs);
       sendWaiters.push(entry);
     });
     waitPromise.catch(() => {});
 
     try {
-      const ret = await svc.sendMsg('0', ntPeer, elements, new Map());
-      if (ret && typeof ret.result === 'number' && ret.result !== 0) {
-        throw new Error(`sendMsg failed: ${ret.errMsg || ret.result}`);
-      }
-      return await waitPromise;
+      // The host may confirm a file send long before sendMsg itself resolves.
+      const called = Promise.resolve(svc.sendMsg('0', ntPeer, elements, new Map())).then((ret) => {
+        if (ret && typeof ret.result === 'number' && ret.result !== 0) {
+          throw new Error(`sendMsg failed: ${ret.errMsg || ret.result}`);
+        }
+        return waitPromise;
+      });
+      called.catch(() => {});
+      return await Promise.race([waitPromise, called]);
     } finally {
       removeWaiter(sendWaiters, entry);
     }
@@ -1099,13 +1106,7 @@
     const peer = groupId
       ? { chatType: 2, peerUid: String(groupId), guildId: '' }
       : { chatType: 1, peerUid: String(targetUid || targetUin), guildId: '' };
-    const uinStr = String(targetUin);
-    const selfStr = String(loginState.uin || targetUin);
-    const res = await svc.sendNudge(peer, uinStr, '0');
-    if (res && res.result === 0) return res;
-    const res2 = await svc.sendNudge(peer, selfStr, uinStr);
-    if (res2 && res2.result === 0) return res2;
-    return res;
+    return await svc.sendNudge(peer, String(targetUin), String(groupId || targetUin));
   }
 
   const helperService = {
@@ -1232,7 +1233,7 @@
           case 'approve_group_add':
             return await grp.operateSysNotify(false, { operateType: p.approve ? 1 : 2, targetMsg: { seq: String(p.flag || '') }, refuseReason: String(p.reason || '') });
           case 'approve_friend_add':
-            return await buddy.approvalFriendRequest({ friendUid: String(p.flag || ''), accept: Boolean(p.approve) });
+            return await buddy.approvalFriendRequest({ friendUid: String(p.friend_uid || ''), reqTime: String(p.req_time || ''), accept: Boolean(p.approve) });
           default:
             throw new Error('unsupported group_admin action: ' + String(call.action));
         }

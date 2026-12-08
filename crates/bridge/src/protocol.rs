@@ -92,6 +92,7 @@ pub enum RpcCall {
     SendMsg {
         peer: Peer,
         elements: Vec<Value>,
+        wait_ms: u64,
     },
     RecallMsg {
         peer: Peer,

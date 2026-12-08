@@ -97,27 +97,7 @@ async fn handle_get_msg(
         .request(ControlCommand::GetMessage { onebot_id: msg_id })
         .await
     {
-        Ok(ControlData::Message(m)) => {
-            let mut sender = json!({ "nickname": m.sender_name });
-            if let Some(uin) = m.sender_uin
-                && let Some(obj) = sender.as_object_mut()
-            {
-                obj.insert("user_id".into(), json!(uin));
-            }
-            let message_type = match m.conversation {
-                ConversationId::Group { .. } => "group",
-                ConversationId::Private { .. } => "private",
-            };
-            OneBotResponse::ok(json!({
-                "message_id": m.onebot_id,
-                "real_id": m.onebot_id,
-                "message_type": message_type,
-                "sender": sender,
-                "time": m.msg_time_ms / 1000,
-                "message": to_onebot_segments(&m.segments, m.native_msg_id, media_base),
-                "raw_message": render_raw_message(&m.segments),
-            }))
-        }
+        Ok(ControlData::Message(m)) => OneBotResponse::ok(encode_history_message(&m, media_base)),
         Ok(_) => OneBotResponse::err(1500, "unexpected reply"),
         Err(e) => map_ctrl_err(e),
     }
@@ -139,12 +119,17 @@ async fn handle_send_msg(
     } else {
         EscapeMode::ParseCq
     };
+    let segments = match parse_out_segments_mode(msg_val, mode) {
+        Ok(segs) if segs.is_empty() => return OneBotResponse::err(1400, "empty message"),
+        Ok(segs) => segs,
+        Err(e) => return OneBotResponse::err(1400, e.to_string()),
+    };
     let temp_group_id = matches!(conv, ConversationId::Private { .. })
         .then(|| param_u64(params, "group_id"))
         .flatten();
     let cmd = ControlCommand::SendMessage {
         conversation: conv,
-        segments: parse_out_segments_mode(msg_val, mode),
+        segments,
         temp_group_id,
     };
     match client.request(cmd).await {
@@ -226,10 +211,13 @@ async fn handle_send_forward(
     let Some(conversation) = parse_conversation(params, forced) else {
         return OneBotResponse::err(1400, "missing target id");
     };
-    let nodes = params
-        .get("messages")
-        .map(parse_forward_nodes)
-        .unwrap_or_default();
+    let Some(raw_nodes) = params.get("messages") else {
+        return OneBotResponse::err(1400, "missing messages");
+    };
+    let nodes = match parse_forward_nodes(raw_nodes) {
+        Ok(nodes) => nodes,
+        Err(e) => return OneBotResponse::err(1400, e.to_string()),
+    };
     match client
         .request(ControlCommand::SendForwardMessage {
             conversation,

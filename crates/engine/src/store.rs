@@ -507,46 +507,52 @@ fn index_media_segments_tx(
 ) -> Result<(), EngineError> {
     let mut by_name = tx.open_table(MEDIA_BY_NAME)?;
     for seg in &msg.segments {
-        let (el_id, file_name, md5) = match seg {
-            MessageSegment::Image {
-                element_id,
-                file_name,
-                md5,
-                ..
-            }
-            | MessageSegment::File {
-                element_id,
-                file_name,
-                md5,
-                ..
-            } => (element_id.as_str(), file_name.as_str(), md5.as_deref()),
-            MessageSegment::Record {
-                element_id,
-                file_name,
-                ..
-            }
-            | MessageSegment::Video {
-                element_id,
-                file_name,
-                ..
-            } => (element_id.as_str(), file_name.as_str(), None),
-            _ => continue,
-        };
-        if el_id.is_empty() {
+        let Some((el_id, keys)) = media_lookup_keys(seg) else {
             continue;
-        }
+        };
         let ptr = serde_json::to_vec(&MediaPointer {
             native_msg_id: msg.native_msg_id,
             element_id: el_id.to_string(),
         })?;
-        if !file_name.is_empty() {
-            by_name.insert(file_name, ptr.as_slice())?;
-        }
-        if let Some(hash) = md5.filter(|h| !h.is_empty()) {
-            by_name.insert(hash, ptr.as_slice())?;
+        for key in keys.into_iter().flatten() {
+            by_name.insert(key, ptr.as_slice())?;
         }
     }
     Ok(())
+}
+
+fn media_lookup_keys(seg: &MessageSegment) -> Option<(&str, [Option<&str>; 3])> {
+    let (el_id, keys) = match seg {
+        MessageSegment::Image {
+            element_id,
+            file_name,
+            md5,
+            ..
+        } => (element_id, [Some(file_name.as_str()), md5.as_deref(), None]),
+        MessageSegment::File {
+            element_id,
+            file_name,
+            md5,
+            file_id,
+            ..
+        } => (
+            element_id,
+            [Some(file_name.as_str()), md5.as_deref(), file_id.as_deref()],
+        ),
+        MessageSegment::Record {
+            element_id,
+            file_name,
+            ..
+        }
+        | MessageSegment::Video {
+            element_id,
+            file_name,
+            ..
+        } => (element_id, [Some(file_name.as_str()), None, None]),
+        _ => return None,
+    };
+    let keys = keys.map(|k| k.filter(|s| !s.is_empty()));
+    (!el_id.is_empty()).then_some((el_id.as_str(), keys))
 }
 
 fn build_message_view(msg: &NewMessage, onebot_id: i32) -> MessageView {
@@ -895,6 +901,28 @@ mod tests {
                 sub_type: None,
             }],
         }
+    }
+
+    #[test]
+    fn indexes_file_segments_by_file_id() {
+        let path = temp_db("file_id");
+        let store = EngineStore::open(&path).expect("open");
+        let mut msg = sample_image_msg(9);
+        msg.segments = vec![MessageSegment::File {
+            element_id: "el_f".into(),
+            file_name: "report.pdf".into(),
+            path: None,
+            md5: None,
+            size: 10,
+            file_id: Some("/uuid-9".into()),
+        }];
+        store.messages().save(&msg).expect("save");
+        let hit = store
+            .messages()
+            .lookup_media_by_name("/uuid-9")
+            .expect("id");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(hit, Some((7009, "el_f".into())));
     }
 
     #[test]

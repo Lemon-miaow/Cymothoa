@@ -8,12 +8,13 @@ use control::{
 };
 use serde_json::{Value, json};
 
-use crate::decode::decode_raw_message;
+use crate::decode::{decode_raw_message, is_chat_record};
 use crate::ext_normalize::{
     normalize_at_all_remain, normalize_essence_list, normalize_friends_with_category,
     normalize_fs_info, normalize_group_bulletins, normalize_group_files, normalize_group_info,
     normalize_online_clients, normalize_shut_list, normalize_stranger_info, normalize_system_msg,
 };
+use crate::host_result::host_rejection;
 use crate::identity::{resolve_uid_to_uin, resolve_uin_to_uid};
 use crate::media::stage_single_file;
 use crate::store::{EngineStore, NewMessage};
@@ -145,6 +146,9 @@ async fn persist_history_item(
     conversation: ConversationId,
     raw: &Value,
 ) -> Option<MessageView> {
+    if !is_chat_record(raw) {
+        return None;
+    }
     let mut decoded = decode_raw_message(raw).ok()?;
     if decoded.sender_uin.is_none() {
         decoded.sender_uin = resolve_uid_to_uin(store, bridge, &decoded.sender_uid).await;
@@ -175,7 +179,7 @@ async fn execute_mark_read(
     let Some(peer) = to_nt_peer(store, bridge, conversation).await else {
         return err(ErrorCode::NotReady, "peer uid unresolved");
     };
-    svc_call(bridge, "msg", "setMsgRead", vec![peer]).await
+    svc_ack(bridge, "msg", "setMsgRead", vec![peer]).await
 }
 
 async fn execute_send_poke(
@@ -184,13 +188,14 @@ async fn execute_send_poke(
     group_id: Option<u64>,
     user_id: u64,
 ) -> ControlReply {
-    let uid = resolve_uin_to_uid(store, bridge, user_id)
-        .await
-        .unwrap_or_default();
+    let uid = resolve_uin_to_uid(store, bridge, user_id).await;
+    if group_id.is_none() && uid.is_none() {
+        return err(ErrorCode::NotFound, "user uid unresolved");
+    }
     let gid = group_id
         .map(|g| json!(g.to_string()))
         .unwrap_or(Value::Null);
-    svc_call(
+    svc_ack(
         bridge,
         "helper",
         "sendPoke",
@@ -208,7 +213,7 @@ async fn execute_input_status(
     let Some(uid) = resolve_uin_to_uid(store, bridge, user_id).await else {
         return err(ErrorCode::NotFound, "user uid unresolved");
     };
-    svc_call(
+    svc_ack(
         bridge,
         "msg",
         "sendShowInputStatusReq",
@@ -275,7 +280,7 @@ async fn execute_self_account_action(
                 "nick": nickname, "company": company, "email": email,
                 "college": college, "longNick": personal_note,
             });
-            svc_call(bridge, "profile", "modifySelfProfile", vec![body]).await
+            svc_ack(bridge, "profile", "modifySelfProfile", vec![body]).await
         }
         AccountAction::SetSelfAvatar { path_or_url } => {
             execute_set_avatar(bridge, media_cfg, &path_or_url).await
@@ -320,7 +325,7 @@ async fn execute_send_like(
     let Some(uid) = resolve_uin_to_uid(store, bridge, user_id).await else {
         return err(ErrorCode::NotFound, "user uid unresolved");
     };
-    svc_call(
+    svc_ack(
         bridge,
         "profile_like",
         "setBuddyProfileLike",
@@ -342,7 +347,7 @@ async fn execute_delete_friend(
     let Some(uid) = resolve_uin_to_uid(store, bridge, user_id).await else {
         return err(ErrorCode::NotFound, "user uid unresolved");
     };
-    svc_call(
+    svc_ack(
         bridge,
         "buddy",
         "delBuddy",
@@ -364,7 +369,7 @@ async fn execute_set_remark(
     let Some(uid) = resolve_uin_to_uid(store, bridge, user_id).await else {
         return err(ErrorCode::NotFound, "user uid unresolved");
     };
-    svc_call(
+    svc_ack(
         bridge,
         "buddy",
         "setBuddyRemark",
@@ -382,7 +387,7 @@ async fn execute_set_avatar(
         Ok(s) => s,
         Err(e) => return err(ErrorCode::InvalidArgument, e.to_string()),
     };
-    svc_call(bridge, "profile", "setHeader", vec![json!(staged.path)]).await
+    svc_ack(bridge, "profile", "setHeader", vec![json!(staged.path)]).await
 }
 
 pub async fn execute_group_ext(
@@ -403,7 +408,7 @@ pub async fn execute_group_ext(
             .await
         }
         GroupExtAction::SetWholeBan { group_id, enable } => {
-            svc_call(
+            svc_ack(
                 bridge,
                 "group",
                 "setGroupShutUp",
@@ -425,10 +430,10 @@ pub async fn execute_group_ext(
             } else {
                 "quitGroup"
             };
-            svc_call(bridge, "group", method, vec![json!(group_id.to_string())]).await
+            svc_ack(bridge, "group", method, vec![json!(group_id.to_string())]).await
         }
         GroupExtAction::SetRemark { group_id, remark } => {
-            svc_call(
+            svc_ack(
                 bridge,
                 "group",
                 "modifyGroupRemark",
@@ -451,7 +456,7 @@ async fn execute_set_admin(
         return err(ErrorCode::NotFound, "member uid unresolved");
     };
     let role = if enable { 3 } else { 2 };
-    svc_call(
+    svc_ack(
         bridge,
         "group",
         "modifyMemberRole",
@@ -541,7 +546,7 @@ async fn execute_group_essence_and_notice(
             notice_id,
         } => {
             let args = vec![json!(group_id.to_string()), json!(notice_id)];
-            svc_call(bridge, "helper", "deleteGroupBulletin", args).await
+            svc_ack(bridge, "helper", "deleteGroupBulletin", args).await
         }
         _ => err(ErrorCode::Internal, "group ext action already handled"),
     }
@@ -565,7 +570,7 @@ async fn execute_send_notice(
         .as_ref()
         .map(|s| json!(s.path))
         .unwrap_or(Value::Null);
-    svc_call(
+    svc_ack(
         bridge,
         "helper",
         "publishGroupBulletin",
@@ -607,15 +612,12 @@ pub async fn execute_file_action(bridge: &BridgeHandle, action: FileAction) -> C
             )
             .await
         }
-        FileAction::GetFileUrl {
-            group_id, file_id, ..
-        } => {
-            svc_call(
-                bridge,
-                "rich_media",
-                "getGroupFileInfo",
-                vec![json!(group_id.to_string()), json!(file_id)],
-            )
+        FileAction::CreateFolder { group_id, name } => {
+            let args = vec![json!(group_id.to_string()), json!(name)];
+            svc_checked(bridge, "rich_media", "createGroupFolder", args, |v| {
+                let value = v.get("resultWithGroupItem").cloned().unwrap_or(Value::Null);
+                ControlData::Json { value }
+            })
             .await
         }
         other => execute_file_mutations(bridge, other).await,
@@ -626,15 +628,11 @@ async fn execute_file_mutations(bridge: &BridgeHandle, action: FileAction) -> Co
     let Some((method, args)) = encode_file_mutation(action) else {
         return err(ErrorCode::Internal, "file action already handled");
     };
-    svc_call(bridge, "rich_media", method, args).await
+    svc_ack(bridge, "rich_media", method, args).await
 }
 
 fn encode_file_mutation(action: FileAction) -> Option<(&'static str, Vec<Value>)> {
     match action {
-        FileAction::CreateFolder { group_id, name } => Some((
-            "createGroupFolder",
-            vec![json!(group_id.to_string()), json!(name)],
-        )),
         FileAction::DeleteFolder {
             group_id,
             folder_id,
@@ -686,6 +684,7 @@ fn encode_file_item_mutation(action: FileAction) -> Option<(&'static str, Vec<Va
         FileAction::RenameFile {
             group_id,
             file_id,
+            parent_dir,
             name,
         } => Some((
             "renameGroupFile",
@@ -693,7 +692,7 @@ fn encode_file_item_mutation(action: FileAction) -> Option<(&'static str, Vec<Va
                 json!(group_id.to_string()),
                 json!(102),
                 json!(file_id),
-                json!("/"),
+                json!(parent_dir),
                 json!(name),
             ],
         )),
@@ -719,7 +718,7 @@ async fn execute_emoji_like(
         return err(ErrorCode::NotReady, "peer uid unresolved");
     };
     let seq = msg.msg_seq.unwrap_or(0).to_string();
-    svc_call(
+    svc_ack(
         bridge,
         "msg",
         "setMsgEmojiLikes",
@@ -773,7 +772,7 @@ async fn execute_forward_single(
     ) else {
         return err(ErrorCode::NotReady, "peer uid unresolved");
     };
-    svc_call(
+    svc_ack(
         bridge,
         "helper",
         "forwardSingle",
@@ -798,7 +797,7 @@ async fn execute_essence_op(
         );
     };
     let seq = msg.msg_seq.unwrap_or(0);
-    svc_call(
+    svc_ack(
         bridge,
         "group",
         method,
@@ -905,9 +904,35 @@ async fn svc_call(
     method: &str,
     args: Vec<Value>,
 ) -> ControlReply {
-    match call_svc(bridge, service, method, args).await {
-        Ok(value) => ControlReply::Ok(ControlData::Json { value }),
-        Err(e) => err(ErrorCode::BridgeFailed, e),
+    svc_checked(bridge, service, method, args, |value| ControlData::Json {
+        value,
+    })
+    .await
+}
+
+async fn svc_ack(
+    bridge: &BridgeHandle,
+    service: &str,
+    method: &str,
+    args: Vec<Value>,
+) -> ControlReply {
+    svc_checked(bridge, service, method, args, |_| ControlData::Ack).await
+}
+
+async fn svc_checked(
+    bridge: &BridgeHandle,
+    service: &str,
+    method: &str,
+    args: Vec<Value>,
+    reply: impl FnOnce(Value) -> ControlData,
+) -> ControlReply {
+    let raw = match call_svc(bridge, service, method, args).await {
+        Ok(raw) => raw,
+        Err(e) => return err(ErrorCode::BridgeFailed, e),
+    };
+    match host_rejection(&raw) {
+        Some(reason) => err(ErrorCode::HostRejected, reason),
+        None => ControlReply::Ok(reply(raw)),
     }
 }
 

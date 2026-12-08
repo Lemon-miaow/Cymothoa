@@ -27,10 +27,10 @@
 | `reply` | 是 | 是 | 已实机验证 | 自动映射 `onebot_id` 与原生 `msgSeq` |
 | `image` (`summary` / `sub_type`) | 是 | 是 | 已实机验证 | 支持本地文件、`http(s)://`、`base64://` 与 `/media` 代理 |
 | `face` | 是 | 是 | 已实机验证 | 系统表情 `id` 双向映射（含 CQ 码） |
-| `mface` | 是 | 否 | 官方 N-API 支持 | 商城表情 `emoji_id` / `emoji_package_id` / `key` / `summary` |
-| `record` | 是 | 是 | 官方 N-API 支持 | 进程外 `ffmpeg` + SILK 转码与 magic 检测 |
-| `video` | 是 | 是 | 官方 N-API 支持 | 支持本地/URL 发送与 MP4 `mvhd` 时长探测 |
-| `file` | 是 | 是 | 官方 N-API 支持 | 文件接收与 `upload_private_file` / `upload_group_file` |
+| `mface` | 是 | 是 | 官方 N-API 支持 | 商城表情 `emoji_id` / `emoji_package_id` / `key` / `summary` |
+| `record` | 是 | 是 | 已实机验证 | 内置 SILK 编解码（进程外运行），按 SILK 帧数计算时长；MP3 / WAV / OGG 等需 `ffmpeg` |
+| `video` | 是 | 是 | 已实机验证 | 支持本地/URL 发送与 MP4 `mvhd` 时长探测；无 `ffmpeg` 时使用内置缩略图 |
+| `file` | 是 | 是 | 已实机验证 | 收发均带 `file_id`（群文件即群文件系统 ID）与 `file_size` |
 | `forward` / `node` | 是 | 是 | 已实机验证 | 支持既有转发与 <=100 节点自定义合并转发（含事务回滚） |
 | `json` | 是 | 是 | 官方 N-API 支持 | 与合并转发卡片自动分流 |
 
@@ -58,7 +58,7 @@
 | `mark_msg_as_read` / `mark_group_msg_as_read` / `mark_private_msg_as_read` | 已实机验证 | 调用 `setMsgRead` |
 | `set_msg_emoji_like` / `fetch_emoji_like` | 已实机验证 | 表情回应设置与拉取 |
 | `forward_friend_single_msg` / `forward_group_single_msg` | 已实机验证 | 单条消息转发（真实 `Map` 参数） |
-| `send_poke` / `group_poke` / `friend_poke` | 官方 N-API 支持 | 已对接 `sendNudge(Contact, i64, i64)`；当前宿主版本实测返回 `result = -2` |
+| `send_poke` / `group_poke` / `friend_poke` | 已实机验证 | 调用 `sendNudge(peer, 目标 UIN, 群号或好友 UIN)` |
 | `ocr_image` / `.ocr_image` | 已实机验证 | 经 `stage_single_file` 隔离校验后走 `rich_media.getScreenOCR` |
 | `set_input_status` | 官方 N-API 支持 | 调用 `sendShowInputStatusReq` |
 
@@ -67,12 +67,13 @@
 | 动作 | 状态 | 说明 |
 | :--- | :--- | :--- |
 | `get_image` | 已实机验证 | 支持按真实 `file_name` / `md5` / `native_msg_id:element_id` 查询并返回 `/media` URL |
-| `get_record` / `get_file` | 官方 N-API 支持 | 返回本地缓存路径、鉴权 `/media` URL 与元数据（`get_record` 进程外 SILK 转码） |
-| `upload_private_file` / `upload_group_file` | 官方 N-API 支持 | 校验大小上限后上传 |
+| `get_record` / `get_file` | 已实机验证 | 按 `file` / `file_id` 查询，返回本地缓存路径、鉴权 `/media` URL 与元数据；`get_record` 输出 SILK 以外格式需 `ffmpeg` |
+| `upload_private_file` / `upload_group_file` | 已实机验证 | 按文件大小放宽发送确认等待，返回 `file_id`；`folder` / `folder_id` 指定群目录 |
 | `get_group_file_system_info` / `get_group_root_files` / `get_group_files_by_folder` | 已实机验证 | 走 `getRichMediaService()` + `onGroupFileInfoUpdate`（实测拉取真实群文件列表与容量计数） |
-| `get_group_file_url` | 官方 N-API 支持 | 已对接 `getGroupFileInfo(2)`，当前宿主版本需结合下载回调链路进一步适配 |
+| `get_group_file_url` | 已实机验证 | 按 `file_id` 返回 `/media` URL；仅限以消息形式出现过的文件，只在群文件列表中出现的文件返回 `1404` |
 | `create_group_file_folder` / `delete_group_folder` / `rename_group_folder` | 官方 N-API 支持 | 群目录管理 |
-| `delete_group_file` / `move_group_file` / `rename_group_file` / `trans_group_file` | 官方 N-API 支持 | 群文件管理与转永久 |
+| `delete_group_file` / `rename_group_file` | 已实机验证 | 兼容 NapCat 参数名（`current_parent_directory` 等） |
+| `move_group_file` / `trans_group_file` | 官方 N-API 支持 | 群文件移动与转永久 |
 
 ### 4.3 群管理、群资料、精华与公告
 

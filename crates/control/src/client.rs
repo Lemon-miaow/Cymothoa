@@ -11,6 +11,7 @@ use crate::protocol::{
 };
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(45);
+const SEND_REPLY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Maximum allowed bytes for a single control NDJSON line.
 pub const MAX_CONTROL_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -62,6 +63,7 @@ impl ControlClient {
             .await
             .map_err(|_| ControlError::Timeout)??;
 
+        let reply_wait = reply_timeout(self.timeout, &command);
         let req = ControlRequest { id: 1, command };
         let mut line = serde_json::to_string(&req)?;
         line.push('\n');
@@ -70,7 +72,7 @@ impl ControlClient {
 
         let mut reader = BufReader::new(stream);
         let resp_line = timeout(
-            self.timeout,
+            reply_wait,
             read_bounded_line(&mut reader, MAX_CONTROL_LINE_BYTES),
         )
         .await
@@ -109,6 +111,16 @@ impl ControlClient {
         Ok(ControlEventStream {
             reader: BufReader::new(stream),
         })
+    }
+}
+
+// The engine bounds send waits by queue position and upload size.
+fn reply_timeout(default: Duration, command: &ControlCommand) -> Duration {
+    match command {
+        ControlCommand::SendMessage { .. }
+        | ControlCommand::SendForwardMessage { .. }
+        | ControlCommand::UploadFile { .. } => SEND_REPLY_TIMEOUT.max(default),
+        _ => default,
     }
 }
 

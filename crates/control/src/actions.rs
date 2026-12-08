@@ -149,11 +149,6 @@ pub enum FileAction {
         group_id: u64,
         folder_id: Option<String>,
     },
-    GetFileUrl {
-        group_id: u64,
-        file_id: String,
-        busid: i32,
-    },
     CreateFolder {
         group_id: u64,
         name: String,
@@ -181,6 +176,7 @@ pub enum FileAction {
     RenameFile {
         group_id: u64,
         file_id: String,
+        parent_dir: String,
         name: String,
     },
     TransFile {

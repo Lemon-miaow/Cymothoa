@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::decode::{decode_raw_message, encode_out_elements};
 use crate::error::EngineError;
 use crate::identity::resolve_uin_to_uid;
-use crate::media::{PreparedOutbound, prepare_outbound_segments};
+use crate::media::{BRIDGE_REPLY_MARGIN, PreparedOutbound, duration_ms, prepare_outbound_segments};
 use crate::store::EngineStore;
 
 /// Default maximum recursion depth for nested multi-forward cards.
@@ -239,16 +239,15 @@ async fn stage_single_node(
                 &uid_map,
                 &prepared.image_meta,
                 &prepared.video_meta,
+                &prepared.record_secs,
             );
-            let data = bridge
-                .call(
-                    RpcCall::SendMsg {
-                        peer: self_peer.clone(),
-                        elements,
-                    },
-                    FORWARD_RPC_TIMEOUT,
-                )
-                .await?;
+            let wait = prepared.send_wait(FORWARD_RPC_TIMEOUT);
+            let call = RpcCall::SendMsg {
+                peer: self_peer.clone(),
+                elements,
+                wait_ms: duration_ms(wait),
+            };
+            let data = bridge.call(call, wait + BRIDGE_REPLY_MARGIN).await?;
             let status = data.get("sendStatus").and_then(Value::as_i64).unwrap_or(-1);
             if status != 2 {
                 return Err(EngineError::Decode(format!(

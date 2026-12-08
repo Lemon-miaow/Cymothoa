@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
-use bridge::BridgeHandle;
+use bridge::{BridgeHandle, RpcCall};
 use control::{ControlEvent, ConversationId, EmojiLikeItem, NoticeEvent, RequestEvent};
 use serde_json::Value;
 use tokio::sync::broadcast;
@@ -10,6 +11,11 @@ use crate::identity::resolve_uid_to_uin;
 use crate::store::EngineStore;
 
 const MAX_DEDUP_KEYS: usize = 2048;
+const REQ_ME_WAIT_PEER: u64 = 13;
+const BUDDY_CLEAR_TIMEOUT: Duration = Duration::from_secs(5);
+const BUSI_FRIEND_ADD: u64 = 19324;
+/// Joins the requester uid and request time inside a friend request flag.
+pub const FRIEND_FLAG_SEP: char = '|';
 
 /// Bounded in-memory deduplicator preventing host snapshot notify replays.
 #[derive(Default)]
@@ -47,16 +53,31 @@ pub fn spawn_buddy_req(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let mut emitted = false;
         for req in items {
             let key = buddy_dedup_key(&req);
             if !mark_dedup(&dedup, key) {
                 continue;
             }
             if let Some(ev) = decode_buddy_req(&store, &bridge, &req).await {
+                emitted = true;
                 let _ = tx.send(ev);
             }
         }
+        if emitted {
+            clear_buddy_req_unread(&bridge).await;
+        }
     });
+}
+
+// Marking requests read keeps a restart from replaying them.
+async fn clear_buddy_req_unread(bridge: &BridgeHandle) {
+    let call = RpcCall::ServiceCall {
+        service: "buddy".into(),
+        fn_name: "clearBuddyReqUnreadCnt".into(),
+        args: Vec::new(),
+    };
+    let _ = bridge.call(call, BUDDY_CLEAR_TIMEOUT).await;
 }
 
 /// Decodes group notify snapshots with deduplication into request or notice events.
@@ -212,9 +233,38 @@ async fn decode_gray_tip_event(
         1 => decode_revoke_gray_tip(store, bridge, raw, group_id, gray.get("revokeElement")?).await,
         4 => decode_group_gray_tip(store, bridge, group_id?, gray.get("groupElement")?).await,
         12 => decode_xml_gray_tip(group_id, gray.get("xmlElement")?),
-        17 => decode_json_gray_tip(store, group_id, gray.get("jsonGrayTipElement")?),
+        17 => {
+            decode_json_tip_event(
+                store,
+                bridge,
+                raw,
+                group_id,
+                gray.get("jsonGrayTipElement")?,
+            )
+            .await
+        }
         _ => None,
     }
+}
+
+async fn decode_json_tip_event(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    raw: &Value,
+    group_id: Option<u64>,
+    jtip: &Value,
+) -> Option<ControlEvent> {
+    let friend_added =
+        group_id.is_none() && parse_u64_field(jtip, "busiId") == Some(BUSI_FRIEND_ADD);
+    if !friend_added {
+        return decode_json_gray_tip(store, group_id, jtip);
+    }
+    let peer_uid = raw
+        .get("peerUid")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let user_id = resolve_user(store, bridge, parse_u64_field(raw, "peerUin"), peer_uid).await?;
+    Some(ControlEvent::Notice(NoticeEvent::FriendAdd { user_id }))
 }
 
 async fn decode_revoke_gray_tip(
@@ -474,36 +524,37 @@ async fn decode_buddy_req(
     bridge: &BridgeHandle,
     req: &Value,
 ) -> Option<ControlEvent> {
+    if !is_pending_incoming_req(req) {
+        return None;
+    }
     let uid = req
         .get("friendUid")
         .and_then(Value::as_str)
-        .unwrap_or_default();
+        .filter(|s| !s.is_empty())?;
+    let req_time = parse_u64_field(req, "reqTime")?;
     let user_id = resolve_user(store, bridge, parse_u64_field(req, "friendUin"), uid).await?;
-    let req_type = req.get("reqType").and_then(Value::as_u64).unwrap_or(0);
-    if req_type == 1 {
-        return Some(ControlEvent::Notice(NoticeEvent::FriendAdd { user_id }));
-    }
-    if req.get("isDecide").and_then(Value::as_bool) == Some(true) {
-        return None;
-    }
     let comment = req
         .get("extWords")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let flag = if uid.is_empty() {
-        req.get("reqTime")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string()
-    } else {
-        uid.to_string()
-    };
     Some(ControlEvent::Request(RequestEvent::Friend {
         user_id,
         comment,
-        flag,
+        flag: format!("{uid}{FRIEND_FLAG_SEP}{req_time}"),
     }))
+}
+
+// Only unread requests from others that still await our decision.
+fn is_pending_incoming_req(req: &Value) -> bool {
+    let truthy = |key: &str| {
+        req.get(key).is_some_and(|v| {
+            v.as_bool()
+                .unwrap_or_else(|| v.as_u64().is_some_and(|n| n != 0))
+        })
+    };
+    let awaiting_peer = req.get("reqType").and_then(Value::as_u64) == Some(REQ_ME_WAIT_PEER);
+    !truthy("isInitiator") && truthy("isUnread") && (!truthy("isDecide") || awaiting_peer)
 }
 
 async fn decode_group_notify(
@@ -719,7 +770,7 @@ mod tests {
         let store = EngineStore::open(&db).expect("open");
         let (_server, handle, _ev) = BridgeServer::bind(&sock).expect("bind");
 
-        let raw = json!({ "friendUid": "u_missing", "extWords": "hi" });
+        let raw = json!({ "friendUid": "u_missing", "extWords": "hi", "isUnread": true, "reqTime": "1700000000" });
         let res = decode_buddy_req(&store, &handle, &raw).await;
         assert!(res.is_none());
 
@@ -727,18 +778,34 @@ mod tests {
             .identities()
             .put(&[("u_known".into(), 123456)])
             .expect("put");
-        let ok_raw = json!({ "friendUid": "u_known", "extWords": "hello" });
+        let ok_raw = json!({ "friendUid": "u_known", "extWords": "hello", "isUnread": true, "reqTime": "1700000000" });
         let ok = decode_buddy_req(&store, &handle, &ok_raw)
             .await
             .expect("resolved friend req");
-        assert!(matches!(
-            ok,
-            ControlEvent::Request(RequestEvent::Friend {
-                user_id: 123456,
-                ..
-            })
-        ));
+        let ControlEvent::Request(RequestEvent::Friend { user_id, flag, .. }) = ok else {
+            panic!("expected friend request, got {ok:?}");
+        };
+        assert_eq!((user_id, flag.as_str()), (123456, "u_known|1700000000"));
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn friend_requests_skip_own_settled_and_read_entries() {
+        let pending =
+            json!({ "isUnread": true, "isInitiator": false, "isDecide": false, "reqType": 1 });
+        assert!(is_pending_incoming_req(&pending));
+        let mut own = pending.clone();
+        own["isInitiator"] = json!(true);
+        let mut settled = pending.clone();
+        settled["isDecide"] = json!(true);
+        let mut read = pending.clone();
+        read["isUnread"] = json!(false);
+        for req in [&own, &settled, &read] {
+            assert!(!is_pending_incoming_req(req), "{req}");
+        }
+        let mut waiting = settled.clone();
+        waiting["reqType"] = json!(REQ_ME_WAIT_PEER);
+        assert!(is_pending_incoming_req(&waiting));
     }
 
     #[test]

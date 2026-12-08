@@ -16,6 +16,7 @@ pub enum ErrorCode {
     NotFound,
     NotReady,
     BridgeFailed,
+    HostRejected,
     LimitExceeded,
     Internal,
 }

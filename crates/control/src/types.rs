@@ -91,6 +91,8 @@ pub enum MessageSegment {
         path: Option<String>,
         md5: Option<String>,
         size: u64,
+        #[serde(default)]
+        file_id: Option<String>,
     },
     Record {
         element_id: String,
@@ -169,6 +171,12 @@ pub enum OutSegment {
     },
     Json {
         data: String,
+    },
+    MarketFace {
+        package_id: u32,
+        emoji_id: String,
+        key: String,
+        summary: Option<String>,
     },
 }
 

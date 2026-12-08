@@ -14,16 +14,19 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::control_server::{ControlServer, IncomingCommand};
-use crate::decode::{decode_raw_message, encode_out_elements};
+use crate::decode::{decode_raw_message, encode_out_elements, is_chat_record};
 use crate::error::EngineError;
 use crate::forward::{
     MAX_CUSTOM_FORWARD_NODES, MAX_FORWARD_DEPTH, expand_forward_tree, send_custom_forward,
 };
+use crate::host_result::host_rejection;
 use crate::identity::{resolve_uid_to_uin, resolve_uin_to_uid};
-use crate::media::{fetch_media, prepare_outbound_segments};
+use crate::media::{
+    BRIDGE_REPLY_MARGIN, PreparedOutbound, duration_ms, fetch_media, prepare_outbound_segments,
+};
 use crate::notice::{
-    NoticeDedup, spawn_buddy_req, spawn_group_file_upload, spawn_group_member_change,
-    spawn_group_notify, spawn_message_notices, spawn_recall_notice,
+    FRIEND_FLAG_SEP, NoticeDedup, spawn_buddy_req, spawn_group_file_upload,
+    spawn_group_member_change, spawn_group_notify, spawn_message_notices, spawn_recall_notice,
 };
 use crate::outbox::{OutboxScheduler, QueuedSend};
 use crate::store::{AlertFilter, EngineStore, NewMessage};
@@ -293,6 +296,9 @@ async fn persist_raw_message(
     raw: &Value,
     fallback_sender_uin: Option<u64>,
 ) -> Option<MessageView> {
+    if !is_chat_record(raw) {
+        return None;
+    }
     let mut decoded = decode_raw_message(raw).ok()?;
     if decoded.sender_uin.is_none() {
         decoded.sender_uin = resolve_uid_to_uin(store, bridge, &decoded.sender_uid)
@@ -563,17 +569,15 @@ async fn execute_async_media_or_fallback(ctx: &AsyncCtx, cmd: ControlCommand) ->
             conversation,
             path_or_url,
             name,
-            ..
+            folder,
         } => {
-            execute_upload_file(
-                &ctx.store,
-                &ctx.bridge,
-                &ctx.media_cfg,
+            let upload = FileUpload {
                 conversation,
                 path_or_url,
                 name,
-            )
-            .await
+                folder: folder.filter(|f| !f.is_empty() && f != "/"),
+            };
+            execute_upload_file(ctx, upload).await
         }
         other => execute_ext_command(ctx, other).await,
     }
@@ -748,36 +752,74 @@ async fn execute_get_media_by_file(
     }
 }
 
-async fn execute_upload_file(
-    store: &EngineStore,
-    bridge: &BridgeHandle,
-    media_cfg: &MediaConfig,
-    conversation: ConversationId,
-    path_or_url: String,
-    name: String,
-) -> ControlReply {
-    let segs = vec![OutSegment::File {
-        path: path_or_url,
-        name: Some(name),
-    }];
-    let prepared = match prepare_outbound_segments(&segs, media_cfg).await {
+async fn execute_upload_file(ctx: &AsyncCtx, upload: FileUpload) -> ControlReply {
+    let prepared = match stage_upload(&ctx.media_cfg, upload.path_or_url, upload.name).await {
         Ok(p) => p,
-        Err(EngineError::MediaTooLarge(sz)) => {
-            return err_reply(ErrorCode::LimitExceeded, format!("file too large ({sz})"));
-        }
-        Err(e) => return err_reply(ErrorCode::InvalidArgument, e.to_string()),
+        Err(reply) => return reply,
     };
-    let Some(peer) = conversation_peer(store, bridge, conversation).await else {
+    let Some(peer) = conversation_peer(&ctx.store, &ctx.bridge, upload.conversation).await else {
         return err_reply(ErrorCode::NotReady, "target peer unresolved");
     };
-    let elements = encode_out_elements(
+    let mut elements = encode_out_elements(
         &prepared.segments,
         None,
         &HashMap::new(),
         &prepared.image_meta,
         &prepared.video_meta,
+        &prepared.record_secs,
     );
-    call_bridge_ack(bridge, RpcCall::SendMsg { peer, elements }).await
+    if let (Some(folder), Some(file_el)) = (upload.folder, elements.first_mut()) {
+        file_el["fileElement"]["folderId"] = Value::String(folder);
+    }
+    let wait = prepared.send_wait(RPC_TIMEOUT);
+    let call = RpcCall::SendMsg {
+        peer,
+        elements,
+        wait_ms: duration_ms(wait),
+    };
+    let data = match ctx.bridge.call(call, wait + BRIDGE_REPLY_MARGIN).await {
+        Ok(data) => data,
+        Err(e) => return err_reply(ErrorCode::BridgeFailed, e.to_string()),
+    };
+    let raw = data.get("raw").cloned().unwrap_or(Value::Null);
+    persist_raw_message(&ctx.store, &ctx.bridge, &ctx.event_tx, &raw, ctx.self_uin).await;
+    ControlReply::Ok(ControlData::Json {
+        value: serde_json::json!({ "file_id": sent_file_uuid(&raw) }),
+    })
+}
+
+struct FileUpload {
+    conversation: ConversationId,
+    path_or_url: String,
+    name: String,
+    folder: Option<String>,
+}
+
+async fn stage_upload(
+    media_cfg: &MediaConfig,
+    path_or_url: String,
+    name: String,
+) -> Result<PreparedOutbound, ControlReply> {
+    let segs = vec![OutSegment::File {
+        path: path_or_url,
+        name: Some(name),
+    }];
+    match prepare_outbound_segments(&segs, media_cfg).await {
+        Ok(p) => Ok(p),
+        Err(EngineError::MediaTooLarge(sz)) => Err(err_reply(
+            ErrorCode::LimitExceeded,
+            format!("file too large ({sz})"),
+        )),
+        Err(e) => Err(err_reply(ErrorCode::InvalidArgument, e.to_string())),
+    }
+}
+
+fn sent_file_uuid(raw: &Value) -> Option<&str> {
+    let elements = raw.get("elements")?.as_array()?;
+    elements
+        .iter()
+        .find_map(|el| el.get("fileElement")?.get("fileUuid")?.as_str())
+        .filter(|s| !s.is_empty())
 }
 
 async fn execute_get_media(
@@ -923,13 +965,27 @@ async fn encode_admin_rpc(
                 serde_json::json!({ "group_id": group_id, "uid": uid, "card": card }),
             ))
         }
-        GroupAdminAction::SetName { .. }
-        | GroupAdminAction::ApproveGroupAdd { .. }
-        | GroupAdminAction::ApproveFriendAdd { .. } => Err(err_reply(
-            ErrorCode::Internal,
-            "stateless admin action already handled",
-        )),
+        GroupAdminAction::ApproveFriendAdd { flag, approve, .. } => {
+            friend_approval_payload(&flag, approve).ok_or_else(|| {
+                err_reply(ErrorCode::InvalidArgument, "malformed friend request flag")
+            })
+        }
+        GroupAdminAction::SetName { .. } | GroupAdminAction::ApproveGroupAdd { .. } => {
+            Err(err_reply(
+                ErrorCode::Internal,
+                "stateless admin action already handled",
+            ))
+        }
     }
+}
+
+fn friend_approval_payload(flag: &str, approve: bool) -> Option<(&'static str, Value)> {
+    let parts = flag.split_once(FRIEND_FLAG_SEP);
+    let (uid, req_time) = parts.filter(|(u, t)| !u.is_empty() && !t.is_empty())?;
+    Some((
+        "approve_friend_add",
+        serde_json::json!({ "friend_uid": uid, "req_time": req_time, "approve": approve }),
+    ))
 }
 
 fn try_encode_stateless_admin(action: &GroupAdminAction) -> Option<(&'static str, Value)> {
@@ -949,14 +1005,6 @@ fn try_encode_stateless_admin(action: &GroupAdminAction) -> Option<(&'static str
         } => (
             "approve_group_add",
             serde_json::json!({ "flag": flag, "sub_type": sub_type, "approve": approve, "reason": reason }),
-        ),
-        GroupAdminAction::ApproveFriendAdd {
-            flag,
-            approve,
-            remark,
-        } => (
-            "approve_friend_add",
-            serde_json::json!({ "flag": flag, "approve": approve, "remark": remark }),
         ),
         _ => return None,
     };
@@ -1231,9 +1279,16 @@ async fn send_outbox_payload(
         &uid_map,
         &prepared.image_meta,
         &prepared.video_meta,
+        &prepared.record_secs,
     );
+    let wait = prepared.send_wait(send_timeout);
+    let call = RpcCall::SendMsg {
+        peer,
+        elements,
+        wait_ms: duration_ms(wait),
+    };
     let data = bridge
-        .call(RpcCall::SendMsg { peer, elements }, send_timeout)
+        .call(call, wait + BRIDGE_REPLY_MARGIN)
         .await
         .map_err(|e| e.to_string())?;
     prepared.cleanup();
@@ -1336,9 +1391,13 @@ async fn conversation_peer(
 }
 
 async fn call_bridge_ack(bridge: &BridgeHandle, call: RpcCall) -> ControlReply {
-    match bridge.call(call, RPC_TIMEOUT).await {
-        Ok(_) => ControlReply::Ok(ControlData::Ack),
-        Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
+    let data = match bridge.call(call, RPC_TIMEOUT).await {
+        Ok(data) => data,
+        Err(e) => return err_reply(ErrorCode::BridgeFailed, e.to_string()),
+    };
+    match host_rejection(&data) {
+        Some(reason) => err_reply(ErrorCode::HostRejected, reason),
+        None => ControlReply::Ok(ControlData::Ack),
     }
 }
 
@@ -1396,6 +1455,23 @@ mod tests {
     use tokio::net::UnixStream;
 
     use super::*;
+
+    #[test]
+    fn friend_approval_splits_uid_and_request_time() {
+        let (name, params) = friend_approval_payload("u_abc|1700000000", true).expect("valid flag");
+        assert_eq!(name, "approve_friend_add");
+        assert_eq!(params["friend_uid"], "u_abc");
+        assert_eq!(params["req_time"], "1700000000");
+        assert!(friend_approval_payload("u_abc", true).is_none());
+        assert!(friend_approval_payload("|1700000000", true).is_none());
+    }
+
+    #[test]
+    fn upload_reply_reads_file_uuid_from_echo() {
+        let raw = json!({ "elements": [{ "fileElement": { "fileUuid": "/f-1" } }] });
+        assert_eq!(sent_file_uuid(&raw), Some("/f-1"));
+        assert_eq!(sent_file_uuid(&json!({ "elements": [] })), None);
+    }
 
     #[tokio::test]
     async fn send_message_waits_for_confirmation_persists_once_and_returns_onebot_id() {

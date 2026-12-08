@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::EngineError;
 use crate::identity::resolve_uin_to_uid;
+use crate::silk::silk_duration_secs;
 use crate::store::EngineStore;
 use crate::transcode::{VideoMeta, prepare_outbound_audio, prepare_outbound_video};
 
@@ -24,6 +25,10 @@ const HTTP_MEDIA_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_REDIRECTS: usize = 5;
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const HEADER_SNIFF_BYTES: usize = 64 * 1024;
+// Conservative host upload rate used to size send confirmation waits.
+const UPLOAD_BYTES_PER_SEC: u64 = 256 * 1024;
+/// Extra engine-side wait so the bridge's own timeout message arrives first.
+pub const BRIDGE_REPLY_MARGIN: Duration = Duration::from_secs(3);
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -44,6 +49,7 @@ pub struct PreparedOutbound {
     pub segments: Vec<OutSegment>,
     pub image_meta: HashMap<String, ImageMeta>,
     pub video_meta: HashMap<String, VideoMeta>,
+    pub record_secs: HashMap<String, u32>,
     temp_files: Vec<PathBuf>,
 }
 
@@ -67,6 +73,7 @@ pub async fn stage_single_file(source: &str, cfg: &MediaConfig) -> Result<Staged
         segments: Vec::new(),
         image_meta: HashMap::new(),
         video_meta: HashMap::new(),
+        record_secs: HashMap::new(),
         temp_files: Vec::new(),
     };
     let path = stage_outbound_source(source, cfg, MediaKind::Image, &mut prepared).await?;
@@ -77,6 +84,35 @@ pub async fn stage_single_file(source: &str, cfg: &MediaConfig) -> Result<Staged
 impl PreparedOutbound {
     pub fn cleanup(self) {
         drop(self);
+    }
+
+    /// Returns how long to await host confirmation: the base plus upload time for staged media.
+    pub fn send_wait(&self, base: Duration) -> Duration {
+        let upload_ms = self.upload_bytes().saturating_mul(1000) / UPLOAD_BYTES_PER_SEC;
+        base + Duration::from_millis(upload_ms)
+    }
+
+    fn upload_bytes(&self) -> u64 {
+        let mut total = 0;
+        for path in self.segments.iter().filter_map(staged_media_path) {
+            total += fs::metadata(path).map_or(0, |m| m.len());
+        }
+        total
+    }
+}
+
+/// Converts a wait into the millisecond count the bridge expects.
+pub fn duration_ms(wait: Duration) -> u64 {
+    u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn staged_media_path(seg: &OutSegment) -> Option<&str> {
+    match seg {
+        OutSegment::Image { path_or_url, .. }
+        | OutSegment::Record { path_or_url }
+        | OutSegment::Video { path_or_url } => Some(path_or_url),
+        OutSegment::File { path, .. } => Some(path),
+        _ => None,
     }
 }
 
@@ -232,6 +268,7 @@ pub async fn prepare_outbound_segments(
         segments: Vec::with_capacity(segments.len()),
         image_meta: HashMap::new(),
         video_meta: HashMap::new(),
+        record_secs: HashMap::new(),
         temp_files: Vec::new(),
     };
     for seg in segments {
@@ -269,18 +306,7 @@ async fn prepare_single_segment(
             out.video_meta.insert(path.clone(), meta);
             Ok(OutSegment::Video { path_or_url: path })
         }
-        OutSegment::Record { path_or_url } => {
-            let staged = stage_outbound_source(path_or_url, cfg, MediaKind::Record, out).await?;
-            let stage_dir = ensure_cache_root(cfg)?;
-            let final_path = prepare_outbound_audio(Path::new(&staged), &stage_dir).await?;
-            let final_str = final_path.to_string_lossy().into_owned();
-            if final_str != staged {
-                out.temp_files.push(final_path);
-            }
-            Ok(OutSegment::Record {
-                path_or_url: final_str,
-            })
-        }
+        OutSegment::Record { path_or_url } => prepare_record(path_or_url, cfg, out).await,
         OutSegment::File { path, name } => {
             let staged = stage_outbound_source(path, cfg, MediaKind::File, out).await?;
             Ok(OutSegment::File {
@@ -290,6 +316,30 @@ async fn prepare_single_segment(
         }
         other => Ok(other.clone()),
     }
+}
+
+async fn prepare_record(
+    path_or_url: &str,
+    cfg: &MediaConfig,
+    out: &mut PreparedOutbound,
+) -> Result<OutSegment, EngineError> {
+    let staged = stage_outbound_source(path_or_url, cfg, MediaKind::Record, out).await?;
+    let stage_dir = ensure_cache_root(cfg)?;
+    let final_path = prepare_outbound_audio(Path::new(&staged), &stage_dir).await?;
+    let final_str = final_path.to_string_lossy().into_owned();
+    if let Some(secs) = fs::read(&final_path)
+        .ok()
+        .as_deref()
+        .and_then(silk_duration_secs)
+    {
+        out.record_secs.insert(final_str.clone(), secs);
+    }
+    if final_str != staged {
+        out.temp_files.push(final_path);
+    }
+    Ok(OutSegment::Record {
+        path_or_url: final_str,
+    })
 }
 
 async fn stage_outbound_source(
@@ -631,7 +681,8 @@ pub fn validate_outbound_segments(
             | OutSegment::At { .. }
             | OutSegment::Reply { .. }
             | OutSegment::Face { .. }
-            | OutSegment::Json { .. } => continue,
+            | OutSegment::Json { .. }
+            | OutSegment::MarketFace { .. } => continue,
         };
         if path_str.starts_with("base64://")
             || path_str.starts_with("http://")
@@ -922,7 +973,7 @@ async fn download_via_bridge(
         "peerUid": peer_uid,
         "elementId": element_id,
         "thumbSize": 0,
-        "downloadType": 2,
+        "downloadType": 1,
         "filePath": ""
     });
     let reply = bridge
@@ -985,6 +1036,7 @@ mod tests {
                 path,
                 md5: None,
                 size,
+                file_id: None,
             }],
             recalled: false,
         }

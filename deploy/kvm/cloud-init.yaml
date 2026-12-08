@@ -6,6 +6,7 @@ packages:
   - openbox
   - ca-certificates
   - curl
+  - ffmpeg
 
 users:
   - name: desktop

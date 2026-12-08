@@ -52,6 +52,8 @@ docker compose logs cymothoa | grep generated
 
 `deploy/kvm/` 提供 Xvfb、openbox、cymothoa 三个 unit，以及 cloud-init 模板与示例配置。二进制部署默认只监听本机。
 
+SILK 语音编解码已内置。发送 MP3、WAV、OGG 等格式的语音，`get_record` 输出 MP3/WAV/OGG，以及读取视频时长与封面，需要系统装有 `ffmpeg`；Docker 镜像与 cloud-init 模板已包含。
+
 ## 配置
 
 容器的配置文件是数据卷里的 `/var/lib/cymothoa/config.toml`，首次启动时由镜像内置的默认配置生成，控制台里对适配器的修改也写回这里。修改后执行 `docker compose restart` 生效。全部字段见 [`deploy/kvm/config.example.toml`](deploy/kvm/config.example.toml)。
@@ -76,4 +78,4 @@ cargo xtask check   # fmt、clippy、测试、入口构建与导出表核验
 
 ## 许可证
 
-[AGPL-3.0](LICENSE)
+[AGPL-3.0](LICENSE)。二进制内含 Skype SILK SDK，其版权声明见 [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES)。

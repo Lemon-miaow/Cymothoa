@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +49,7 @@ impl CymothoaConfig {
         }
         validate_sources("webui.allowed_ips", &self.webui.allowed_ips)?;
         validate_sources("onebot.allowed_ips", &self.onebot.allowed_ips)?;
+        self.media.validate_dirs(&self.data_dir)?;
         OneBotConfig::validate_adapters(&self.onebot.effective_adapters())
     }
 }
@@ -129,6 +130,31 @@ impl Default for MediaConfig {
             cache_dir: None,
             upload_dir: None,
         }
+    }
+}
+
+impl MediaConfig {
+    /// Returns the configured cache directory or `<data_dir>/media`.
+    pub fn resolved_cache_dir(&self, data_dir: &Path) -> PathBuf {
+        self.cache_dir
+            .clone()
+            .unwrap_or_else(|| data_dir.join("media"))
+    }
+
+    /// Rejects a cache directory placed inside the caller-writable upload directory.
+    pub fn validate_dirs(&self, data_dir: &Path) -> Result<(), String> {
+        let Some(upload) = self.upload_dir.as_deref() else {
+            return Ok(());
+        };
+        let cache = self.resolved_cache_dir(data_dir);
+        if cache.starts_with(upload) {
+            return Err(format!(
+                "media cache_dir '{}' must lie outside upload_dir '{}'",
+                cache.display(),
+                upload.display()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -561,6 +587,23 @@ mod tests {
         assert!(cfg.validate_security().is_ok());
 
         cfg.onebot.allowed_ips = vec!["lan".into()];
+        assert!(cfg.validate_security().is_err());
+    }
+
+    #[test]
+    fn rejects_cache_dir_inside_upload_dir_at_load() {
+        let mut cfg = CymothoaConfig {
+            data_dir: PathBuf::from("/srv/cym"),
+            ..CymothoaConfig::default()
+        };
+        cfg.media.upload_dir = Some(PathBuf::from("/srv/cym/upload"));
+        assert!(cfg.validate_security().is_ok());
+
+        cfg.media.cache_dir = Some(PathBuf::from("/srv/cym/upload/media"));
+        assert!(cfg.validate_security().is_err());
+
+        cfg.media.cache_dir = None;
+        cfg.media.upload_dir = Some(PathBuf::from("/srv/cym"));
         assert!(cfg.validate_security().is_err());
     }
 }

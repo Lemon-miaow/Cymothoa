@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -9,6 +9,7 @@ use tokio::process::Command;
 
 use crate::error::EngineError;
 use crate::media::inspect_image_header;
+use crate::silk::SilkMode;
 
 static TRANSCODE_SEQ: AtomicU64 = AtomicU64::new(1);
 const MP4_PROBE_LIMIT: usize = 2 * 1024 * 1024;
@@ -16,6 +17,8 @@ const TRANSCODE_TIMEOUT: Duration = Duration::from_secs(30);
 // Demuxers behind the magic checks; ID3 tags can otherwise smuggle playlist demuxers.
 const AUDIO_DEMUXERS: &str = "mp3,wav,ogg,flac,mov,matroska";
 const VIDEO_DEMUXERS: &str = "mov,matroska,avi,flv,mpegts";
+// Video elements carry a thumbnail even when ffmpeg is absent.
+const DEFAULT_VIDEO_THUMB: &[u8] = include_bytes!("../assets/video_thumb.jpg");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioKind {
@@ -73,7 +76,23 @@ fn temp_pair(prefix: &str, out_ext: &str, out_dir: &Path) -> (PathBuf, PathBuf) 
     (pcm_path, out_path)
 }
 
-async fn run_bounded_cmd(program: &str, args: &[OsString]) -> Result<bool, std::io::Error> {
+async fn run_silk_tool(mode: SilkMode, input: &Path, output: &Path) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let args = [
+        OsString::from("silk"),
+        OsString::from(mode.as_arg()),
+        input.as_os_str().to_os_string(),
+        output.as_os_str().to_os_string(),
+    ];
+    run_bounded_cmd(&exe, &args).await.unwrap_or(false)
+}
+
+async fn run_bounded_cmd(
+    program: impl AsRef<OsStr>,
+    args: &[OsString],
+) -> Result<bool, std::io::Error> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -122,22 +141,9 @@ pub async fn prepare_outbound_audio(input: &Path, out_dir: &Path) -> Result<Path
         let _ = fs::remove_file(&pcm_path);
         return Err(EngineError::NotReady("ffmpeg audio decode failed".into()));
     }
-    let enc_args = vec![
-        pcm_path.as_os_str().to_os_string(),
-        silk_path.as_os_str().to_os_string(),
-        "-Fs_API".into(),
-        "24000".into(),
-        "-tencent".into(),
-    ];
-    let enc_ok = run_bounded_cmd("silk_v3_encoder", &enc_args)
-        .await
-        .unwrap_or(false);
+    let enc_ok = run_silk_tool(SilkMode::Encode, &pcm_path, &silk_path).await;
     let _ = fs::remove_file(&pcm_path);
-    finish_transcode_output(
-        enc_ok,
-        silk_path,
-        "silk_v3_encoder unavailable for non-SILK audio",
-    )
+    finish_transcode_output(enc_ok, silk_path, "SILK encode failed")
 }
 
 /// Decodes cached SILK audio to the requested target format out-of-process.
@@ -155,18 +161,9 @@ pub async fn decode_audio_to_format(
         )));
     }
     let (pcm_path, out_path) = temp_pair("dec", out_format, out_dir);
-    let dec_args = vec![
-        input.as_os_str().to_os_string(),
-        pcm_path.as_os_str().to_os_string(),
-    ];
-    if !run_bounded_cmd("silk_v3_decoder", &dec_args)
-        .await
-        .unwrap_or(false)
-    {
+    if !run_silk_tool(SilkMode::Decode, input, &pcm_path).await {
         let _ = fs::remove_file(&pcm_path);
-        return Err(EngineError::NotReady(
-            "silk_v3_decoder unavailable for get_record transcoding".into(),
-        ));
+        return Err(EngineError::NotReady("SILK decode failed".into()));
     }
     let ff_args = vec![
         "-nostdin".into(),
@@ -183,8 +180,10 @@ pub async fn decode_audio_to_format(
         pcm_path.as_os_str().to_os_string(),
         out_path.as_os_str().to_os_string(),
     ];
-    let ff_ok = run_bounded_cmd("ffmpeg", &ff_args).await.unwrap_or(false);
+    let ff_run = run_bounded_cmd("ffmpeg", &ff_args).await;
     let _ = fs::remove_file(&pcm_path);
+    let ff_ok = ff_run
+        .map_err(|_| EngineError::NotReady("ffmpeg not installed for audio transcode".into()))?;
     finish_transcode_output(ff_ok, out_path, "ffmpeg failed encoding output audio")
 }
 
@@ -200,20 +199,31 @@ fn finish_transcode_output(
     Err(EngineError::NotReady(err_msg.into()))
 }
 
-/// Probes MP4 duration and optionally extracts a first-frame JPEG thumbnail via ffmpeg.
+/// Probes MP4 duration and attaches a first-frame thumbnail, or the bundled one without ffmpeg.
 pub async fn prepare_outbound_video(input: &Path, out_dir: &Path) -> VideoMeta {
     let mut meta = VideoMeta::default();
     let Ok(bytes) = read_header_bytes(input, MP4_PROBE_LIMIT) else {
         return meta;
     };
-    if let Some(dur) = probe_mp4_duration_sec(&bytes) {
-        meta.duration_sec = dur;
-    }
-    if !is_supported_video_container(&bytes) {
-        return meta;
-    }
+    meta.duration_sec = probe_mp4_duration_sec(&bytes).unwrap_or(0);
     let seq = TRANSCODE_SEQ.fetch_add(1, Ordering::Relaxed);
     let thumb = out_dir.join(format!("thumb_{}_{seq}.jpg", std::process::id()));
+    let extracted =
+        is_supported_video_container(&bytes) && extract_first_frame(input, &thumb).await;
+    if !extracted && fs::write(&thumb, DEFAULT_VIDEO_THUMB).is_err() {
+        let _ = fs::remove_file(&thumb);
+        return meta;
+    }
+    let head = read_header_bytes(&thumb, 64 * 1024).unwrap_or_default();
+    if let Some(img) = inspect_image_header(&head) {
+        meta.width = img.width;
+        meta.height = img.height;
+    }
+    meta.thumb_path = Some(thumb);
+    meta
+}
+
+async fn extract_first_frame(input: &Path, thumb: &Path) -> bool {
     let args = vec![
         "-nostdin".into(),
         "-y".into(),
@@ -230,18 +240,7 @@ pub async fn prepare_outbound_video(input: &Path, out_dir: &Path) -> VideoMeta {
         thumb.as_os_str().to_os_string(),
     ];
     let ok = run_bounded_cmd("ffmpeg", &args).await.unwrap_or(false);
-    if ok && thumb.is_file() {
-        if let Ok(head) = read_header_bytes(&thumb, 64 * 1024)
-            && let Some(img) = inspect_image_header(&head)
-        {
-            meta.width = img.width;
-            meta.height = img.height;
-        }
-        meta.thumb_path = Some(thumb);
-    } else {
-        let _ = fs::remove_file(&thumb);
-    }
-    meta
+    ok && thumb.is_file()
 }
 
 /// Probes basic MP4 duration from `mvhd` atom when ffprobe is unavailable.

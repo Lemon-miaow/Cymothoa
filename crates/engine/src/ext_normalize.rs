@@ -295,13 +295,21 @@ fn encode_group_file(group_id: u64, f: &Value) -> Value {
         "file_name": str_field(f, "fileName"),
         "busid": f.get("busId").and_then(Value::as_i64).unwrap_or(102),
         "file_size": parse_u64(f.get("fileSize")).unwrap_or(0),
-        "upload_time": parse_u64(f.get("uploadTime")).unwrap_or(0),
+        "upload_time": file_upload_time(f),
         "dead_time": parse_u64(f.get("deadTime")).unwrap_or(0),
         "modify_time": parse_u64(f.get("modifyTime")).unwrap_or(0),
         "download_times": parse_u64(f.get("downloadTimes")).unwrap_or(0),
         "uploader": parse_u64(f.get("uploaderUin")).unwrap_or(0),
         "uploader_name": str_field(f, "uploaderName"),
     })
+}
+
+// The host leaves uploadTime zero and stores the upload timestamp in uploadedSize.
+fn file_upload_time(f: &Value) -> u64 {
+    parse_u64(f.get("uploadTime"))
+        .filter(|t| *t != 0)
+        .or_else(|| parse_u64(f.get("uploadedSize")))
+        .unwrap_or(0)
 }
 
 fn encode_group_folder(group_id: u64, d: &Value) -> Value {
@@ -374,4 +382,29 @@ fn parse_u64(val: Option<&Value>) -> Option<u64> {
     let v = val?;
     v.as_u64()
         .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listed_file(upload_time: u64, uploaded_size: &str) -> Value {
+        let raw = json!({ "item": [{ "type": 1, "fileInfo": {
+            "fileId": "/a", "fileName": "a.txt", "fileSize": "59",
+            "uploadTime": upload_time, "uploadedSize": uploaded_size, "modifyTime": 1_794_459_011_u64,
+        }}]});
+        normalize_group_files(1, &raw)["files"][0].clone()
+    }
+
+    #[test]
+    fn upload_time_reads_the_timestamp_the_host_puts_in_uploaded_size() {
+        assert_eq!(
+            listed_file(0, "1794459010")["upload_time"],
+            1_794_459_010_u64
+        );
+        assert_eq!(
+            listed_file(1_794_459_000, "59")["upload_time"],
+            1_794_459_000_u64
+        );
+    }
 }

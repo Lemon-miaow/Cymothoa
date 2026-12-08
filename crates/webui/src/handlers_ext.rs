@@ -282,7 +282,9 @@ fn map_media_status(code: ErrorCode) -> StatusCode {
         ErrorCode::LimitExceeded => StatusCode::PAYLOAD_TOO_LARGE,
         ErrorCode::NotReady => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::InvalidArgument => StatusCode::BAD_REQUEST,
-        ErrorCode::BridgeFailed | ErrorCode::Internal => StatusCode::BAD_GATEWAY,
+        ErrorCode::BridgeFailed | ErrorCode::HostRejected | ErrorCode::Internal => {
+            StatusCode::BAD_GATEWAY
+        }
     }
 }
 

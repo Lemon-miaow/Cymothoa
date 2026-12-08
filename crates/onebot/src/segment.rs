@@ -20,7 +20,12 @@ struct MediaRef<'a> {
     file_name: &'a str,
     path: Option<&'a str>,
     media_base: Option<&'a str>,
-    include_name: bool,
+    file: Option<FileMeta<'a>>,
+}
+
+struct FileMeta<'a> {
+    file_id: Option<&'a str>,
+    size: u64,
 }
 
 fn encode_onebot_seg(
@@ -68,31 +73,39 @@ fn extract_media_ref<'a>(
     native_msg_id: u64,
     media_base: Option<&'a str>,
 ) -> Option<MediaRef<'a>> {
-    let (kind, element_id, file_name, path, include_name) = match seg {
+    let (kind, element_id, file_name, path, file) = match seg {
         MessageSegment::Image {
             element_id,
             file_name,
             path,
             ..
-        } => ("image", element_id, file_name, path, false),
+        } => ("image", element_id, file_name, path, None),
         MessageSegment::File {
             element_id,
             file_name,
             path,
+            size,
+            file_id,
             ..
-        } => ("file", element_id, file_name, path, true),
+        } => {
+            let meta = FileMeta {
+                file_id: file_id.as_deref(),
+                size: *size,
+            };
+            ("file", element_id, file_name, path, Some(meta))
+        }
         MessageSegment::Record {
             element_id,
             file_name,
             path,
             ..
-        } => ("record", element_id, file_name, path, false),
+        } => ("record", element_id, file_name, path, None),
         MessageSegment::Video {
             element_id,
             file_name,
             path,
             ..
-        } => ("video", element_id, file_name, path, false),
+        } => ("video", element_id, file_name, path, None),
         _ => return None,
     };
     Some(MediaRef {
@@ -102,7 +115,7 @@ fn extract_media_ref<'a>(
         file_name,
         path: path.as_deref(),
         media_base,
-        include_name,
+        file,
     })
 }
 
@@ -132,8 +145,10 @@ fn encode_media_seg(m: MediaRef<'_>) -> Value {
         if let Some(url) = media_url {
             obj.insert("url".into(), json!(url));
         }
-        if m.include_name {
+        if let Some(meta) = m.file {
             obj.insert("name".into(), json!(m.file_name));
+            obj.insert("file_size".into(), json!(meta.size.to_string()));
+            obj.insert("file_id".into(), json!(meta.file_id));
         }
     }
     json!({ "type": m.kind, "data": data })
@@ -193,8 +208,28 @@ fn escape_cq_param(s: &str) -> String {
     escape_cq_text(s).replace(',', "&#44;")
 }
 
+const SENDABLE_KINDS: [&str; 10] = [
+    "text", "at", "reply", "face", "image", "video", "json", "file", "record", "mface",
+];
+
+/// Rejects outbound message content that cannot be sent as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SegmentError {
+    Unsupported(String),
+    Malformed(String),
+}
+
+impl std::fmt::Display for SegmentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(kind) => write!(f, "unsupported segment type: {kind}"),
+            Self::Malformed(kind) => write!(f, "malformed {kind} segment"),
+        }
+    }
+}
+
 /// Parses OneBot v11 string or array message payloads into outbound segments.
-pub fn parse_out_segments(raw: &Value) -> Vec<OutSegment> {
+pub fn parse_out_segments(raw: &Value) -> Result<Vec<OutSegment>, SegmentError> {
     parse_out_segments_mode(raw, EscapeMode::ParseCq)
 }
 
@@ -205,72 +240,95 @@ pub enum EscapeMode {
 }
 
 /// Parses message payloads honoring auto_escape for string inputs.
-pub fn parse_out_segments_mode(raw: &Value, mode: EscapeMode) -> Vec<OutSegment> {
+pub fn parse_out_segments_mode(
+    raw: &Value,
+    mode: EscapeMode,
+) -> Result<Vec<OutSegment>, SegmentError> {
     if let Some(text) = raw.as_str() {
-        return match mode {
+        return Ok(match mode {
             EscapeMode::PlainText => vec![OutSegment::Text {
                 text: text.to_string(),
             }],
             EscapeMode::ParseCq => crate::cq::parse_cq_string(text),
-        };
+        });
+    }
+    if raw.is_object() {
+        return parse_single_out_seg(raw).map(|seg| vec![seg]);
     }
     let Some(items) = raw.as_array() else {
-        return Vec::new();
+        return Err(SegmentError::Malformed("message".into()));
     };
-    items.iter().filter_map(parse_single_out_seg).collect()
+    items.iter().map(parse_single_out_seg).collect()
 }
 
-fn parse_single_out_seg(item: &Value) -> Option<OutSegment> {
-    let kind = item.get("type").and_then(Value::as_str)?;
-    let data = item.get("data")?;
+fn parse_single_out_seg(item: &Value) -> Result<OutSegment, SegmentError> {
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+    if !SENDABLE_KINDS.contains(&kind) {
+        return Err(SegmentError::Unsupported(kind.to_owned()));
+    }
+    let data = item.get("data").unwrap_or(&Value::Null);
+    decode_segment_data(kind, data).ok_or_else(|| SegmentError::Malformed(kind.to_owned()))
+}
+
+fn decode_segment_data(kind: &str, data: &Value) -> Option<OutSegment> {
     match kind {
         "text" => Some(OutSegment::Text {
-            text: data.get("text").and_then(Value::as_str)?.to_string(),
+            text: str_param(data, "text")?,
         }),
         "at" => parse_at_out_seg(data),
-        "reply" => {
-            let id = data.get("id").and_then(|v| {
-                v.as_i64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-            })?;
-            Some(OutSegment::Reply {
-                message_id: id as i32,
-            })
-        }
-        "face" => {
-            let id = data.get("id").and_then(|v| {
-                v.as_u64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-            })?;
-            Some(OutSegment::Face { id: id as u32 })
-        }
+        "reply" => Some(OutSegment::Reply {
+            message_id: i32::try_from(int_param(data, "id")?).ok()?,
+        }),
+        "face" => Some(OutSegment::Face {
+            id: u32::try_from(int_param(data, "id")?).ok()?,
+        }),
+        "json" => Some(OutSegment::Json {
+            data: str_param(data, "data")?,
+        }),
+        "mface" => decode_market_face_data(data),
+        media => decode_media_data(media, data),
+    }
+}
+
+fn decode_media_data(kind: &str, data: &Value) -> Option<OutSegment> {
+    let file = str_param(data, "file")?;
+    match kind {
         "image" => Some(OutSegment::Image {
-            path_or_url: data.get("file").and_then(Value::as_str)?.to_string(),
-            summary: data
-                .get("summary")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            path_or_url: file,
+            summary: str_param(data, "summary"),
             sub_type: data
                 .get("subType")
                 .or_else(|| data.get("sub_type"))
                 .and_then(Value::as_u64)
                 .map(|v| v as u32),
         }),
-        "video" => Some(OutSegment::Video {
-            path_or_url: data.get("file").and_then(Value::as_str)?.to_string(),
-        }),
-        "json" => Some(OutSegment::Json {
-            data: data.get("data").and_then(Value::as_str)?.to_string(),
-        }),
+        "video" => Some(OutSegment::Video { path_or_url: file }),
         "file" => Some(OutSegment::File {
-            path: data.get("file").and_then(Value::as_str)?.to_string(),
-            name: data.get("name").and_then(Value::as_str).map(str::to_string),
+            path: file,
+            name: str_param(data, "name"),
         }),
-        "record" => Some(OutSegment::Record {
-            path_or_url: data.get("file").and_then(Value::as_str)?.to_string(),
-        }),
+        "record" => Some(OutSegment::Record { path_or_url: file }),
         _ => None,
     }
+}
+
+fn decode_market_face_data(data: &Value) -> Option<OutSegment> {
+    Some(OutSegment::MarketFace {
+        package_id: u32::try_from(int_param(data, "emoji_package_id")?).ok()?,
+        emoji_id: str_param(data, "emoji_id")?,
+        key: str_param(data, "key")?,
+        summary: str_param(data, "summary"),
+    })
+}
+
+fn str_param(data: &Value, key: &str) -> Option<String> {
+    data.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn int_param(data: &Value, key: &str) -> Option<i64> {
+    let val = data.get(key)?;
+    val.as_i64()
+        .or_else(|| val.as_str().and_then(|s| s.parse().ok()))
 }
 
 fn parse_at_out_seg(data: &Value) -> Option<OutSegment> {
@@ -288,33 +346,51 @@ fn parse_at_out_seg(data: &Value) -> Option<OutSegment> {
 }
 
 /// Parses OneBot v11 `messages` node arrays for custom or existing multi-forward calls.
-pub fn parse_forward_nodes(raw: &Value) -> Vec<ForwardNode> {
+pub fn parse_forward_nodes(raw: &Value) -> Result<Vec<ForwardNode>, SegmentError> {
     let Some(items) = raw.as_array() else {
-        return Vec::new();
+        return Err(SegmentError::Malformed("messages".into()));
     };
-    items.iter().filter_map(parse_single_forward_node).collect()
+    items.iter().map(parse_single_forward_node).collect()
 }
 
-fn parse_single_forward_node(item: &Value) -> Option<ForwardNode> {
-    if item.get("type").and_then(Value::as_str) != Some("node") {
-        return None;
+fn parse_single_forward_node(item: &Value) -> Result<ForwardNode, SegmentError> {
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+    if kind != "node" {
+        return Err(SegmentError::Unsupported(kind.to_owned()));
     }
-    let data = item.get("data")?;
-    if let Some(id) = data.get("id").and_then(|v| {
-        v.as_i64()
-            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-    }) {
-        return Some(ForwardNode::Existing {
-            message_id: id as i32,
-        });
+    let data = item.get("data").unwrap_or(&Value::Null);
+    if let Some(id) = int_param(data, "id") {
+        let message_id = i32::try_from(id).map_err(|_| SegmentError::Malformed("node".into()))?;
+        return Ok(ForwardNode::Existing { message_id });
     }
-    let content = parse_out_segments(data.get("content")?);
-    Some(ForwardNode::Custom { content })
+    let content = data
+        .get("content")
+        .ok_or_else(|| SegmentError::Malformed("node".into()))?;
+    let content = parse_out_segments(content)?;
+    Ok(ForwardNode::Custom { content })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_segments_carry_file_id_and_size() {
+        let seg = MessageSegment::File {
+            element_id: "e1".into(),
+            file_name: "a.pdf".into(),
+            path: None,
+            md5: None,
+            size: 12,
+            file_id: Some("/abc-123".into()),
+        };
+        let out = to_onebot_segments(&[seg], 7, Some("http://h"));
+        let data = &out[0]["data"];
+        assert_eq!(data["file_id"], "/abc-123");
+        assert_eq!(data["file_size"], "12");
+        assert_eq!(data["name"], "a.pdf");
+        assert_eq!(data["url"], "http://h/media/7/e1");
+    }
 
     #[test]
     fn omits_unresolved_at_and_reply_segments_instead_of_fabricating() {
@@ -357,5 +433,43 @@ mod tests {
         );
         assert_eq!(encoded[1]["data"]["file"], "pic.png");
         assert_eq!(render_raw_message(&segs), "hi [CQ:image,file=pic.png]");
+    }
+
+    #[test]
+    fn rejects_unknown_and_malformed_segments_instead_of_dropping_them() {
+        let unknown =
+            json!([{ "type": "text", "data": { "text": "a" } }, { "type": "dice", "data": {} }]);
+        assert_eq!(
+            parse_out_segments(&unknown),
+            Err(SegmentError::Unsupported("dice".into()))
+        );
+        let no_file = json!([{ "type": "image", "data": {} }]);
+        assert_eq!(
+            parse_out_segments(&no_file),
+            Err(SegmentError::Malformed("image".into()))
+        );
+        let bad_node = json!([{ "type": "text", "data": { "text": "x" } }]);
+        assert_eq!(
+            parse_forward_nodes(&bad_node),
+            Err(SegmentError::Unsupported("text".into()))
+        );
+    }
+
+    #[test]
+    fn parses_market_face_and_single_segment_objects() {
+        let raw = json!({
+            "type": "mface",
+            "data": { "emoji_package_id": "235125", "emoji_id": "ab12", "key": "k9" }
+        });
+        let segs = parse_out_segments(&raw).expect("mface parses");
+        assert_eq!(
+            segs,
+            vec![OutSegment::MarketFace {
+                package_id: 235_125,
+                emoji_id: "ab12".into(),
+                key: "k9".into(),
+                summary: None,
+            }]
+        );
     }
 }

@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use control::{ControlClient, CymothoaConfig, GeneratedSecrets, allows_any_source};
+use engine::silk::{SilkMode, convert_silk};
 use engine::{AlertFilter, EngineOptions, EngineStore, run_engine};
 use onebot::AdapterManager;
 use supervisor::{LogRing, SupervisorRuntime, load_or_create_secrets, run_supervisor};
@@ -19,7 +20,7 @@ use webui::{WebUiState, build_router as build_webui_router};
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
-        eprintln!("usage: cymothoa <supervisor|engine|db|selftest|bridge-probe> [args]");
+        eprintln!("usage: cymothoa <supervisor|engine|db|selftest|bridge-probe|silk> [args]");
         return ExitCode::FAILURE;
     };
 
@@ -29,8 +30,24 @@ async fn main() -> ExitCode {
         "supervisor" => run_supervisor_cmd(&args[1..]).await,
         "selftest" => run_selftest_cmd(&args[1..]).await,
         "db" => run_db_cmd(&args[1..]),
+        "silk" => run_silk_cmd(&args[1..]),
         other => {
             eprintln!("unknown subcommand: {other}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_silk_cmd(args: &[String]) -> ExitCode {
+    let mode = args.first().and_then(|m| SilkMode::parse(m));
+    let (Some(mode), Some(input), Some(output)) = (mode, args.get(1), args.get(2)) else {
+        eprintln!("usage: cymothoa silk <encode|decode> <input> <output>");
+        return ExitCode::FAILURE;
+    };
+    match convert_silk(mode, Path::new(input), Path::new(output)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{err}");
             ExitCode::FAILURE
         }
     }
@@ -57,9 +74,7 @@ async fn run_engine_cmd(args: &[String]) -> ExitCode {
         }
     };
     let mut media_cfg = cfg.media.clone();
-    if media_cfg.cache_dir.is_none() {
-        media_cfg.cache_dir = Some(cfg.data_dir.join("media"));
-    }
+    media_cfg.cache_dir = Some(cfg.media.resolved_cache_dir(&cfg.data_dir));
     let opts = EngineOptions {
         db_path: flag_value(args, "--db").unwrap_or_else(|| cfg.data_dir.join("engine.redb")),
         bridge_sock: flag_value(args, "--bridge-sock")

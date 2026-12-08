@@ -1,0 +1,132 @@
+use std::fs;
+use std::path::Path;
+
+use crate::error::EngineError;
+
+/// Sample rate of the mono s16le PCM on both sides of a SILK conversion.
+pub const SILK_PCM_RATE: i32 = 24000;
+const SILK_BIT_RATE: i32 = 24000;
+const SILK_FRAME_MS: u32 = 20;
+const SILK_END_MARK: usize = 0xFFFF;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SilkMode {
+    Encode,
+    Decode,
+}
+
+impl SilkMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "encode" => Some(Self::Encode),
+            "decode" => Some(Self::Decode),
+            _ => None,
+        }
+    }
+
+    pub fn as_arg(self) -> &'static str {
+        match self {
+            Self::Encode => "encode",
+            Self::Decode => "decode",
+        }
+    }
+}
+
+/// Converts between raw PCM and Tencent-flavoured SILK files.
+pub fn convert_silk(mode: SilkMode, input: &Path, output: &Path) -> Result<(), EngineError> {
+    let src = fs::read(input)?;
+    let out = match mode {
+        SilkMode::Encode => silk_rs::encode_silk(src, SILK_PCM_RATE, SILK_BIT_RATE, true),
+        SilkMode::Decode => silk_rs::decode_silk(src, SILK_PCM_RATE),
+    }
+    .map_err(|e| EngineError::Decode(format!("silk {}: {e}", mode.as_arg())))?;
+    fs::write(output, out)?;
+    Ok(())
+}
+
+/// Voice length in whole seconds, counted from 20 ms SILK frames.
+pub fn silk_duration_secs(bytes: &[u8]) -> Option<u32> {
+    let body = bytes.strip_prefix(b"\x02").unwrap_or(bytes);
+    let mut rest = body.strip_prefix(b"#!SILK_V3")?;
+    let mut frames: u32 = 0;
+    while let [lo, hi, tail @ ..] = rest {
+        let len = usize::from(u16::from_le_bytes([*lo, *hi]));
+        let Some(next) = tail.get(len..).filter(|_| len != SILK_END_MARK) else {
+            break;
+        };
+        rest = next;
+        frames += 1;
+    }
+    let ms = frames.checked_mul(SILK_FRAME_MS)?;
+    (frames > 0).then(|| ms.div_ceil(1000))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::TAU;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_file(label: &str) -> std::path::PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("silk_test_{}_{n}_{label}", std::process::id()))
+    }
+
+    fn tone_pcm(seconds: usize) -> Vec<u8> {
+        let samples = SILK_PCM_RATE as usize * seconds;
+        let mut out = Vec::with_capacity(samples * 2);
+        for i in 0..samples {
+            let phase = TAU * 440.0 * i as f32 / SILK_PCM_RATE as f32;
+            let sample = (phase.sin() * 8000.0) as i16;
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn round_trips_pcm_through_tencent_silk() {
+        let (pcm, silk, back) = (
+            temp_file("in.pcm"),
+            temp_file("out.silk"),
+            temp_file("back.pcm"),
+        );
+        let input = tone_pcm(1);
+        fs::write(&pcm, &input).expect("write test pcm");
+        convert_silk(SilkMode::Encode, &pcm, &silk).expect("encode tone");
+        let encoded = fs::read(&silk).expect("read silk");
+        assert!(encoded.starts_with(b"\x02#!SILK_V3"));
+        convert_silk(SilkMode::Decode, &silk, &back).expect("decode tone");
+        let decoded = fs::read(&back).expect("read decoded pcm");
+        for p in [&pcm, &silk, &back] {
+            let _ = fs::remove_file(p);
+        }
+        assert!(decoded.len().abs_diff(input.len()) <= input.len() / 10);
+    }
+
+    #[test]
+    fn counts_voice_seconds_from_silk_frames() {
+        let (pcm, silk) = (temp_file("dur.pcm"), temp_file("dur.silk"));
+        fs::write(&pcm, tone_pcm(3)).expect("write test pcm");
+        convert_silk(SilkMode::Encode, &pcm, &silk).expect("encode tone");
+        let encoded = fs::read(&silk).expect("read silk");
+        for p in [&pcm, &silk] {
+            let _ = fs::remove_file(p);
+        }
+        assert_eq!(silk_duration_secs(&encoded), Some(3));
+        assert_eq!(silk_duration_secs(b"\x02#!SILK_V3"), None);
+        assert_eq!(silk_duration_secs(b"RIFF....WAVE"), None);
+    }
+
+    #[test]
+    fn rejects_non_silk_input_on_decode() {
+        let (bad, out) = (temp_file("bad.silk"), temp_file("bad.pcm"));
+        fs::write(&bad, b"not a silk file").expect("write bad input");
+        let res = convert_silk(SilkMode::Decode, &bad, &out);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err());
+        assert!(!out.exists());
+    }
+}

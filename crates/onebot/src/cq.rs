@@ -52,21 +52,7 @@ fn push_text(out: &mut Vec<OutSegment>, raw: &str) {
 }
 
 fn parse_cq_tag(tag: &str) -> Option<OutSegment> {
-    if tag.is_empty() || tag.contains('[') {
-        return None;
-    }
-    let mut parts = tag.split(',');
-    let kind = parts.next()?.trim();
-    if kind.is_empty() {
-        return None;
-    }
-
-    let mut params = HashMap::new();
-    for pair in parts {
-        let (k, v) = pair.split_once('=')?;
-        params.insert(k.trim(), unescape_cq(v));
-    }
-
+    let (kind, params) = split_cq_tag(tag)?;
     match kind {
         "at" => parse_at_cq(&params),
         "reply" => {
@@ -97,8 +83,31 @@ fn parse_cq_tag(tag: &str) -> Option<OutSegment> {
         "json" => Some(OutSegment::Json {
             data: params.get("data")?.clone(),
         }),
+        "mface" => Some(OutSegment::MarketFace {
+            package_id: params.get("emoji_package_id")?.parse().ok()?,
+            emoji_id: params.get("emoji_id")?.clone(),
+            key: params.get("key")?.clone(),
+            summary: params.get("summary").cloned(),
+        }),
         _ => None,
     }
+}
+
+fn split_cq_tag(tag: &str) -> Option<(&str, HashMap<&str, String>)> {
+    if tag.is_empty() || tag.contains('[') {
+        return None;
+    }
+    let mut parts = tag.split(',');
+    let kind = parts.next()?.trim();
+    if kind.is_empty() {
+        return None;
+    }
+    let mut params = HashMap::new();
+    for pair in parts {
+        let (k, v) = pair.split_once('=')?;
+        params.insert(k.trim(), unescape_cq(v));
+    }
+    Some((kind, params))
 }
 
 fn parse_at_cq(params: &HashMap<&str, String>) -> Option<OutSegment> {

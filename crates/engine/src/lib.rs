@@ -6,11 +6,13 @@ pub mod error;
 pub mod ext_commands;
 pub mod ext_normalize;
 pub mod forward;
+pub mod host_result;
 pub mod identity;
 pub mod media;
 pub mod notice;
 pub mod outbox;
 pub mod run;
+pub mod silk;
 pub mod store;
 pub mod transcode;
 

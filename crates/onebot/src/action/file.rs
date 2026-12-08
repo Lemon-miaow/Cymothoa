@@ -1,4 +1,4 @@
-use control::{ControlClient, ControlCommand, ControlData, ConversationId, FileAction};
+use control::{ControlClient, ControlCommand, ControlData, ConversationId, FileAction, MediaView};
 use serde_json::{Value, json};
 
 use super::{
@@ -33,9 +33,41 @@ async fn dispatch_media_and_upload(
         }
         "upload_private_file" => handle_upload(client, params, TargetKind::Private).await,
         "upload_group_file" => handle_upload(client, params, TargetKind::Group).await,
+        "get_group_file_url" => handle_group_file_url(client, params, media_base).await,
         _ => return None,
     };
     Some(resp)
+}
+
+async fn handle_group_file_url(
+    client: &ControlClient,
+    params: &Value,
+    media_base: Option<&str>,
+) -> OneBotResponse {
+    let Some(file_key) = param_str(params, "file_id") else {
+        return OneBotResponse::err(1400, "missing file_id");
+    };
+    let Some(base) = media_base else {
+        return OneBotResponse::err(1503, "no HTTP endpoint serves media URLs");
+    };
+    let cmd = ControlCommand::GetMediaByFile {
+        file_key,
+        out_format: None,
+    };
+    match client.request(cmd).await {
+        Ok(ControlData::Media(m)) => OneBotResponse::ok(json!({ "url": media_url(base, &m) })),
+        Ok(_) => OneBotResponse::err(1500, "unexpected reply"),
+        Err(e) => map_ctrl_err(e),
+    }
+}
+
+fn media_url(base: &str, m: &MediaView) -> String {
+    format!(
+        "{}/media/{}/{}",
+        base.trim_end_matches('/'),
+        m.native_msg_id,
+        m.element_id
+    )
 }
 
 fn parse_group_file_action(
@@ -58,7 +90,6 @@ fn is_group_file_action(action: &str) -> bool {
         "get_group_file_system_info"
             | "get_group_root_files"
             | "get_group_files_by_folder"
-            | "get_group_file_url"
             | "create_group_file_folder"
             | "delete_group_folder"
             | "rename_group_folder"
@@ -81,14 +112,9 @@ fn build_group_file_action(action: &str, group_id: u64, params: &Value) -> Optio
             group_id,
             folder_id: param_str(params, "folder_id"),
         }),
-        "get_group_file_url" => Some(FileAction::GetFileUrl {
-            group_id,
-            file_id: param_str(params, "file_id")?,
-            busid,
-        }),
         "create_group_file_folder" => Some(FileAction::CreateFolder {
             group_id,
-            name: param_str(params, "name")?,
+            name: first_param(params, &["folder_name", "name"])?,
         }),
         "delete_group_folder" => Some(FileAction::DeleteFolder {
             group_id,
@@ -97,7 +123,7 @@ fn build_group_file_action(action: &str, group_id: u64, params: &Value) -> Optio
         "rename_group_folder" => Some(FileAction::RenameFolder {
             group_id,
             folder_id: param_str(params, "folder_id")?,
-            name: param_str(params, "name")?,
+            name: first_param(params, &["new_folder_name", "name"])?,
         }),
         _ => build_group_file_mutation(action, group_id, busid, params),
     }
@@ -119,17 +145,27 @@ fn build_group_file_mutation(
         "move_group_file" => Some(FileAction::MoveFile {
             group_id,
             file_id,
-            parent_dir: param_str(params, "parent_directory").unwrap_or_else(|| "/".into()),
-            target_dir: param_str(params, "target_directory")?,
+            parent_dir: parent_directory(params),
+            target_dir: first_param(params, &["target_parent_directory", "target_directory"])?,
         }),
         "rename_group_file" => Some(FileAction::RenameFile {
             group_id,
             file_id,
-            name: param_str(params, "new_name").or_else(|| param_str(params, "name"))?,
+            parent_dir: parent_directory(params),
+            name: first_param(params, &["new_name", "name"])?,
         }),
         "trans_group_file" => Some(FileAction::TransFile { group_id, file_id }),
         _ => None,
     }
+}
+
+fn first_param(params: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| param_str(params, k))
+}
+
+fn parent_directory(params: &Value) -> String {
+    first_param(params, &["current_parent_directory", "parent_directory"])
+        .unwrap_or_else(|| "/".into())
 }
 
 async fn handle_get_media(
@@ -154,14 +190,7 @@ async fn handle_get_media(
         .await
     {
         Ok(ControlData::Media(m)) => {
-            let url = media_base.map(|b| {
-                format!(
-                    "{}/media/{}/{}",
-                    b.trim_end_matches('/'),
-                    m.native_msg_id,
-                    m.element_id
-                )
-            });
+            let url = media_base.map(|b| media_url(b, &m));
             OneBotResponse::ok(json!({
                 "file": m.local_path,
                 "url": url,
@@ -196,10 +225,7 @@ async fn handle_upload(
         conversation,
         path_or_url,
         name,
-        folder: param_str(params, "folder"),
+        folder: param_str(params, "folder").or_else(|| param_str(params, "folder_id")),
     };
-    match client.request(cmd).await {
-        Ok(_) => OneBotResponse::ok(Value::Null),
-        Err(e) => map_ctrl_err(e),
-    }
+    unwrap_json_reply(client.request(cmd).await)
 }
