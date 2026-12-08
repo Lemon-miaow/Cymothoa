@@ -1,4 +1,6 @@
 /target
+/data
+/home
 /loaders/build
 /loaders/compile_commands.json
 *.so
