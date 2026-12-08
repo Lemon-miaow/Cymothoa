@@ -15,6 +15,6 @@ users:
 
 runcmd:
   - mkdir -p /etc/cymothoa /var/lib/cymothoa /usr/lib/cymothoa/loaders
-  - chown -R desktop:desktop /var/lib/cymothoa
+  - chown -R desktop:desktop /etc/cymothoa /var/lib/cymothoa
   - systemctl daemon-reload
   - systemctl enable cymothoa-xvfb.service cymothoa-openbox.service cymothoa.service

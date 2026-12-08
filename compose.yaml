@@ -1,8 +1,5 @@
 services:
   cymothoa:
-    build:
-      context: .
-      dockerfile: deploy/docker/Dockerfile
     image: ghcr.io/lemon-miaow/cymothoa:latest
     restart: unless-stopped
     shm_size: 1gb
