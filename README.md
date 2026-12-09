@@ -29,7 +29,7 @@ supervisor、engine、OneBot 适配层与 Web 控制台编译为同一个 musl �
 
 ## 快速开始
 
-镜像支持 Linux x86_64。将以下内容保存为 `compose.yaml`：
+镜像支持 Linux x86_64 与 arm64。将以下内容保存为 `compose.yaml`：
 
 ```yaml
 services:
@@ -70,18 +70,20 @@ docker compose logs -f cymothoa
 
 ## 其他部署方式
 
-- 二进制 + systemd：[Releases](https://github.com/Lemon-miaow/Cymothoa/releases) 提供 `x86_64-linux` 发布包，安装步骤见 [`deploy/kvm/README.md`](deploy/kvm/README.md)。
+- 二进制 + systemd：[Releases](https://github.com/Lemon-miaow/Cymothoa/releases) 提供 `x86_64-linux` 与 `aarch64-linux` 发布包，安装步骤见 [`deploy/kvm/README.md`](deploy/kvm/README.md)。
 - 从源码构建：见下方「开发」。
 
 ## 开发
 
-需要 Rust 1.94 或更新版本（含 `x86_64-unknown-linux-musl` 目标）与 Zig 0.16。
+需要 Rust 1.94 或更新版本（含 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 目标）与 Zig 0.16。
 
 ```sh
-cargo xtask check   # fmt、clippy、测试、加载器构建与导出表核验
-cargo xtask dist    # 构建 musl 二进制与加载器
+cargo xtask check                # fmt、clippy、测试、两种架构的加载器构建与导出表核验
+cargo xtask dist --arch x86_64   # 构建 musl 二进制与加载器，arm64 用 --arch aarch64
 docker build -f deploy/docker/Dockerfile -t ghcr.io/lemon-miaow/cymothoa:latest .
 ```
+
+`docker build` 打包构建机所在架构的镜像，构建前需完成该架构的 `dist`。
 
 推送 `v*` 标签后由 GitHub Actions 构建发布包与镜像，标签须与 `Cargo.toml` 中的版本号一致。代码规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

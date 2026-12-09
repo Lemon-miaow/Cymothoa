@@ -1,5 +1,5 @@
 #!/bin/sh
-# C compiler for the x86_64 musl target, used by crates with C parts such as ring.
+# C compiler for the musl targets, used by crates with C parts such as ring.
 for arg; do
   shift
   case "$arg" in
@@ -7,4 +7,4 @@ for arg; do
     *) set -- "$@" "$arg" ;;
   esac
 done
-exec zig cc -target x86_64-linux-musl "$@"
+exec zig cc -target "${CARGO_CFG_TARGET_ARCH:?run through cargo}-linux-musl" "$@"

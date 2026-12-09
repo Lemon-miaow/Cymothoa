@@ -1,6 +1,6 @@
 # 二进制 + systemd 部署
 
-适用于 Debian 13 x86_64。以下命令以 root 执行。
+适用于 Debian 13（x86_64 或 arm64）。以下命令以 root 执行。
 
 ## 安装
 
@@ -16,12 +16,16 @@
 2. 安装已验证版本的宿主：
 
    ```sh
-   curl -fLO https://qqdl.gtimg.cn/qqfile/QQNT/9.9.37/beta/816b3c79/linuxqq_3.2.35-54395_amd64.deb
-   echo "7de03862327abbd16da27130413698c9517782b27194afc593bc3abf9b55f9ac  linuxqq_3.2.35-54395_amd64.deb" | sha256sum -c -
-   apt-get install -y ./linuxqq_3.2.35-54395_amd64.deb
+   pkg="linuxqq_3.2.35-54395_$(dpkg --print-architecture).deb"
+   curl -fLO "https://qqdl.gtimg.cn/qqfile/QQNT/9.9.37/beta/816b3c79/${pkg}"
+   sha256sum -c --ignore-missing <<'EOF'
+   7de03862327abbd16da27130413698c9517782b27194afc593bc3abf9b55f9ac  linuxqq_3.2.35-54395_amd64.deb
+   5f93ea62347dd772c7be4115413c95d2a60d189f3dd81bc194834bd4d7343cf2  linuxqq_3.2.35-54395_arm64.deb
+   EOF
+   apt-get install -y "./${pkg}"
    ```
 
-3. 从 [Releases](https://github.com/Lemon-miaow/Cymothoa/releases) 下载 `cymothoa-<版本>-x86_64-linux.tar.gz` 并解压，在解压出的目录中执行：
+3. 从 [Releases](https://github.com/Lemon-miaow/Cymothoa/releases) 下载对应架构的 `cymothoa-<版本>-x86_64-linux.tar.gz` 或 `cymothoa-<版本>-aarch64-linux.tar.gz` 并解压，在解压出的目录中执行：
 
    ```sh
    install -m 755 cymothoa /usr/local/bin/cymothoa

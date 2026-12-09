@@ -1,3 +1,13 @@
+ARG TARGETARCH
+
+FROM scratch AS dist-amd64
+COPY target/x86_64-unknown-linux-musl/release/cymothoa loaders/build/x86_64/audit_register.so /
+
+FROM scratch AS dist-arm64
+COPY target/aarch64-unknown-linux-musl/release/cymothoa loaders/build/aarch64/audit_register.so /
+
+FROM dist-${TARGETARCH} AS dist
+
 FROM debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -8,8 +18,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mkdir -p /var/lib/cymothoa /etc/cymothoa \
     && chown -R desktop:desktop /var/lib/cymothoa
 
-COPY target/x86_64-unknown-linux-musl/release/cymothoa /usr/local/bin/cymothoa
-COPY loaders/build/audit_register.so /usr/lib/cymothoa/loaders/audit_register.so
+COPY --from=dist /cymothoa /usr/local/bin/cymothoa
+COPY --from=dist /audit_register.so /usr/lib/cymothoa/loaders/audit_register.so
 COPY deploy/docker/config.toml /etc/cymothoa/config.toml
 COPY deploy/docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY THIRD-PARTY-NOTICES /usr/share/doc/cymothoa/THIRD-PARTY-NOTICES

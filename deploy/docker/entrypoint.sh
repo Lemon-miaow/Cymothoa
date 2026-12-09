@@ -2,8 +2,14 @@
 set -euo pipefail
 
 if [ ! -x /opt/QQ/qq ]; then
-  : "${HOST_PKG_URL:=https://qqdl.gtimg.cn/qqfile/QQNT/9.9.37/beta/816b3c79/linuxqq_3.2.35-54395_amd64.deb}"
-  : "${HOST_PKG_SHA256:=7de03862327abbd16da27130413698c9517782b27194afc593bc3abf9b55f9ac}"
+  host_arch="$(dpkg --print-architecture)"
+  case "$host_arch" in
+    amd64) default_sha256=7de03862327abbd16da27130413698c9517782b27194afc593bc3abf9b55f9ac ;;
+    arm64) default_sha256=5f93ea62347dd772c7be4115413c95d2a60d189f3dd81bc194834bd4d7343cf2 ;;
+    *) echo "no verified host package for ${host_arch}" >&2; exit 1 ;;
+  esac
+  : "${HOST_PKG_URL:=https://qqdl.gtimg.cn/qqfile/QQNT/9.9.37/beta/816b3c79/linuxqq_3.2.35-54395_${host_arch}.deb}"
+  : "${HOST_PKG_SHA256:=${default_sha256}}"
   tmp_deb="$(mktemp /tmp/host_pkg.XXXXXX.deb)"
   trap 'rm -f "$tmp_deb"' EXIT
   curl --proto '=https' --tlsv1.2 -fsSL "$HOST_PKG_URL" -o "$tmp_deb"

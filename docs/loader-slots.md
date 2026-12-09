@@ -6,7 +6,7 @@ Cymothoa 将宿主进程入口隔离在独立的 `loaders/<slot>/` 目录中，�
 
 任意入口槽位只需满足以下五项契约：
 
-1. **产物路径与导出约束**：编译生成 `loaders/build/<slot>.so`，编译参数强制开启 `-Wall -Wextra -Werror -fvisibility=hidden`，仅导出该槽位所需的最小 ABI 符号（如 `audit_register` 仅导出 `la_version`、`la_objopen`、`la_symbind64`），glibc 依赖版本不超过 `2.36`。
+1. **产物路径与导出约束**：按架构编译生成 `loaders/build/<arch>/<slot>.so`（`<arch>` 为 `x86_64` 或 `aarch64`），编译参数强制开启 `-Wall -Wextra -Werror -fvisibility=hidden`，仅导出该槽位所需的最小 ABI 符号（如 `audit_register` 仅导出 `la_version`、`la_objopen`、`la_symbind64`），glibc 依赖版本不超过 `2.36`。
 2. **环境变量**：读取 `APP_IPC_SOCK` 指定的随机 Unix Socket 路径。
 3. **引导握手**：连接 `APP_IPC_SOCK`，写入单字节 `'B'`（`0x42`），读取 4 字节小端长度前缀（上限 256 KiB）与 UTF-8 JS 工厂源码后立即关闭连接。
 4. **内联执行**：在宿主主进程通过原生 `napi_run_script` 编译工厂函数并传入 `(realExports, sockPath)`，返回 `Proxy(realExports)`，不落地任何 `.js` 文件，不调用 CommonJS `require()` / `vm.Script` / `vm.compileFunction`。

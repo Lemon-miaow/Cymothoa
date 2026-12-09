@@ -22,7 +22,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: 1.94.0
-          targets: x86_64-unknown-linux-musl
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
           components: clippy, rustfmt
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
@@ -33,17 +33,20 @@ jobs:
           version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "cymothoa") | .version')"
           test "v${version}" = "${GITHUB_REF_NAME}"
       - run: cargo xtask check
-      - run: cargo xtask dist
+      - run: cargo xtask dist --arch x86_64
+      - run: cargo xtask dist --arch aarch64
       - name: Package
         run: |
-          name="cymothoa-${GITHUB_REF_NAME}-x86_64-linux"
-          mkdir -p "dist/${name}/loaders" "dist/${name}/deploy"
-          cp target/x86_64-unknown-linux-musl/release/cymothoa "dist/${name}/"
-          cp loaders/build/audit_register.so "dist/${name}/loaders/"
-          cp -r deploy/kvm "dist/${name}/deploy/"
-          cp LICENSE THIRD-PARTY-NOTICES README.md "dist/${name}/"
-          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
-          (cd dist && sha256sum "${name}.tar.gz" > SHA256SUMS)
+          for arch in x86_64 aarch64; do
+            name="cymothoa-${GITHUB_REF_NAME}-${arch}-linux"
+            mkdir -p "dist/${name}/loaders" "dist/${name}/deploy"
+            cp "target/${arch}-unknown-linux-musl/release/cymothoa" "dist/${name}/"
+            cp "loaders/build/${arch}/audit_register.so" "dist/${name}/loaders/"
+            cp -r deploy/kvm "dist/${name}/deploy/"
+            cp LICENSE THIRD-PARTY-NOTICES README.md "dist/${name}/"
+            tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          done
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
@@ -52,7 +55,9 @@ jobs:
             dist/*.tar.gz
             dist/SHA256SUMS
             target/x86_64-unknown-linux-musl/release/cymothoa
-            loaders/build/audit_register.so
+            target/aarch64-unknown-linux-musl/release/cymothoa
+            loaders/build/x86_64/audit_register.so
+            loaders/build/aarch64/audit_register.so
 
   publish:
     needs: build
@@ -67,6 +72,9 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: env.IS_TAG == 'true'
@@ -85,7 +93,7 @@ jobs:
         with:
           context: .
           file: deploy/docker/Dockerfile
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: ${{ env.IS_TAG == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

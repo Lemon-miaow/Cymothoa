@@ -4,9 +4,9 @@ use std::process::Command;
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::arch::Arch;
 use crate::elf::{ElfError, verify_loader_elf};
 
-const DEFAULT_ZIG_TARGET: &str = "x86_64-linux-gnu.2.36";
 const MAX_GLIBC_VERSION: (u32, u32) = (2, 36);
 const BASE_CFLAGS: [&str; 7] = [
     "-shared",
@@ -44,21 +44,20 @@ pub struct CompilerSpec {
     pub clangd_target: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LoaderOptions {
     pub slot_filter: Option<String>,
     pub cc_override: Option<String>,
-    pub target: BuildTarget,
+    pub arch: Arch,
+    pub target_override: Option<BuildTarget>,
     pub clean: bool,
 }
 
-impl Default for LoaderOptions {
-    fn default() -> Self {
-        Self {
-            slot_filter: None,
-            cc_override: None,
-            target: BuildTarget::CrossZig(DEFAULT_ZIG_TARGET.into()),
-            clean: false,
+impl LoaderOptions {
+    fn build_target(&self) -> BuildTarget {
+        match &self.target_override {
+            Some(target) => target.clone(),
+            None => BuildTarget::CrossZig(self.arch.loader_zig_target().into()),
         }
     }
 }
@@ -164,20 +163,21 @@ pub fn build_loaders(workspace_root: &Path, opts: &LoaderOptions) -> Result<(), 
     if opts.clean {
         clean_loaders(workspace_root)?;
     }
-    let build_dir = loaders_dir.join("build");
+    let build_dir = loaders_dir.join("build").join(opts.arch.name());
     std::fs::create_dir_all(&build_dir).map_err(|source| LoaderError::Io {
         path: build_dir.display().to_string(),
         source,
     })?;
 
     let env_cc = std::env::var("LOADER_CC").ok();
-    let compiler = resolve_compiler(opts.cc_override.as_deref(), env_cc.as_deref(), &opts.target)?;
+    let target = opts.build_target();
+    let compiler = resolve_compiler(opts.cc_override.as_deref(), env_cc.as_deref(), &target)?;
     let slots = select_slots(opts.slot_filter.as_deref())?;
 
     for slot in &slots {
         compile_slot(&loaders_dir, &build_dir, &compiler, *slot)?;
     }
-    write_compile_commands(&loaders_dir, &compiler, SLOTS)?;
+    write_compile_commands(&loaders_dir, &compiler, opts.arch, SLOTS)?;
     Ok(())
 }
 
@@ -222,6 +222,7 @@ fn compile_slot(
 pub fn write_compile_commands(
     loaders_dir: &Path,
     compiler: &CompilerSpec,
+    arch: Arch,
     slots: &[LoaderSlotSpec],
 ) -> Result<PathBuf, LoaderError> {
     let dir_str = loaders_dir.display().to_string();
@@ -230,7 +231,7 @@ pub fn write_compile_commands(
         entries.push(CompileCommandEntry {
             directory: dir_str.clone(),
             file: slot.source_rel.into(),
-            arguments: compile_db_arguments(compiler, *slot),
+            arguments: compile_db_arguments(compiler, arch, *slot),
         });
     }
     let db_path = loaders_dir.join("compile_commands.json");
@@ -242,7 +243,7 @@ pub fn write_compile_commands(
     Ok(db_path)
 }
 
-fn compile_db_arguments(compiler: &CompilerSpec, slot: LoaderSlotSpec) -> Vec<String> {
+fn compile_db_arguments(compiler: &CompilerSpec, arch: Arch, slot: LoaderSlotSpec) -> Vec<String> {
     // Emit a clang-compatible driver command so CLion and clangd index zig-built files cleanly.
     let mut args = if compiler.program == "zig" {
         let mut out = vec!["clang".to_string()];
@@ -259,7 +260,7 @@ fn compile_db_arguments(compiler: &CompilerSpec, slot: LoaderSlotSpec) -> Vec<St
     args.push("-c".into());
     args.push(slot.source_rel.into());
     args.push("-o".into());
-    args.push(format!("build/{}.so", slot.name));
+    args.push(format!("build/{}/{}.so", arch.name(), slot.name));
     args
 }
 
@@ -323,16 +324,16 @@ mod tests {
             select_slots(Some("nonexistent")),
             Err(LoaderError::UnknownSlot(_))
         ));
-        let spec = resolve_compiler(
-            None,
-            None,
-            &BuildTarget::CrossZig("x86_64-linux-gnu.2.36".into()),
-        )
-        .expect("zig");
-        let args = compile_db_arguments(&spec, SLOTS[0]);
+        let opts = LoaderOptions {
+            arch: Arch::Aarch64,
+            ..LoaderOptions::default()
+        };
+        let spec = resolve_compiler(None, None, &opts.build_target()).expect("zig");
+        let args = compile_db_arguments(&spec, opts.arch, SLOTS[0]);
         assert_eq!(args[0], "clang");
-        assert_eq!(args[1], "--target=x86_64-linux-gnu");
+        assert_eq!(args[1], "--target=aarch64-linux-gnu");
         assert!(args.contains(&"-fvisibility=hidden".to_string()));
         assert!(args.contains(&"audit_register/loader.c".to_string()));
+        assert!(args.contains(&"build/aarch64/audit_register.so".to_string()));
     }
 }

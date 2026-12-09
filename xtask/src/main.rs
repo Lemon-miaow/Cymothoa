@@ -1,3 +1,4 @@
+mod arch;
 mod elf;
 mod loaders;
 
@@ -6,9 +7,8 @@ use std::process::{Command, ExitCode};
 
 use thiserror::Error;
 
+use crate::arch::Arch;
 use crate::loaders::{BuildTarget, LoaderError, LoaderOptions};
-
-const MUSL_TARGET: &str = "x86_64-unknown-linux-musl";
 
 #[derive(Debug, Error)]
 enum TaskError {
@@ -103,13 +103,19 @@ fn parse_loader_flags(args: &[String]) -> Result<LoaderOptions, TaskError> {
             "--cc" => {
                 opts.cc_override = Some(next_value(args, &mut idx, "--cc")?);
             }
+            "--arch" => {
+                let raw = next_value(args, &mut idx, "--arch")?;
+                opts.arch = Arch::parse(&raw).ok_or_else(|| {
+                    TaskError::Usage(format!("unknown arch '{raw}'; use x86_64 or aarch64"))
+                })?;
+            }
             "--target" => {
                 let raw = next_value(args, &mut idx, "--target")?;
-                opts.target = if raw == "native" {
+                opts.target_override = Some(if raw == "native" {
                     BuildTarget::Native
                 } else {
                     BuildTarget::CrossZig(raw)
-                };
+                });
             }
             "--clean" => opts.clean = true,
             flag => {
@@ -143,18 +149,28 @@ fn run_check(root: &Path) -> Result<(), TaskError> {
         "cargo clippy",
     )?;
     run_cargo(root, &["test", "--workspace"], "cargo test --workspace")?;
-    loaders::build_loaders(root, &LoaderOptions::default())?;
+    for arch in Arch::ALL {
+        let opts = LoaderOptions {
+            arch,
+            ..LoaderOptions::default()
+        };
+        loaders::build_loaders(root, &opts)?;
+    }
     Ok(())
 }
 
 fn run_dist(root: &Path, opts: &LoaderOptions) -> Result<(), TaskError> {
     loaders::build_loaders(root, opts)?;
+    let musl_target = opts.arch.musl_target();
     run_cargo(
         root,
-        &["build", "--release", "--target", MUSL_TARGET],
+        &["build", "--release", "--target", musl_target],
         "cargo build --release musl",
     )?;
-    println!("dist ready: target/{MUSL_TARGET}/release/cymothoa and loaders/build/");
+    println!(
+        "dist ready: target/{musl_target}/release/cymothoa and loaders/build/{}/",
+        opts.arch.name()
+    );
     Ok(())
 }
 
@@ -189,11 +205,12 @@ fn print_help() {
         "Usage: cargo xtask <command> [options]\n\
          \n\
          Commands:\n\
-           loaders [--slot <name>] [--cc <cmd>] [--target <triple|native>] [--clean]\n\
+           loaders [--arch <x86_64|aarch64>] [--slot <name>] [--cc <cmd>]\n\
+                   [--target <triple|native>] [--clean]\n\
                    Build C entry loaders, verify ELF ABI/glibc, update compile_commands.json\n\
            dist    [loader options]\n\
-                   Build C loaders and release x86_64-unknown-linux-musl binary\n\
-           check   Run fmt, clippy, workspace tests, and loader build/verification\n\
+                   Build C loaders and the release <arch>-unknown-linux-musl binary\n\
+           check   Run fmt, clippy, workspace tests, and loader build/verification for all arches\n\
            clean   Remove loaders/build and loaders/compile_commands.json"
     );
 }
