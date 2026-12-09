@@ -65,7 +65,7 @@ docker compose logs -f cymothoa
 - 反向 WebSocket 与 HTTP POST 上报在控制台「网络适配器」页添加，保存后立即生效。机器人框架与 Docker 在同一台主机上时，地址中的主机名写 `host.docker.internal`。
 - 端口只映射到 `127.0.0.1`。局域网访问时删除映射前的 `127.0.0.1:`，Docker 发布的端口不受 ufw / firewalld 限制。连接来源默认只放行本机与局域网，放宽时设置 `allowed_ips`。
 - 经同机反向代理访问时，连接来源均为代理本身，需在 `[webui]` 的 `trusted_proxies` 中登记代理。
-- 更新执行 `docker compose pull && docker compose up -d`。固定版本时将 `latest` 换成版本号，如 `0.1.0`。容器重建后首次启动会重新下载宿主安装包。
+- 更新执行 `docker compose pull && docker compose up -d`。固定版本时将 `latest` 换成版本号，如 `0.1.1`。容器重建后首次启动会重新下载宿主安装包。
 - 默认安装已验证版本的宿主。换用其他版本时设置环境变量 `HOST_PKG_URL` 与 `HOST_PKG_SHA256`。
 
 ## 其他部署方式
