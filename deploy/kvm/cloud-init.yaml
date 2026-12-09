@@ -7,6 +7,8 @@ packages:
   - ca-certificates
   - curl
   - ffmpeg
+  - imagemagick
+  - xdotool
 
 users:
   - name: desktop

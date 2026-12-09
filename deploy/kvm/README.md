@@ -8,7 +8,7 @@
 
    ```sh
    apt-get update
-   apt-get install -y --no-install-recommends ca-certificates curl dbus-x11 ffmpeg openbox xauth xvfb \
+   apt-get install -y --no-install-recommends ca-certificates curl dbus-x11 ffmpeg imagemagick openbox xauth xdotool xvfb \
      libasound2t64 libatk-bridge2.0-0 libdrm2 libgbm1 libgtk-3-0 libnss3 libxss1 libxtst6
    useradd -m -s /bin/bash desktop
    ```
