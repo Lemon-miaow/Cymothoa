@@ -83,7 +83,7 @@ cargo xtask dist --arch x86_64   # 构建 musl 二进制与加载器，arm64 用
 docker build -f deploy/docker/Dockerfile -t ghcr.io/lemon-miaow/cymothoa:latest .
 ```
 
-Linux 上的 `dist` 仅支持本机架构，macOS 上两种架构均可构建。`docker build` 打包构建机所在架构的镜像，构建前需完成该架构的 `dist`。
+`docker build` 打包构建机所在架构的镜像，构建前需完成该架构的 `dist`。
 
 推送 `v*` 标签后由 GitHub Actions 构建发布包与镜像，标签须与 `Cargo.toml` 中的版本号一致。代码规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

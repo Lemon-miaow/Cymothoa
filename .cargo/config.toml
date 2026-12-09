@@ -12,3 +12,6 @@ CC_x86_64_unknown_linux_musl = { value = "tools/zig-cc-musl", relative = true }
 AR_x86_64_unknown_linux_musl = { value = "tools/zig-ar", relative = true }
 CC_aarch64_unknown_linux_musl = { value = "tools/zig-cc-musl", relative = true }
 AR_aarch64_unknown_linux_musl = { value = "tools/zig-ar", relative = true }
+# Bindgen sees only clang builtin headers, so host libc headers never leak into cross builds.
+BINDGEN_EXTRA_CLANG_ARGS_x86_64_unknown_linux_musl = "-nostdlibinc"
+BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_musl = "-nostdlibinc"
