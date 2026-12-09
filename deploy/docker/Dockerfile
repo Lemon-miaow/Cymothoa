@@ -11,7 +11,7 @@ FROM dist-${TARGETARCH} AS dist
 FROM debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl dbus-x11 ffmpeg imagemagick openbox xauth xdotool xvfb \
+    ca-certificates curl dbus-x11 ffmpeg fonts-wqy-microhei imagemagick openbox xauth xdotool xvfb \
     libasound2t64 libatk-bridge2.0-0 libdrm2 libgbm1 libgtk-3-0 libnss3 libxss1 libxtst6 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -s /bin/bash desktop \

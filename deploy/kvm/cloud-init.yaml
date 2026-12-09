@@ -7,6 +7,7 @@ packages:
   - ca-certificates
   - curl
   - ffmpeg
+  - fonts-wqy-microhei
   - imagemagick
   - xdotool
 
