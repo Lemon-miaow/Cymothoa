@@ -48,6 +48,8 @@ services:
       - ./home:/home/desktop
 ```
 
+启用 SELinux 的主机（Fedora、RHEL、Rocky Linux 等）上，两个挂载需加 `:Z` 后缀，如 `./data:/var/lib/cymothoa:Z`，容器才能写入挂载目录。
+
 启动并查看日志：
 
 ```sh
