@@ -70,6 +70,29 @@ docker compose logs -f cymothoa
 - 更新执行 `docker compose pull && docker compose up -d`。固定版本时将 `latest` 换成版本号，如 `0.1.1`。容器重建后首次启动会重新下载宿主安装包。
 - 默认安装已验证版本的宿主。换用其他版本时设置环境变量 `HOST_PKG_URL` 与 `HOST_PKG_SHA256`。
 
+## 手表版宿主（实验性）
+
+宿主也可以换成安卓手表版客户端 `com.tencent.qqlite` 9.0.7。客户端原样运行在 [redroid](https://github.com/remote-android/redroid-doc) 容器里，supervisor 经 adb 安装并拉起它，再用 `am attach-agent` 载入一个 JVMTI agent；agent 从 engine 取回内存中的 dex 桥，之后的协议与桌面宿主一致。APK 与设备上的文件保持原样。手表版只提供容器部署，数据目录不能与桌面版共用。
+
+准备：
+
+- x86_64 Linux 主机，内核带 binder：`sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"`。arm64 主机的 CPU 需支持 32 位用户态，尚未实测。
+- 自备客户端安装包（SHA-256 `0ca7700d747d4946a0121f3d73ab21bb5a4ae06bbf31f7b15e8017c2d7b16c84`），放到 `data/qqlite-9.0.7.apk`。首次启动时校验后安装，摘要不符会拒绝。
+
+取仓库里的 [`compose.watch.yaml`](compose.watch.yaml) 与 `deploy/redroid/`，启动：
+
+```sh
+docker compose -f compose.watch.yaml up -d --build
+```
+
+redroid 镜像在本地构建，构建时按固定提交下载 libndk_translation 并校验 SHA-256。容器内的 adb 端口只在 compose 内部网络开放，不要映射到主机。
+
+全新安装的客户端会先停在隐私政策页：在控制台「宿主屏幕」切换到接管，点「同意」，再到「会话登录」页刷新二维码扫码。
+
+启用 SELinux 的主机上，redroid 的 init 要设置 Android 安全上下文并注册 binder 管理者，特权容器所在的 `spc_t` 域默认没有这些权限。实测（Fedora + Podman）需要加载本地策略模块 `(typepermissive spc_t)`，它会放宽主机上所有特权容器，按自身安全要求权衡。
+
+状态：扫码前的整条链路已实测；登录后的消息收发与群管理尚待真实账号验证，暂不支持发送图片等媒体。
+
 ## 其他部署方式
 
 - 二进制 + systemd：[Releases](https://github.com/Lemon-miaow/Cymothoa/releases) 提供 `x86_64-linux` 与 `aarch64-linux` 发布包，安装步骤见 [`deploy/kvm/README.md`](deploy/kvm/README.md)。
@@ -77,11 +100,11 @@ docker compose logs -f cymothoa
 
 ## 开发
 
-需要 Rust 1.94 或更新版本（含 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 目标）与 Zig 0.16。
+需要 Rust 1.94 或更新版本（含 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 目标）、Zig 0.16、JDK 17 或更新版本与 Android SDK（build-tools 中的 `d8` 与任一 `platforms/android-*/android.jar`）。SDK 按 `ANDROID_HOME` 查找，也可用 `D8`、`ANDROID_JAR` 直接指定。
 
 ```sh
-cargo xtask check                # fmt、clippy、测试、两种架构的加载器构建与导出表核验
-cargo xtask dist --arch x86_64   # 构建 musl 二进制与加载器，arm64 用 --arch aarch64
+cargo xtask check                # fmt、clippy、测试、两种架构的加载器与手表端产物构建及核验
+cargo xtask dist --arch x86_64   # 构建 musl 二进制、加载器与手表端产物，arm64 用 --arch aarch64
 docker build -f deploy/docker/Dockerfile -t ghcr.io/lemon-miaow/cymothoa:latest .
 ```
 

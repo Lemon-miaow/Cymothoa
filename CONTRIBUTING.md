@@ -14,7 +14,9 @@ Run the relevant checks for every change:
   - `cargo clippy --workspace --all-targets -- -D warnings`
 - **C Entry Loaders (`loaders/`)**:
   - `cargo xtask loaders` (must pass `-Wall -Wextra -Werror`, and automatically verifies the dynamic export table of each `.so` contains only its documented ABI entrypoints—for `audit_register.so`: `la_version`, `la_objopen`, `la_symbind64`—and glibc `<= 2.36`, while updating `loaders/compile_commands.json`).
-  - `cargo xtask check` runs `fmt`, `clippy`, workspace tests, and `loaders` sequentially.
+- **Watch Host (`loaders/jvmti_attach/`, `crates/bridge/watch/`)**:
+  - `cargo xtask watch` cross-compiles the freestanding JVMTI agent for `x86` and `armeabi-v7a` (verifies ELF32 target, sole export `Agent_OnAttach`, and no `DT_NEEDED`), compiles the Java bridge with `javac --release 8 -encoding UTF-8 -Xlint:all,-options -Werror`, runs `ipc.wire.core.CoreTest` on the JVM, and packs `bridge.dex` (`<= 256 KiB`) with `d8 --min-api 26`. It needs Zig, a JDK, and an Android SDK found through `ANDROID_HOME` / `ANDROID_SDK_ROOT`, or explicit `D8` and `ANDROID_JAR`.
+- `cargo xtask check` runs `fmt`, `clippy`, workspace tests, `loaders`, and `watch` sequentially.
 
 ---
 
@@ -66,6 +68,8 @@ Run the relevant checks for every change:
 - Keep `bridge.js` strictly as a stateless pass-through (host event forwarding + atomic RPCs). Never put OneBot conversion, persistence, media caching, third-party packages, or TCP listeners inside the host process.
 - Never load external `.js` files, never call CJS `require()` on local files, and never use `vm.Script` or `vm.compileFunction` inside the host process. Access Node built-ins strictly via `process.getBuiltinModule('node:...')`.
 - Runtime paths handed to the host (deployed `.so`, bridge Unix socket, shared data paths) use randomized neutral names.
+- The watch host follows the same split: the JVMTI agent only fetches the dex over the bootstrap socket and hands it to `InMemoryDexClassLoader`; the Java bridge speaks the same NDJSON `BridgeFrame` protocol as `bridge.js`. No ART hooks, class redefinition, Frida/Xposed, APK repacking, or dex files on disk.
+- Keep `crates/bridge/watch/src/ipc/wire/core/` on `java.*` only so `CoreTest` runs on a plain JVM; host classes are reached by reflection, and compile-time stubs for host superclasses live in `stub/` and never enter the dex.
 
 ---
 

@@ -17,6 +17,17 @@ Cymothoa 将宿主进程入口隔离在独立的 `loaders/<slot>/` 目录中，�
 | 槽位名称 | 机制 | 状态 | 备注 |
 | :--- | :--- | :--- | :--- |
 | `audit_register` | `LD_AUDIT` 拦截 `napi_module_register` | 默认启用 | 已完成编译与导出表核验 |
+| `jvmti_attach` | `am attach-agent` 载入 JVMTI agent | `host.kind = "watch"` 时使用 | 手表宿主专用，契约见下节 |
+
+## 手表宿主槽位
+
+手表宿主（`host.kind = "watch"`）是 redroid 容器里原样运行的安卓手表版客户端，入口槽位 `jvmti_attach` 的契约与桌面槽位一一对应：
+
+1. **产物路径与导出约束**：`cargo xtask watch` 按设备 32 位 zygote 的指令集生成 `loaders/build/watch/<abi>/jvmti_attach.so`（`<abi>` 为 `x86` 或 `armeabi-v7a`），freestanding 编译，只导出 `Agent_OnAttach`，不带任何 `DT_NEEDED`。翻译层设备（x86 redroid + libndk）上客户端虽为 arm，agent 仍取 `x86`，按 `ro.product.cpu.abilist32` 首项选择。
+2. **挂载参数**：supervisor 把槽位组装进与设备共享的目录（目录 `0711`、`.so` `0644`、socket `0666`），以 `am attach-agent <pid> <so>=<sock>` 挂载，`=` 后为设备侧的 socket 路径。
+3. **引导握手**：agent 经 `LocalSocket` 写入 `'B'`，读取 4 字节小端长度前缀（上限 256 KiB）与 `bridge.dex`，随即关闭连接。
+4. **内存加载**：以应用自身 ClassLoader 为父加载器构造 `InMemoryDexClassLoader`，调用 `ipc.wire.Entry.start(sockPath)`；Java 桥随后连回同一 socket，说与 `bridge.js` 相同的 NDJSON `BridgeFrame` 协议。重复挂载时新一代接管会话，旧一代自行退出。
+5. **不改宿主**：APK 与设备磁盘文件保持原样，dex 不落地，不使用 ART hook、类重定义、Frida 或 Xposed。
 
 ## 新增与切换槽位步骤
 
