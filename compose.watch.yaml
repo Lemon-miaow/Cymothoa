@@ -1,0 +1,35 @@
+services:
+  cymothoa:
+    image: ghcr.io/lemon-miaow/cymothoa:latest
+    restart: unless-stopped
+    environment:
+      CYMOTHOA_HOST: watch
+    ports:
+      - "127.0.0.1:3000:3000"  # 控制台
+      - "127.0.0.1:5700:5700"  # OneBot HTTP
+      - "127.0.0.1:6700:6700"  # OneBot 正向 WebSocket
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/var/lib/cymothoa
+      - ./home:/home/desktop
+      - share:/srv/share
+    depends_on:
+      - redroid
+
+  redroid:
+    build: deploy/redroid
+    image: cymothoa-redroid:11
+    restart: unless-stopped
+    privileged: true
+    command:
+      - androidboot.redroid_width=480
+      - androidboot.redroid_height=800
+      - androidboot.redroid_dpi=240
+      - androidboot.use_memfd=1
+    volumes:
+      - ./android:/data
+      - share:/data/local/tmp/share
+
+volumes:
+  share:

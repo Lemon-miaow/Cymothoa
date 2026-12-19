@@ -1,6 +1,7 @@
 /target
 /data
 /home
+/android
 /loaders/build
 /loaders/compile_commands.json
 *.so

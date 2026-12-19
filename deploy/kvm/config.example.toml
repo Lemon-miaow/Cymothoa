@@ -5,8 +5,19 @@ slot = "audit_register"
 dir = "/usr/lib/cymothoa/loaders"
 
 [host]
+# "watch" drives the Android watch client in a redroid container instead (Docker only, see README).
+# kind = "desktop"
 display = ":99"
 home_dir = "/home/desktop"
+
+# Used only when host.kind = "watch"; shared_dir and device_dir must each stay within 29 bytes.
+# [watch]
+# adb_serial = "redroid:5555"
+# apk_path = "/var/lib/cymothoa/qqlite-9.0.7.apk"
+# apk_sha256 = "0ca7700d747d4946a0121f3d73ab21bb5a4ae06bbf31f7b15e8017c2d7b16c84"
+# shared_dir = "/srv/share"
+# device_dir = "/data/local/tmp/share"
+# artifact_dir = "/usr/lib/cymothoa/watch"
 
 [outbox]
 min_interval_ms = 800

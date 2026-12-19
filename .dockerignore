@@ -3,5 +3,8 @@
 !target/aarch64-unknown-linux-musl/release/cymothoa
 !loaders/build/x86_64/audit_register.so
 !loaders/build/aarch64/audit_register.so
+!loaders/build/watch/bridge.dex
+!loaders/build/watch/x86/jvmti_attach.so
+!loaders/build/watch/armeabi-v7a/jvmti_attach.so
 !deploy/docker/
 !THIRD-PARTY-NOTICES
