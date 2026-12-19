@@ -74,20 +74,28 @@ docker compose logs -f cymothoa
 
 宿主也可以换成安卓手表版客户端 `com.tencent.qqlite` 9.0.7。客户端原样运行在 [redroid](https://github.com/remote-android/redroid-doc) 容器里，supervisor 经 adb 安装并拉起它，再用 `am attach-agent` 载入一个 JVMTI agent；agent 从 engine 取回内存中的 dex 桥，之后的协议与桌面宿主一致。APK 与设备上的文件保持原样。手表版只提供容器部署，数据目录不能与桌面版共用。
 
-准备：
+[`compose.watch.yaml`](compose.watch.yaml) 启动两个容器：`redroid` 运行安卓 11 与手表版客户端，`cymothoa` 是协议端（与桌面版同一镜像，`CYMOTHOA_HOST=watch`）。已在 x86_64 Linux 上实测；arm64 主机的 CPU 需支持 32 位用户态，尚未实测。在仓库根目录执行以下步骤，`data/`、`home/`、`android/` 会建在这里：
 
-- x86_64 Linux 主机，内核带 binder：`sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"`。arm64 主机的 CPU 需支持 32 位用户态，尚未实测。
-- 自备客户端安装包（SHA-256 `0ca7700d747d4946a0121f3d73ab21bb5a4ae06bbf31f7b15e8017c2d7b16c84`），放到 `data/qqlite-9.0.7.apk`。首次启动时校验后安装，摘要不符会拒绝。
+1. 加载 binder：`sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"`。
+2. 自备客户端安装包（SHA-256 `0ca7700d747d4946a0121f3d73ab21bb5a4ae06bbf31f7b15e8017c2d7b16c84`），放到 `data/qqlite-9.0.7.apk`。首次启动时校验后安装，摘要不符会拒绝。
+3. v0.1.1 及更早的镜像不含手表支持。新版发布前，先按「开发」一节的工具链构建同名本地镜像，compose 会直接使用它：
 
-取仓库里的 [`compose.watch.yaml`](compose.watch.yaml) 与 `deploy/redroid/`，启动：
+   ```sh
+   cargo xtask dist --arch x86_64
+   docker build -f deploy/docker/Dockerfile -t ghcr.io/lemon-miaow/cymothoa:latest .
+   ```
 
-```sh
-docker compose -f compose.watch.yaml up -d --build
-```
+4. 启动并取控制台密码与访问令牌：
+
+   ```sh
+   docker compose -f compose.watch.yaml up -d --build
+   docker compose -f compose.watch.yaml logs cymothoa | grep generated
+   ```
+
+5. 打开 <http://127.0.0.1:3000> 登录控制台。全新安装的客户端会先停在隐私政策页：在「宿主屏幕」切换到接管，点「同意」，再到「会话登录」页刷新二维码扫码。
+6. 机器人框架的连接方式与桌面版相同：`http://127.0.0.1:5700` 或 `ws://127.0.0.1:6700`，并填写访问令牌。
 
 redroid 镜像在本地构建，构建时按固定提交下载 libndk_translation 并校验 SHA-256。容器内的 adb 端口只在 compose 内部网络开放，不要映射到主机。
-
-全新安装的客户端会先停在隐私政策页：在控制台「宿主屏幕」切换到接管，点「同意」，再到「会话登录」页刷新二维码扫码。
 
 启用 SELinux 的主机上，redroid 的 init 要设置 Android 安全上下文并注册 binder 管理者，特权容器所在的 `spc_t` 域默认没有这些权限。实测（Fedora + Podman）需要加载本地策略模块 `(typepermissive spc_t)`，它会放宽主机上所有特权容器，按自身安全要求权衡。
 
