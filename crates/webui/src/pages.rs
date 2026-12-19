@@ -164,6 +164,8 @@ pub fn render_login(login: &LoginStateView, accounts: &[LoginAccount]) -> Markup
                 p class="muted" style="margin:0" { (format_account(login.uin, &login.nickname)) }
                 @if let Some(svg) = qr_svg {
                     div class="qr-box" { (PreEscaped(svg)) }
+                } @else if let Some(png) = &login.qr_png {
+                    div class="qr-box" { img src=(qr_png_data_uri(png)) alt="登录二维码"; }
                 } @else {
                     div class="empty-state" style="width:100%;margin:14px 0" { "暂无可用二维码，会话已登录或等待拉取。" }
                 }
@@ -186,6 +188,10 @@ pub fn render_login(login: &LoginStateView, accounts: &[LoginAccount]) -> Markup
         }
     };
     page_shell("会话登录", NavSection::Login, content, refresh_qr_modal())
+}
+
+fn qr_png_data_uri(base64_png: &str) -> String {
+    format!("data:image/png;base64,{base64_png}")
 }
 
 fn render_quick_login_card(accounts: &[LoginAccount]) -> Markup {

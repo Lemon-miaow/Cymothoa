@@ -1,6 +1,7 @@
 mod arch;
 mod elf;
 mod loaders;
+mod watch;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -9,6 +10,7 @@ use thiserror::Error;
 
 use crate::arch::Arch;
 use crate::loaders::{BuildTarget, LoaderError, LoaderOptions};
+use crate::watch::WatchError;
 
 #[derive(Debug, Error)]
 enum TaskError {
@@ -16,6 +18,8 @@ enum TaskError {
     Usage(String),
     #[error(transparent)]
     Loader(#[from] LoaderError),
+    #[error(transparent)]
+    Watch(#[from] WatchError),
     #[error("failed to spawn '{program}': {source}")]
     Spawn {
         program: String,
@@ -27,6 +31,7 @@ enum TaskError {
 
 enum Action {
     Loaders(LoaderOptions),
+    Watch,
     Check,
     Dist(LoaderOptions),
     Clean,
@@ -56,6 +61,7 @@ fn run(args: &[String]) -> Result<(), TaskError> {
             loaders::build_loaders(&root, &opts)?;
             Ok(())
         }
+        Action::Watch => Ok(watch::build_watch(&root)?),
         Action::Clean => {
             loaders::clean_loaders(&root)?;
             println!("cleaned loaders/build and loaders/compile_commands.json");
@@ -73,6 +79,7 @@ fn parse_args(args: &[String]) -> Result<Action, TaskError> {
     match cmd.as_str() {
         "loaders" => Ok(Action::Loaders(parse_loader_flags(rest)?)),
         "dist" => Ok(Action::Dist(parse_loader_flags(rest)?)),
+        "watch" => reject_extra_args("watch", rest, Action::Watch),
         "check" => reject_extra_args("check", rest, Action::Check),
         "clean" => reject_extra_args("clean", rest, Action::Clean),
         "-h" | "--help" | "help" => Ok(Action::Help),
@@ -156,11 +163,13 @@ fn run_check(root: &Path) -> Result<(), TaskError> {
         };
         loaders::build_loaders(root, &opts)?;
     }
+    watch::build_watch(root)?;
     Ok(())
 }
 
 fn run_dist(root: &Path, opts: &LoaderOptions) -> Result<(), TaskError> {
     loaders::build_loaders(root, opts)?;
+    watch::build_watch(root)?;
     let musl_target = opts.arch.musl_target();
     run_cargo(
         root,
@@ -168,7 +177,7 @@ fn run_dist(root: &Path, opts: &LoaderOptions) -> Result<(), TaskError> {
         "cargo build --release musl",
     )?;
     println!(
-        "dist ready: target/{musl_target}/release/cymothoa and loaders/build/{}/",
+        "dist ready: target/{musl_target}/release/cymothoa, loaders/build/{}/ and loaders/build/watch/",
         opts.arch.name()
     );
     Ok(())
@@ -208,9 +217,11 @@ fn print_help() {
            loaders [--arch <x86_64|aarch64>] [--slot <name>] [--cc <cmd>]\n\
                    [--target <triple|native>] [--clean]\n\
                    Build C entry loaders, verify ELF ABI/glibc, update compile_commands.json\n\
+           watch   Build watch-host JVMTI agents and bridge.dex, run the Java core tests\n\
+                   (needs zig, a JDK, and an Android SDK via ANDROID_HOME or D8/ANDROID_JAR)\n\
            dist    [loader options]\n\
-                   Build C loaders and the release <arch>-unknown-linux-musl binary\n\
-           check   Run fmt, clippy, workspace tests, and loader build/verification for all arches\n\
+                   Build C loaders, watch artifacts and the release <arch>-unknown-linux-musl binary\n\
+           check   Run fmt, clippy, workspace tests, loader and watch artifact builds\n\
            clean   Remove loaders/build and loaders/compile_commands.json"
     );
 }

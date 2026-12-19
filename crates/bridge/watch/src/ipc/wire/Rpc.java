@@ -1,0 +1,69 @@
+package ipc.wire;
+
+import ipc.wire.core.HostCall;
+import ipc.wire.core.HostException;
+import ipc.wire.core.Trees;
+
+import java.util.Collections;
+import java.util.Map;
+
+/** Routes RpcCall bodies by method name; names and result shapes follow the desktop bridge. */
+final class Rpc {
+    private final Bridge bridge;
+    private final Services services;
+    private final MessageRpc messages;
+    private final ContactRpc contacts;
+
+    Rpc(Bridge bridge) {
+        this.bridge = bridge;
+        this.services = new Services(bridge);
+        this.messages = new MessageRpc(bridge, services);
+        this.contacts = new ContactRpc(bridge, services);
+    }
+
+    Object dispatch(Map<String, Object> call) throws Exception {
+        String method = Trees.string(call, "method");
+        switch (method) {
+            case "get_login_state": return bridge.state.snapshot();
+            case "get_login_list": return Collections.singletonMap("LocalLoginInfoList", Collections.emptyList());
+            case "refresh_qr": return Collections.singletonMap("result", bridge.host.refreshQr());
+            case "quick_login": throw new HostException("quick login unsupported on watch host");
+            case "send_msg": return messages.sendMsg(call);
+            case "recall_msg": return recallMsg(call);
+            case "get_multi_msg": return multiMsg(call);
+            case "multi_forward": return messages.multiForward(call);
+            case "download_rich_media": throw new HostException("media download unsupported on watch host");
+            case "uid_to_uin": return contacts.uidToUin(Trees.list(call, "uids"));
+            case "uin_to_uid": return contacts.uinToUid(Trees.list(call, "uins"));
+            case "get_self_info": return contacts.selfInfo();
+            case "get_friends": return contacts.friends();
+            case "get_groups": return contacts.groups();
+            case "get_group_members": return contacts.groupMembers(call);
+            case "group_admin": return contacts.groupAdmin(Trees.string(call, "action"), Trees.object(call, "params"));
+            case "service_call": return serviceCall(call);
+            default: throw new HostException("unimplemented: " + method);
+        }
+    }
+
+    private Object recallMsg(Map<String, Object> call) throws Exception {
+        Map<String, Object> peer = Services.contact(Trees.object(call, "peer"));
+        return services.callTree("msg", "recallMsg", peer, Trees.list(call, "msg_ids"));
+    }
+
+    private Object multiMsg(Map<String, Object> call) throws Exception {
+        Map<String, Object> peer = Services.contact(Trees.object(call, "peer"));
+        return services.callTree("msg", "getMultiMsg", peer,
+                Trees.string(call, "root_msg_id"), Trees.string(call, "parent_msg_id"));
+    }
+
+    private Object serviceCall(Map<String, Object> call) throws Exception {
+        String service = Trees.string(call, "service");
+        String fn = Trees.string(call, "fn_name");
+        Object target = services.get(service);
+        if (target == null) {
+            throw new HostException("host method unavailable: " + service + "." + fn);
+        }
+        return HostCall.start(target, service + "." + fn, fn, Trees.list(call, "args"))
+                .resultTree(HostCall.CALLBACK_TIMEOUT_MS);
+    }
+}

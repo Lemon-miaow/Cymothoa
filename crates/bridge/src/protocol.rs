@@ -15,7 +15,7 @@ const MAX_BOOTSTRAP_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Error)]
 pub enum BridgeError {
-    #[error("bootstrap script exceeds 256 KiB limit ({0} bytes)")]
+    #[error("bootstrap payload exceeds 256 KiB limit ({0} bytes)")]
     ScriptTooLarge(usize),
     #[error("incoming frame exceeds {MAX_LINE_BYTES} byte limit ({0} bytes)")]
     LineTooLong(usize),
@@ -63,6 +63,7 @@ pub enum BridgeEvent {
     Hello { protocol: u32 },
     LoginConnected,
     QrCode { url: String },
+    QrImage { png: String },
     QrScanned,
     LoginReady { uin: String, uid: String },
     SessionReady,
@@ -142,8 +143,7 @@ pub enum RpcReply {
 }
 
 /// Encodes a length-prefixed payload expected by the C entry loader.
-pub fn encode_bootstrap_frame(script: &str) -> Result<Vec<u8>, BridgeError> {
-    let bytes = script.as_bytes();
+pub fn encode_bootstrap_frame(bytes: &[u8]) -> Result<Vec<u8>, BridgeError> {
     let len = u32::try_from(bytes.len()).map_err(|_| BridgeError::ScriptTooLarge(bytes.len()))?;
     if bytes.len() > MAX_BOOTSTRAP_BYTES {
         return Err(BridgeError::ScriptTooLarge(bytes.len()));
@@ -160,16 +160,28 @@ mod tests {
 
     #[test]
     fn bootstrap_frame_prefixes_little_endian_length() {
-        let frame = encode_bootstrap_frame("(() => {})").expect("tiny script fits");
+        let frame = encode_bootstrap_frame(b"(() => {})").expect("tiny script fits");
         assert_eq!(&frame[..4], &(10u32.to_le_bytes()));
         assert_eq!(&frame[4..], b"(() => {})");
     }
 
     #[test]
-    fn bootstrap_frame_rejects_oversized_script() {
-        let huge = "a".repeat(MAX_BOOTSTRAP_BYTES + 1);
-        let err = encode_bootstrap_frame(&huge).expect_err("oversized script must fail");
+    fn bootstrap_frame_accepts_limit_and_rejects_one_byte_more() {
+        let edge = vec![0u8; MAX_BOOTSTRAP_BYTES];
+        assert!(encode_bootstrap_frame(&edge).is_ok());
+        let huge = vec![0u8; MAX_BOOTSTRAP_BYTES + 1];
+        let err = encode_bootstrap_frame(&huge).expect_err("oversized payload must fail");
         assert!(matches!(err, BridgeError::ScriptTooLarge(_)));
+    }
+
+    #[test]
+    fn qr_image_event_uses_snake_case_tag() {
+        let line = r#"{"kind":"event","event":"qr_image","png":"iVBORw0"}"#;
+        let frame: BridgeFrame = serde_json::from_str(line).expect("qr_image frame");
+        let expected = BridgeFrame::Event(BridgeEvent::QrImage {
+            png: "iVBORw0".into(),
+        });
+        assert_eq!(frame, expected);
     }
 
     #[test]

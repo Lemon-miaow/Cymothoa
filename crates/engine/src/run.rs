@@ -1,9 +1,13 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bridge::{BridgeEvent, BridgeHandle, BridgeServer, ChatType, Peer, RpcCall};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use bridge::{
+    BRIDGE_JS, BridgeEvent, BridgeHandle, BridgeServer, ChatType, Peer, RpcCall, SocketAccess,
+};
 use control::{
     AlertSeverity, ControlCommand, ControlData, ControlEvent, ControlReply, ConversationId,
     EngineStatusView, ErrorCode, ForwardNode, FriendInfo, GroupAdminAction, GroupInfo,
@@ -34,11 +38,15 @@ use crate::store::{AlertFilter, EngineStore, NewMessage};
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const OUTBOX_TICK: Duration = Duration::from_millis(100);
 const MAX_CONCURRENT_ASYNC_COMMANDS: usize = 32;
+const MAX_QR_PNG_BYTES: usize = 64 * 1024;
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
     pub db_path: PathBuf,
     pub bridge_sock: PathBuf,
+    pub bridge_payload: Option<PathBuf>,
+    pub bridge_access: SocketAccess,
     pub control_sock: PathBuf,
     pub outbox_config: OutboxConfig,
     pub media_config: MediaConfig,
@@ -74,7 +82,9 @@ pub async fn run_engine(
 ) -> Result<(), EngineError> {
     let store = Arc::new(EngineStore::open(&opts.db_path)?);
     let (_, queued_jobs) = store.outbox().recover_on_start(now_ms())?;
-    let (bridge_server, bridge_handle, mut bridge_events) = BridgeServer::bind(&opts.bridge_sock)?;
+    let payload = load_bridge_payload(opts.bridge_payload.as_deref())?;
+    let (bridge_server, bridge_handle, mut bridge_events) =
+        BridgeServer::bind_with_payload(&opts.bridge_sock, &payload, opts.bridge_access)?;
     let (ctrl_server, mut cmd_rx, event_tx) =
         ControlServer::bind(&opts.control_sock, Arc::clone(&store))?;
 
@@ -118,6 +128,13 @@ pub async fn run_engine(
     bridge_task.abort();
     ctrl_task.abort();
     Ok(())
+}
+
+fn load_bridge_payload(path: Option<&Path>) -> Result<Vec<u8>, EngineError> {
+    match path {
+        Some(p) => Ok(std::fs::read(p)?),
+        None => Ok(BRIDGE_JS.as_bytes().to_vec()),
+    }
 }
 
 impl EngineRuntime {
@@ -169,6 +186,15 @@ fn handle_bridge_event(rt: &mut EngineRuntime, event: BridgeEvent) {
             l.qr_url = Some(url);
             l.scanned = false;
         }),
+        BridgeEvent::QrImage { png } => {
+            let Some(png) = accept_qr_png(png) else {
+                return;
+            };
+            update_login_state(rt, |l| {
+                l.qr_png = Some(png);
+                l.scanned = false;
+            });
+        }
         BridgeEvent::QrScanned => update_login_state(rt, |l| l.scanned = true),
         BridgeEvent::LoginReady { uin, uid } => handle_login_ready(rt, &uin, uid),
         BridgeEvent::SessionReady => {
@@ -237,6 +263,13 @@ fn spawn_fetch_self_nick(rt: &EngineRuntime) {
             let _ = nick_tx.send(nick.to_string()).await;
         }
     });
+}
+
+/// Keeps a host QR image only when it is canonical base64 of a bounded PNG.
+fn accept_qr_png(encoded: String) -> Option<String> {
+    let bytes = B64.decode(encoded.as_bytes()).ok()?;
+    let fits = bytes.len() <= MAX_QR_PNG_BYTES && bytes.starts_with(PNG_SIGNATURE);
+    fits.then_some(encoded)
 }
 
 fn update_login_state(rt: &mut EngineRuntime, f: impl FnOnce(&mut LoginStateView)) {
@@ -1467,6 +1500,65 @@ mod tests {
     }
 
     #[test]
+    fn qr_png_accepts_bounded_png_and_rejects_others() {
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.extend_from_slice(b"IHDR");
+        assert!(accept_qr_png(B64.encode(&png)).is_some());
+        assert!(accept_qr_png(B64.encode(b"GIF89a....")).is_none());
+        assert!(accept_qr_png("not base64!".into()).is_none());
+        let mut huge = PNG_SIGNATURE.to_vec();
+        huge.resize(MAX_QR_PNG_BYTES + 1, 0);
+        assert!(accept_qr_png(B64.encode(&huge)).is_none());
+        huge.truncate(MAX_QR_PNG_BYTES);
+        assert!(accept_qr_png(B64.encode(&huge)).is_some());
+    }
+
+    #[tokio::test]
+    async fn dex_payload_is_served_on_a_shared_socket() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncReadExt;
+
+        let base = std::env::temp_dir().join(format!("cym_run_dex_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let dex = base.join("payload.bin");
+        let payload: &[u8] = b"dex\n035\0body";
+        std::fs::write(&dex, payload).expect("write payload");
+        let mut opts = test_engine_options(&base);
+        opts.bridge_payload = Some(dex);
+        opts.bridge_access = SocketAccess::AnyLocalUser;
+        let sock = opts.bridge_sock.clone();
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(run_engine(opts, rx));
+
+        let mut client = connect_with_retry(&sock).await;
+        let mode = std::fs::metadata(&sock).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o666);
+        client.write_all(b"B").await.expect("send B");
+        let mut frame = Vec::new();
+        client.read_to_end(&mut frame).await.expect("read frame");
+        assert_eq!(&frame[..4], &(payload.len() as u32).to_le_bytes());
+        assert_eq!(&frame[4..], payload);
+
+        let _ = tx.send(true);
+        let _ = task.await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn missing_payload_file_fails_engine_start() {
+        let base = std::env::temp_dir().join(format!("cym_run_nodex_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let mut opts = test_engine_options(&base);
+        opts.bridge_payload = Some(base.join("absent.dex"));
+        let (_tx, rx) = watch::channel(false);
+        let err = run_engine(opts, rx).await.expect_err("absent payload");
+        assert!(matches!(err, EngineError::Io(_)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn upload_reply_reads_file_uuid_from_echo() {
         let raw = json!({ "elements": [{ "fileElement": { "fileUuid": "/f-1" } }] });
         assert_eq!(sent_file_uuid(&raw), Some("/f-1"));
@@ -1536,10 +1628,22 @@ mod tests {
         ob_id
     }
 
+    async fn connect_with_retry(sock: &Path) -> UnixStream {
+        for _ in 0..50 {
+            if let Ok(stream) = UnixStream::connect(sock).await {
+                return stream;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("bridge socket never accepted connections");
+    }
+
     fn test_engine_options(base: &std::path::Path) -> EngineOptions {
         EngineOptions {
             db_path: base.join("engine.redb"),
             bridge_sock: base.join("bridge.sock"),
+            bridge_payload: None,
+            bridge_access: SocketAccess::OwnerOnly,
             control_sock: base.join("control.sock"),
             outbox_config: OutboxConfig::default(),
             media_config: MediaConfig::default(),

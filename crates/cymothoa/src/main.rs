@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use control::{ControlClient, CymothoaConfig, GeneratedSecrets, allows_any_source};
+use control::{ControlClient, CymothoaConfig, GeneratedSecrets, HostKind, allows_any_source};
 use engine::silk::{SilkMode, convert_silk};
-use engine::{AlertFilter, EngineOptions, EngineStore, run_engine};
+use engine::{AlertFilter, EngineOptions, EngineStore, SocketAccess, run_engine};
 use onebot::AdapterManager;
-use supervisor::{LogRing, SupervisorRuntime, load_or_create_secrets, run_supervisor};
+use supervisor::{
+    LogRing, SupervisorRuntime, WATCH_BRIDGE_DEX, load_or_create_secrets, run_supervisor,
+};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use webui::{WebUiState, build_router as build_webui_router};
@@ -75,10 +77,13 @@ async fn run_engine_cmd(args: &[String]) -> ExitCode {
     };
     let mut media_cfg = cfg.media.clone();
     media_cfg.cache_dir = Some(cfg.media.resolved_cache_dir(&cfg.data_dir));
+    let (bridge_payload, bridge_access) = bridge_flavor(&cfg);
     let opts = EngineOptions {
         db_path: flag_value(args, "--db").unwrap_or_else(|| cfg.data_dir.join("engine.redb")),
         bridge_sock: flag_value(args, "--bridge-sock")
             .unwrap_or_else(|| cfg.data_dir.join("bridge.sock")),
+        bridge_payload,
+        bridge_access,
         control_sock: flag_value(args, "--control-sock")
             .unwrap_or_else(|| cfg.data_dir.join("control.sock")),
         outbox_config: cfg.outbox,
@@ -90,7 +95,11 @@ async fn run_engine_cmd(args: &[String]) -> ExitCode {
         eprintln!("data dir error: {err}");
         return ExitCode::FAILURE;
     }
-    for sock in [&opts.control_sock, &opts.bridge_sock] {
+    let mut private_socks = vec![&opts.control_sock];
+    if opts.bridge_access == SocketAccess::OwnerOnly {
+        private_socks.push(&opts.bridge_sock);
+    }
+    for sock in private_socks {
         if let Some(parent) = sock.parent()
             && let Err(err) = ensure_private_data_dir(parent)
         {
@@ -104,6 +113,17 @@ async fn run_engine_cmd(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+// The watch host runs under another uid inside the device, behind a supervisor-made 0711 dir.
+fn bridge_flavor(cfg: &CymothoaConfig) -> (Option<PathBuf>, SocketAccess) {
+    match cfg.host.kind {
+        HostKind::Desktop => (None, SocketAccess::OwnerOnly),
+        HostKind::Watch => (
+            Some(cfg.watch.artifact_dir.join(WATCH_BRIDGE_DEX)),
+            SocketAccess::AnyLocalUser,
+        ),
+    }
 }
 
 fn load_supervisor_config(

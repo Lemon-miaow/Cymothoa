@@ -36,6 +36,7 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
+      - uses: ./.github/actions/watch-toolchain
       - name: Tag matches crate version
         if: env.IS_TAG == 'true'
         run: |
@@ -60,6 +61,8 @@ jobs:
             dist/*.tar.gz
             target/${{ matrix.arch }}-unknown-linux-musl/release/cymothoa
             loaders/build/${{ matrix.arch }}/audit_register.so
+            loaders/build/watch/bridge.dex
+            loaders/build/watch/*/jvmti_attach.so
 
   publish:
     needs: build

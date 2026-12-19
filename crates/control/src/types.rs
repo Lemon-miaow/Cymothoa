@@ -244,6 +244,8 @@ pub struct LoginStateView {
     pub connected: bool,
     pub session_ready: bool,
     pub qr_url: Option<String>,
+    #[serde(default)]
+    pub qr_png: Option<String>,
     pub scanned: bool,
     pub uin: Option<u64>,
     pub uid: Option<String>,

@@ -1,0 +1,308 @@
+package ipc.wire;
+
+import ipc.wire.core.Frames;
+import ipc.wire.core.LoginState;
+import ipc.wire.core.Marshal;
+import ipc.wire.core.Reflect;
+import ipc.wire.core.SendWatch;
+import ipc.wire.core.Trees;
+import ipc.wire.core.ValueWatch;
+
+import java.util.Base64;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+/** One attach generation: owns login polling, listener registration and the engine link. */
+final class Bridge implements Link.Peer, QrObserver.Listener {
+    private static final long POLL_MS = 1000;
+    private static final int RPC_WORKERS = 32;
+    private static final long RPC_IDLE_SECONDS = 30;
+    private static final int QR_SCANNED = 53;
+
+    final Host host;
+    final LoginState state = new LoginState();
+    final SendWatch sends = new SendWatch();
+    final ValueWatch<Object> groups = new ValueWatch<>();
+
+    private final String generation;
+    private final Link link;
+    private final ScheduledExecutorService loop = Executors.newSingleThreadScheduledExecutor(Daemons.factory("ipc-wire-loop"));
+    // Direct handoff: a call starts now or is refused, so none runs after the engine gave up on it.
+    private final ThreadPoolExecutor workers = new ThreadPoolExecutor(0, RPC_WORKERS, RPC_IDLE_SECONDS, TimeUnit.SECONDS,
+            new SynchronousQueue<Runnable>(), Daemons.factory("ipc-wire-rpc"));
+    private final QrObserver qrObserver = new QrObserver(this);
+    private final KernelListeners listeners;
+    private final Rpc rpc;
+
+    private Object watchedRuntime;
+    private volatile Object session;
+    private boolean awaitingLogout;
+    private volatile boolean stopped;
+
+    private Bridge(String sockPath, String generation, ClassLoader hostLoader) {
+        this.generation = generation;
+        this.host = new Host(hostLoader);
+        this.link = new Link(sockPath, this);
+        this.listeners = new KernelListeners(host, new KernelEvents(this));
+        this.rpc = new Rpc(this);
+    }
+
+    static void launch(String sockPath, String generation, ClassLoader hostLoader) {
+        try {
+            Bridge bridge = new Bridge(sockPath, generation, hostLoader);
+            bridge.loop.scheduleWithFixedDelay(bridge::poll, 0, POLL_MS, TimeUnit.MILLISECONDS);
+            bridge.link.start();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    Object session() {
+        return session;
+    }
+
+    @Override
+    public List<String> replay() {
+        return state.replay();
+    }
+
+    @Override
+    public boolean isCurrent() {
+        if (Generation.isCurrent(generation)) {
+            return true;
+        }
+        post(this::stop);
+        return false;
+    }
+
+    @Override
+    public void onLine(String line) {
+        Frames.Call call = Frames.parseCall(line);
+        if (call == null || stopped) {
+            return;
+        }
+        try {
+            workers.execute(() -> answer(call));
+        } catch (RejectedExecutionException e) {
+            byte[] busy = Frames.encodeLine(Frames.replyErr(call.id, "bridge busy"));
+            link.send(() -> busy);
+        }
+    }
+
+    @Override
+    public void onQrImage(byte[] png) {
+        post(() -> {
+            String encoded = Base64.getEncoder().encodeToString(png);
+            if (state.qrImage(encoded)) {
+                emit(LoginState.qrImageLine(encoded));
+            }
+        });
+    }
+
+    @Override
+    public void onQrStatus(int ret) {
+        if (ret != QR_SCANNED) {
+            return;
+        }
+        post(() -> {
+            if (state.markScanned()) {
+                emit(Frames.event("qr_scanned"));
+            }
+        });
+    }
+
+    void onKicked(String tips) {
+        post(() -> {
+            String heldQr = logout();
+            awaitingLogout = true;
+            emit(Frames.event("kicked_offline", Collections.<String, Object>singletonMap("tips", tips)));
+            announceQr(heldQr);
+        });
+    }
+
+    void emitRaw(String event, Object hostValue) {
+        if (hostValue != null && isCurrent()) {
+            link.send(() -> Frames.encodeLine(Frames.rawEvent(event, Marshal.toTree(hostValue))));
+        }
+    }
+
+    void emitMsgUpdate(Object record) {
+        if (record == null || !isCurrent()) {
+            return;
+        }
+        if (sends.idle()) {
+            emitRaw("msg_update", record);
+            return;
+        }
+        Map<String, Object> tree = Trees.object(Marshal.toTree(record));
+        sends.offer(tree);
+        link.send(() -> Frames.encodeLine(Frames.rawEvent("msg_update", tree)));
+    }
+
+    private void emit(String line) {
+        if (isCurrent()) {
+            link.send(() -> Frames.encodeLine(line));
+        }
+    }
+
+    private void answer(Frames.Call call) {
+        String line;
+        try {
+            line = Frames.replyOk(call.id, rpc.dispatch(call.body));
+        } catch (Throwable e) {
+            line = Frames.replyErr(call.id, describe(e));
+        }
+        byte[] encoded = Frames.encodeLine(line);
+        byte[] reply = encoded != null ? encoded : Frames.encodeLine(Frames.replyErr(call.id, "reply exceeds frame limit"));
+        link.send(() -> reply);
+    }
+
+    private static String describe(Throwable e) {
+        String message = e.getMessage();
+        return message == null || message.isEmpty() ? e.getClass().getSimpleName() : message;
+    }
+
+    private void poll() {
+        try {
+            if (!Generation.isCurrent(generation)) {
+                stop();
+                return;
+            }
+            Object runtime = host.runtime();
+            if (runtime == null) {
+                return;
+            }
+            watchRuntime(runtime);
+            pollLogin(runtime);
+            pollSession(runtime);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // AppRuntime keeps observers weakly, so the strong reference lives in this field.
+    private void watchRuntime(Object runtime) throws Exception {
+        if (runtime == watchedRuntime) {
+            return;
+        }
+        unobserve();
+        host.observe(runtime, qrObserver);
+        watchedRuntime = runtime;
+    }
+
+    private void pollLogin(Object runtime) throws Exception {
+        if (!host.isLogin(runtime)) {
+            awaitingLogout = false;
+            if (state.loggedIn()) {
+                announceQr(logout());
+            }
+            return;
+        }
+        if (awaitingLogout || state.loggedIn()) {
+            return;
+        }
+        String uin = host.account(runtime);
+        String uid = host.currentUid(runtime);
+        if (isBlank(uin) || "0".equals(uin) || isBlank(uid)) {
+            return;
+        }
+        if (state.login(uin, uid)) {
+            emit(LoginState.loginLine(uin, uid));
+        }
+    }
+
+    private void pollSession(Object runtime) throws Exception {
+        if (!state.loggedIn()) {
+            return;
+        }
+        Object wrapper = host.wrapperSession(runtime);
+        Object msgService = wrapper == null ? null : Reflect.call(wrapper, "getMsgService");
+        if (msgService == null) {
+            dropSession();
+            return;
+        }
+        if (wrapper != session) {
+            attachSession(wrapper);
+        }
+        if (state.markSessionReady()) {
+            emit(Frames.event("session_ready"));
+        }
+    }
+
+    private void attachSession(Object wrapper) throws Exception {
+        listeners.detach();
+        session = null;
+        try {
+            listeners.attach(wrapper);
+        } catch (Exception e) {
+            listeners.detach();
+            throw e;
+        }
+        session = wrapper;
+    }
+
+    private void dropSession() {
+        if (session == null) {
+            return;
+        }
+        listeners.detach();
+        session = null;
+        state.sessionLost();
+    }
+
+    private String logout() {
+        listeners.detach();
+        session = null;
+        return state.logout();
+    }
+
+    private void announceQr(String png) {
+        if (png != null) {
+            emit(LoginState.qrImageLine(png));
+        }
+    }
+
+    private void unobserve() {
+        if (watchedRuntime == null) {
+            return;
+        }
+        try {
+            host.unobserve(watchedRuntime, qrObserver);
+        } catch (Exception ignored) {
+        }
+        watchedRuntime = null;
+    }
+
+    private void stop() {
+        if (stopped) {
+            return;
+        }
+        stopped = true;
+        link.close();
+        listeners.detach();
+        unobserve();
+        workers.shutdownNow();
+        loop.shutdownNow();
+    }
+
+    private void post(Runnable task) {
+        try {
+            loop.execute(() -> {
+                try {
+                    task.run();
+                } catch (Throwable ignored) {
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+        }
+    }
+
+    private static boolean isBlank(String s) {
+        return s == null || s.trim().isEmpty();
+    }
+}

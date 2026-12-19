@@ -18,6 +18,25 @@ const FORBIDDEN_KEYWORDS: &[&str] = &[
     "cymothoa",
 ];
 
+const TOKEN_BYTES: usize = 16;
+
+/// Permission profile for an assembled slot directory and its shared object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotAccess {
+    OwnerOnly,
+    // Device app uids differ from ours: they may traverse the dir and read the object, never list or write.
+    DeviceReadable,
+}
+
+impl SlotAccess {
+    const fn modes(self) -> (u32, u32) {
+        match self {
+            Self::OwnerOnly => (0o700, 0o700),
+            Self::DeviceReadable => (0o711, 0o644),
+        }
+    }
+}
+
 /// Materialized neutral runtime paths passed to the host process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeSlot {
@@ -40,7 +59,6 @@ pub fn contains_forbidden_keyword(path: &Path) -> bool {
     FORBIDDEN_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
-/// Copies the configured slot shared object into a randomized neutral runtime directory.
 /// Validates that a slot name contains only safe identifier characters.
 pub fn is_valid_slot_name(name: &str) -> bool {
     !name.is_empty()
@@ -49,10 +67,12 @@ pub fn is_valid_slot_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// Copies the configured slot shared object into a randomized neutral runtime directory.
 pub fn assemble_runtime_slot(
     loader_dir: &Path,
     slot_name: &str,
     base_runtime_dir: &Path,
+    access: SlotAccess,
 ) -> Result<RuntimeSlot, SupervisorError> {
     if !is_valid_slot_name(slot_name) {
         return Err(SupervisorError::UnsafeRuntimePath(slot_name.to_string()));
@@ -63,9 +83,11 @@ pub fn assemble_runtime_slot(
     }
 
     let token = random_hex_token()?;
-    let runtime_dir = base_runtime_dir.join(format!("rt_{token}"));
-    let so_path = runtime_dir.join(format!("libm_{token}.so"));
-    let ipc_sock = runtime_dir.join(format!("ipc_{token}.sock"));
+    let RuntimeSlot {
+        runtime_dir,
+        so_path,
+        ipc_sock,
+    } = slot_paths(base_runtime_dir, &token);
 
     for path in [&runtime_dir, &so_path, &ipc_sock] {
         if contains_forbidden_keyword(path) {
@@ -75,10 +97,12 @@ pub fn assemble_runtime_slot(
         }
     }
 
+    let (dir_mode, so_mode) = access.modes();
     fs::create_dir_all(base_runtime_dir)?;
-    DirBuilder::new().mode(0o700).create(&runtime_dir)?;
+    DirBuilder::new().mode(dir_mode).create(&runtime_dir)?;
+    fs::set_permissions(&runtime_dir, Permissions::from_mode(dir_mode))?;
     fs::copy(&src, &so_path)?;
-    fs::set_permissions(&so_path, Permissions::from_mode(0o700))?;
+    fs::set_permissions(&so_path, Permissions::from_mode(so_mode))?;
 
     Ok(RuntimeSlot {
         runtime_dir,
@@ -87,8 +111,26 @@ pub fn assemble_runtime_slot(
     })
 }
 
+/// Byte length of the bridge socket path a slot under `base_runtime_dir` will use.
+pub fn slot_socket_path_len(base_runtime_dir: &Path) -> usize {
+    let token = "0".repeat(TOKEN_BYTES * 2);
+    slot_paths(base_runtime_dir, &token)
+        .ipc_sock
+        .as_os_str()
+        .len()
+}
+
+fn slot_paths(base_runtime_dir: &Path, token: &str) -> RuntimeSlot {
+    let runtime_dir = base_runtime_dir.join(format!("rt_{token}"));
+    RuntimeSlot {
+        so_path: runtime_dir.join(format!("libm_{token}.so")),
+        ipc_sock: runtime_dir.join(format!("ipc_{token}.sock")),
+        runtime_dir,
+    }
+}
+
 fn random_hex_token() -> Result<String, SupervisorError> {
-    let mut buf = [0u8; 16];
+    let mut buf = [0u8; TOKEN_BYTES];
     let mut f = fs::File::open("/dev/urandom")?;
     f.read_exact(&mut buf)?;
     Ok(hex::encode(buf))
@@ -106,13 +148,41 @@ mod tests {
         fs::create_dir_all(&src_dir).expect("mkdir src");
         fs::write(src_dir.join("audit_register.so"), b"ELF").expect("write dummy so");
 
-        let slot = assemble_runtime_slot(&src_dir, "audit_register", &rt_root).expect("assemble");
+        let slot =
+            assemble_runtime_slot(&src_dir, "audit_register", &rt_root, SlotAccess::OwnerOnly)
+                .expect("assemble");
         assert!(slot.so_path.is_file());
         assert!(!contains_forbidden_keyword(&slot.so_path));
         assert!(!contains_forbidden_keyword(&slot.ipc_sock));
+        assert_eq!(
+            slot.ipc_sock.as_os_str().len(),
+            slot_socket_path_len(&rt_root)
+        );
         assert!(contains_forbidden_keyword(Path::new(
             "/tmp/cymothoa_loader.so"
         )));
+
+        slot.cleanup();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn device_readable_slot_allows_traversal_and_read_only() {
+        let base = std::env::temp_dir().join(format!("rt_dev_{}", std::process::id()));
+        let src_dir = base.join("src");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        fs::write(src_dir.join("jvmti_attach.so"), b"ELF").expect("write dummy so");
+
+        let slot = assemble_runtime_slot(
+            &src_dir,
+            "jvmti_attach",
+            &base.join("share"),
+            SlotAccess::DeviceReadable,
+        )
+        .expect("assemble");
+        let mode = |p: &Path| fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode(&slot.runtime_dir), 0o711);
+        assert_eq!(mode(&slot.so_path), 0o644);
 
         slot.cleanup();
         let _ = fs::remove_dir_all(&base);

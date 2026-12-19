@@ -7,6 +7,7 @@ pub mod hooks;
 pub mod pages;
 pub mod pages_network;
 pub mod pages_ops;
+pub mod screen;
 pub mod view;
 pub mod widgets;
 
@@ -42,7 +43,6 @@ use crate::view::{
 };
 
 const SCREEN_CACHE_TTL: Duration = Duration::from_millis(500);
-const SCREEN_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct CachedScreen {
     pub captured_at: Instant,
@@ -521,22 +521,14 @@ async fn screen_png_handler(State(state): State<WebUiState>) -> Response {
     {
         return png_response(cached.png.clone());
     }
-    let display = &state.full_config.host.display;
-    let mut cmd = tokio::process::Command::new("import");
-    cmd.args(["-window", "root", "png:-"])
-        .env("DISPLAY", display)
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(SCREEN_CMD_TIMEOUT, cmd.output()).await;
-    match out {
-        Ok(Ok(o)) if o.status.success() && !o.stdout.is_empty() => {
-            *guard = Some(CachedScreen {
-                captured_at: Instant::now(),
-                png: o.stdout.clone(),
-            });
-            png_response(o.stdout)
-        }
-        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+    let Some(png) = screen::capture_png(screen::screen_target(&state.full_config)).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    *guard = Some(CachedScreen {
+        captured_at: Instant::now(),
+        png: png.clone(),
+    });
+    png_response(png)
 }
 
 fn png_response(bytes: Vec<u8>) -> Response {
@@ -743,6 +735,19 @@ mod tests {
         let login_html = pages::render_login(&login, &[acc]).into_string();
         assert!(login_html.contains("<svg"));
         assert!(login_html.contains("1000000002"));
+    }
+
+    #[test]
+    fn renders_host_supplied_qr_png_when_no_url_exists() {
+        let watch_login = LoginStateView {
+            qr_png: Some("iVBORw0KGgo=".into()),
+            ..LoginStateView::default()
+        };
+        let watch_html = pages::render_login(&watch_login, &[]).into_string();
+        assert!(
+            watch_html
+                .contains("<div class=\"qr-box\"><img src=\"data:image/png;base64,iVBORw0KGgo=\"")
+        );
     }
 
     #[tokio::test]

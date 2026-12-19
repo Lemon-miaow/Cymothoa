@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::io::ReaderStream;
 
+use crate::screen::{ScreenInput, input_args, screen_target, send_input};
 use crate::{WebUiState, pages_network, pages_ops};
 
 #[derive(Deserialize, Default)]
@@ -325,42 +326,19 @@ pub async fn screen_input_handler(
     if !state.takeover.load(Ordering::SeqCst) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let display = &state.full_config.host.display;
-    let ok = match form.kind.as_str() {
-        "click" => match (form.x, form.y) {
-            (Some(x), Some(y)) => {
-                run_xdotool(
-                    display,
-                    &["mousemove", &x.to_string(), &y.to_string(), "click", "1"],
-                )
-                .await
-            }
-            _ => false,
-        },
-        "key" => match form.key.as_deref().filter(|k| is_safe_keysym(k)) {
-            Some(k) => run_xdotool(display, &["key", "--", k]).await,
-            None => return StatusCode::BAD_REQUEST.into_response(),
-        },
+    let input = match (form.kind.as_str(), form.x, form.y, form.key.as_deref()) {
+        ("click", Some(x), Some(y), _) => ScreenInput::Click { x, y },
+        ("key", _, _, Some(key)) => ScreenInput::Key(key),
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
-    let status = if ok { "sent" } else { "failed" };
+    let target = screen_target(&state.full_config);
+    let Some(args) = input_args(target, input) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let status = if send_input(target, &args).await {
+        "sent"
+    } else {
+        "failed"
+    };
     Redirect::to(&format!("/screen?msg={status}")).into_response()
-}
-
-fn is_safe_keysym(raw: &str) -> bool {
-    !raw.is_empty()
-        && !raw.starts_with('-')
-        && raw.len() <= 32
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
-}
-
-async fn run_xdotool(display: &str, args: &[&str]) -> bool {
-    tokio::process::Command::new("xdotool")
-        .args(args)
-        .env("DISPLAY", display)
-        .status()
-        .await
-        .is_ok_and(|s| s.success())
 }

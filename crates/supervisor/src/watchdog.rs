@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use control::CymothoaConfig;
+use control::{CymothoaConfig, HostKind};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
@@ -14,8 +14,9 @@ use crate::host_version::{
     HostVersionCheck, VERIFIED_HOST_VERSIONS, check_host_version, host_versions_config,
 };
 use crate::logs::LogRing;
-use crate::slot::{RuntimeSlot, assemble_runtime_slot, contains_forbidden_keyword};
+use crate::slot::{RuntimeSlot, SlotAccess, assemble_runtime_slot, contains_forbidden_keyword};
 use crate::version_lock::clear_ready_version;
+use crate::watch_host::run_watch_supervisor;
 
 const RESTART_BACKOFF: Duration = Duration::from_secs(2);
 const SOCKET_READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,7 +32,7 @@ pub struct SupervisorRuntime {
     pub logs: LogRing,
 }
 
-struct SlotGuard(RuntimeSlot);
+pub(crate) struct SlotGuard(pub(crate) RuntimeSlot);
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
@@ -47,6 +48,16 @@ enum HostProcess {
 /// Supervises engine and host processes independently so engine restarts keep the host alive.
 pub async fn run_supervisor(
     rt: SupervisorRuntime,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), SupervisorError> {
+    match rt.config.host.kind {
+        HostKind::Desktop => run_desktop_supervisor(rt, shutdown).await,
+        HostKind::Watch => run_watch_supervisor(rt, shutdown).await,
+    }
+}
+
+async fn run_desktop_supervisor(
+    rt: SupervisorRuntime,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), SupervisorError> {
     validate_host_paths(&rt.config)?;
@@ -54,6 +65,7 @@ pub async fn run_supervisor(
         &rt.config.loader.dir,
         &rt.config.loader.slot,
         Path::new("/tmp"),
+        SlotAccess::OwnerOnly,
     )?);
     apply_host_version_lock(&rt.config, &rt.logs);
     report_host_version(&rt.config, &rt.logs);
@@ -200,7 +212,10 @@ fn validate_host_paths(cfg: &CymothoaConfig) -> Result<(), SupervisorError> {
     Ok(())
 }
 
-async fn wait_for_socket(sock: &Path, engine_child: &mut Child) -> Result<(), SupervisorError> {
+pub(crate) async fn wait_for_socket(
+    sock: &Path,
+    engine_child: &mut Child,
+) -> Result<(), SupervisorError> {
     let deadline = Instant::now() + SOCKET_READY_TIMEOUT;
     while Instant::now() < deadline {
         if sock.exists() {
@@ -248,7 +263,10 @@ fn report_host_version(cfg: &CymothoaConfig, logs: &LogRing) {
     logs.push(line);
 }
 
-fn spawn_engine(rt: &SupervisorRuntime, slot: &RuntimeSlot) -> Result<Child, SupervisorError> {
+pub(crate) fn spawn_engine(
+    rt: &SupervisorRuntime,
+    slot: &RuntimeSlot,
+) -> Result<Child, SupervisorError> {
     let db_path = rt.config.data_dir.join("engine.redb");
     let mut cmd = Command::new(&rt.self_bin);
     cmd.arg("engine")
@@ -343,7 +361,7 @@ async fn send_signal(sig: &str, pid: u32) {
 }
 
 /// Sends SIGTERM first so child processes flush state, escalating to SIGKILL on timeout.
-async fn terminate_child_gracefully(child: &mut Child) {
+pub(crate) async fn terminate_child_gracefully(child: &mut Child) {
     if let Some(pid) = child.id() {
         send_signal("-TERM", pid).await;
     }

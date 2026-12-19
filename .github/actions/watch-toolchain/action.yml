@@ -1,0 +1,29 @@
+name: watch-toolchain
+description: Install the pinned JDK, d8 and android.jar used by `cargo xtask watch`.
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        distribution: temurin
+        java-version: '21'
+    - name: Android build-tools 36.1 and platform 33
+      shell: bash
+      env:
+        REPO: https://dl.google.com/android/repository
+        BUILD_TOOLS: build-tools_r36.1_linux.zip
+        BUILD_TOOLS_SHA256: a7b5889e4a79fcf3b0976bef40d401f4240fb1eed891d9d91169da1111e11d78
+        PLATFORM: platform-33-ext3_r03.zip
+        PLATFORM_SHA256: b32b10f787867987f03ae8e101d217e053a9065b7136379fb353b388379aed1d
+      run: |
+        dir="${RUNNER_TEMP}/android-sdk"
+        mkdir -p "${dir}"
+        cd "${dir}"
+        curl -fsSLO "${REPO}/${BUILD_TOOLS}"
+        curl -fsSLO "${REPO}/${PLATFORM}"
+        printf '%s  %s\n' "${BUILD_TOOLS_SHA256}" "${BUILD_TOOLS}" "${PLATFORM_SHA256}" "${PLATFORM}" | sha256sum -c -
+        unzip -q "${BUILD_TOOLS}"
+        unzip -q "${PLATFORM}"
+        echo "D8=${dir}/android-16/d8" >> "${GITHUB_ENV}"
+        echo "ANDROID_JAR=${dir}/android-13/android.jar" >> "${GITHUB_ENV}"

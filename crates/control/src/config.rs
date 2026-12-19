@@ -50,6 +50,9 @@ impl CymothoaConfig {
         validate_sources("webui.allowed_ips", &self.webui.allowed_ips)?;
         validate_sources("onebot.allowed_ips", &self.onebot.allowed_ips)?;
         self.media.validate_dirs(&self.data_dir)?;
+        if self.host.kind == HostKind::Watch {
+            self.watch.validate()?;
+        }
         OneBotConfig::validate_adapters(&self.onebot.effective_adapters())
     }
 }
@@ -61,6 +64,7 @@ pub struct CymothoaConfig {
     pub data_dir: PathBuf,
     pub loader: LoaderConfig,
     pub host: HostConfig,
+    pub watch: WatchConfig,
     pub outbox: OutboxConfig,
     pub media: MediaConfig,
     pub onebot: OneBotConfig,
@@ -73,6 +77,7 @@ impl Default for CymothoaConfig {
             data_dir: PathBuf::from("/var/lib/cymothoa"),
             loader: LoaderConfig::default(),
             host: HostConfig::default(),
+            watch: WatchConfig::default(),
             outbox: OutboxConfig::default(),
             media: MediaConfig::default(),
             onebot: OneBotConfig::default(),
@@ -97,9 +102,19 @@ impl Default for LoaderConfig {
     }
 }
 
+/// Selects the official client the supervisor launches and attaches to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostKind {
+    #[default]
+    Desktop,
+    Watch,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostConfig {
+    pub kind: HostKind,
     pub bin: PathBuf,
     pub display: String,
     pub home_dir: Option<PathBuf>,
@@ -108,11 +123,75 @@ pub struct HostConfig {
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
+            kind: HostKind::Desktop,
             bin: PathBuf::from("/opt/QQ/qq"),
             display: ":99".into(),
             home_dir: None,
         }
     }
+}
+
+/// Verified digest of the official watch client package `com.tencent.qqlite` 9.0.7.
+pub const VERIFIED_WATCH_APK_SHA256: &str =
+    "0ca7700d747d4946a0121f3d73ab21bb5a4ae06bbf31f7b15e8017c2d7b16c84";
+
+/// Android device reached over adb that runs the official watch client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatchConfig {
+    pub adb_serial: String,
+    pub apk_path: Option<PathBuf>,
+    pub apk_sha256: String,
+    pub shared_dir: PathBuf,
+    pub device_dir: PathBuf,
+    pub artifact_dir: PathBuf,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self {
+            adb_serial: "redroid:5555".into(),
+            apk_path: None,
+            apk_sha256: VERIFIED_WATCH_APK_SHA256.into(),
+            shared_dir: PathBuf::from("/srv/share"),
+            device_dir: PathBuf::from("/data/local/tmp/share"),
+            artifact_dir: PathBuf::from("/usr/lib/cymothoa/watch"),
+        }
+    }
+}
+
+impl WatchConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.adb_serial.trim().is_empty() || self.adb_serial.starts_with('-') {
+            return Err("watch.adb_serial must name a device".into());
+        }
+        let digest_ok =
+            self.apk_sha256.len() == 64 && self.apk_sha256.bytes().all(|b| b.is_ascii_hexdigit());
+        if !digest_ok {
+            return Err("watch.apk_sha256 must be 64 hex characters".into());
+        }
+        for (field, path) in [
+            ("watch.shared_dir", &self.shared_dir),
+            ("watch.device_dir", &self.device_dir),
+            ("watch.artifact_dir", &self.artifact_dir),
+        ] {
+            if !path.is_absolute() {
+                return Err(format!("{field} must be an absolute path"));
+            }
+        }
+        if !is_plain_device_path(&self.device_dir) {
+            return Err("watch.device_dir may only use [A-Za-z0-9_./-]".into());
+        }
+        Ok(())
+    }
+}
+
+// Device paths travel through `adb shell`, so restrict them to shell-inert bytes.
+fn is_plain_device_path(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -588,6 +667,40 @@ mod tests {
 
         cfg.onebot.allowed_ips = vec!["lan".into()];
         assert!(cfg.validate_security().is_err());
+    }
+
+    #[test]
+    fn watch_section_parses_and_validates_only_for_watch_hosts() {
+        let raw = "[host]\nkind = \"watch\"\n[watch]\nadb_serial = \"10.0.0.5:5555\"\n";
+        let mut cfg: CymothoaConfig = toml::from_str(raw).expect("parse watch config");
+        assert_eq!(cfg.host.kind, HostKind::Watch);
+        assert_eq!(cfg.watch.adb_serial, "10.0.0.5:5555");
+        assert_eq!(cfg.watch.apk_sha256, VERIFIED_WATCH_APK_SHA256);
+        assert!(cfg.validate_security().is_ok());
+
+        cfg.watch.device_dir = PathBuf::from("/data/local/tmp/a b");
+        assert!(cfg.validate_security().is_err());
+        cfg.host.kind = HostKind::Desktop;
+        assert!(cfg.validate_security().is_ok());
+
+        cfg.host.kind = HostKind::Watch;
+        cfg.watch.device_dir = PathBuf::from("relative/dir");
+        assert!(cfg.validate_security().is_err());
+        cfg.watch.device_dir = PathBuf::from("/data/local/tmp/share");
+        cfg.watch.apk_sha256 = "abc".into();
+        assert!(cfg.validate_security().is_err());
+        cfg.watch.apk_sha256 = VERIFIED_WATCH_APK_SHA256.into();
+        cfg.watch.adb_serial = "-H evil".into();
+        assert!(cfg.validate_security().is_err());
+    }
+
+    #[test]
+    fn desktop_config_without_watch_keys_round_trips() {
+        let cfg: CymothoaConfig = toml::from_str("[host]\nbin = \"/opt/QQ/qq\"\n").expect("parse");
+        assert_eq!(cfg.host.kind, HostKind::Desktop);
+        let text = toml::to_string(&cfg).expect("serialize");
+        let again: CymothoaConfig = toml::from_str(&text).expect("reparse");
+        assert_eq!(again, cfg);
     }
 
     #[test]

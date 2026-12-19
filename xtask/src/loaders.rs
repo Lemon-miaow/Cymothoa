@@ -8,7 +8,7 @@ use crate::arch::Arch;
 use crate::elf::{ElfError, verify_loader_elf};
 
 const MAX_GLIBC_VERSION: (u32, u32) = (2, 36);
-const BASE_CFLAGS: [&str; 7] = [
+pub(crate) const BASE_CFLAGS: [&str; 7] = [
     "-shared",
     "-fPIC",
     "-O2",

@@ -74,6 +74,23 @@ impl BridgeHandle {
     }
 }
 
+/// File mode applied to the bound bridge socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SocketAccess {
+    #[default]
+    OwnerOnly,
+    AnyLocalUser,
+}
+
+impl SocketAccess {
+    const fn mode(self) -> u32 {
+        match self {
+            Self::OwnerOnly => 0o600,
+            Self::AnyLocalUser => 0o666,
+        }
+    }
+}
+
 /// Multiplexed Unix socket server handling bootstrap delivery and NDJSON sessions.
 pub struct BridgeServer {
     listener: UnixListener,
@@ -93,19 +110,20 @@ impl BridgeServer {
     pub fn bind(
         sock_path: impl Into<PathBuf>,
     ) -> Result<(Self, BridgeHandle, mpsc::Receiver<BridgeEvent>), BridgeError> {
-        Self::bind_with_script(sock_path, BRIDGE_JS)
+        Self::bind_with_payload(sock_path, BRIDGE_JS.as_bytes(), SocketAccess::OwnerOnly)
     }
 
-    pub fn bind_with_script(
+    pub fn bind_with_payload(
         sock_path: impl Into<PathBuf>,
-        script: &str,
+        payload: &[u8],
+        access: SocketAccess,
     ) -> Result<(Self, BridgeHandle, mpsc::Receiver<BridgeEvent>), BridgeError> {
         let sock_path = sock_path.into();
-        let script_frame = Arc::new(encode_bootstrap_frame(script)?);
+        let script_frame = Arc::new(encode_bootstrap_frame(payload)?);
         prepare_socket_path(&sock_path)?;
 
         let listener = UnixListener::bind(&sock_path)?;
-        fs::set_permissions(&sock_path, Permissions::from_mode(0o600))?;
+        fs::set_permissions(&sock_path, Permissions::from_mode(access.mode()))?;
 
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAP);
         let (call_tx, call_rx) = mpsc::channel(CALL_CHANNEL_CAP);
@@ -428,7 +446,8 @@ mod tests {
         let sock = temp_sock_path("boot");
         let script = "(() => 'ok')";
         let (server, _handle, _events) =
-            BridgeServer::bind_with_script(&sock, script).expect("bind server");
+            BridgeServer::bind_with_payload(&sock, script.as_bytes(), SocketAccess::OwnerOnly)
+                .expect("bind server");
         let task = tokio::spawn(server.run());
 
         let mut client = UnixStream::connect(&sock).await.expect("connect");
@@ -446,6 +465,20 @@ mod tests {
         client.read_exact(&mut payload).await.expect("read script");
         assert_eq!(payload, script.as_bytes());
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn socket_mode_follows_requested_access() {
+        for (access, expected) in [
+            (SocketAccess::OwnerOnly, 0o600),
+            (SocketAccess::AnyLocalUser, 0o666),
+        ] {
+            let sock = temp_sock_path("mode");
+            let (_server, _handle, _events) =
+                BridgeServer::bind_with_payload(&sock, b"\x64\x65\x78", access).expect("bind");
+            let mode = fs::metadata(&sock).expect("stat sock").permissions().mode();
+            assert_eq!(mode & 0o777, expected);
+        }
     }
 
     #[tokio::test]

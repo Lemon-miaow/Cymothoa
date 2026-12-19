@@ -10,6 +10,10 @@ pub enum SupervisorError {
     Config(String),
     #[error("host version unreadable: {0}")]
     HostVersion(String),
+    #[error("device command failed: {0}")]
+    Device(String),
+    #[error("package digest mismatch: expected {expected}, found {actual}")]
+    PackageDigest { expected: String, actual: String },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]

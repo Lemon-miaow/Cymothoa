@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use bridge::{BridgeError, BridgeEvent, BridgeServer, RpcCall};
 
-pub use bridge::BRIDGE_JS;
+pub use bridge::{BRIDGE_JS, SocketAccess};
 pub use error::EngineError;
 pub use run::{EngineOptions, run_engine};
 pub use store::{AlertFilter, EngineStore};
