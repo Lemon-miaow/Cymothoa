@@ -131,9 +131,9 @@ impl Default for HostConfig {
     }
 }
 
-/// Verified digest of the official watch client package `com.tencent.qqlite` 9.0.7.
-pub const VERIFIED_WATCH_APK_SHA256: &str =
-    "0ca7700d747d4946a0121f3d73ab21bb5a4ae06bbf31f7b15e8017c2d7b16c84";
+/// SHA-256 of the certificate that signs official `com.tencent.qqlite` packages.
+pub const WATCH_CLIENT_SIGNER_SHA256: &str =
+    "ea6e97ad6c34f7039a9c6daba732c97d0e098e83ede2b4d52c76eb0184ac7a38";
 
 /// Android device reached over adb that runs the official watch client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +141,7 @@ pub const VERIFIED_WATCH_APK_SHA256: &str =
 pub struct WatchConfig {
     pub adb_serial: String,
     pub apk_path: Option<PathBuf>,
-    pub apk_sha256: String,
+    pub apk_signer_sha256: String,
     pub shared_dir: PathBuf,
     pub device_dir: PathBuf,
     pub artifact_dir: PathBuf,
@@ -152,7 +152,7 @@ impl Default for WatchConfig {
         Self {
             adb_serial: "redroid:5555".into(),
             apk_path: None,
-            apk_sha256: VERIFIED_WATCH_APK_SHA256.into(),
+            apk_signer_sha256: WATCH_CLIENT_SIGNER_SHA256.into(),
             shared_dir: PathBuf::from("/srv/share"),
             device_dir: PathBuf::from("/data/local/tmp/share"),
             artifact_dir: PathBuf::from("/usr/lib/cymothoa/watch"),
@@ -165,10 +165,9 @@ impl WatchConfig {
         if self.adb_serial.trim().is_empty() || self.adb_serial.starts_with('-') {
             return Err("watch.adb_serial must name a device".into());
         }
-        let digest_ok =
-            self.apk_sha256.len() == 64 && self.apk_sha256.bytes().all(|b| b.is_ascii_hexdigit());
-        if !digest_ok {
-            return Err("watch.apk_sha256 must be 64 hex characters".into());
+        let signer = &self.apk_signer_sha256;
+        if signer.len() != 64 || !signer.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("watch.apk_signer_sha256 must be 64 hex characters".into());
         }
         for (field, path) in [
             ("watch.shared_dir", &self.shared_dir),
@@ -675,7 +674,7 @@ mod tests {
         let mut cfg: CymothoaConfig = toml::from_str(raw).expect("parse watch config");
         assert_eq!(cfg.host.kind, HostKind::Watch);
         assert_eq!(cfg.watch.adb_serial, "10.0.0.5:5555");
-        assert_eq!(cfg.watch.apk_sha256, VERIFIED_WATCH_APK_SHA256);
+        assert_eq!(cfg.watch.apk_signer_sha256, WATCH_CLIENT_SIGNER_SHA256);
         assert!(cfg.validate_security().is_ok());
 
         cfg.watch.device_dir = PathBuf::from("/data/local/tmp/a b");
@@ -687,9 +686,9 @@ mod tests {
         cfg.watch.device_dir = PathBuf::from("relative/dir");
         assert!(cfg.validate_security().is_err());
         cfg.watch.device_dir = PathBuf::from("/data/local/tmp/share");
-        cfg.watch.apk_sha256 = "abc".into();
+        cfg.watch.apk_signer_sha256 = "abc".into();
         assert!(cfg.validate_security().is_err());
-        cfg.watch.apk_sha256 = VERIFIED_WATCH_APK_SHA256.into();
+        cfg.watch.apk_signer_sha256 = WATCH_CLIENT_SIGNER_SHA256.into();
         cfg.watch.adb_serial = "-H evil".into();
         assert!(cfg.validate_security().is_err());
     }

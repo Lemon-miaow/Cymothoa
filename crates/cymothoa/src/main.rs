@@ -12,7 +12,8 @@ use engine::silk::{SilkMode, convert_silk};
 use engine::{AlertFilter, EngineOptions, EngineStore, SocketAccess, run_engine};
 use onebot::AdapterManager;
 use supervisor::{
-    LogRing, SupervisorRuntime, WATCH_BRIDGE_DEX, load_or_create_secrets, run_supervisor,
+    LogRing, SupervisorRuntime, WATCH_BRIDGE_DEX, ensure_signed_by, load_or_create_secrets,
+    run_supervisor,
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -22,7 +23,9 @@ use webui::{WebUiState, build_router as build_webui_router};
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
-        eprintln!("usage: cymothoa <supervisor|engine|db|selftest|bridge-probe|silk> [args]");
+        eprintln!(
+            "usage: cymothoa <supervisor|engine|db|selftest|bridge-probe|silk|check-package> [args]"
+        );
         return ExitCode::FAILURE;
     };
 
@@ -33,6 +36,7 @@ async fn main() -> ExitCode {
         "selftest" => run_selftest_cmd(&args[1..]).await,
         "db" => run_db_cmd(&args[1..]),
         "silk" => run_silk_cmd(&args[1..]),
+        "check-package" => run_check_package_cmd(&args[1..]),
         other => {
             eprintln!("unknown subcommand: {other}");
             ExitCode::FAILURE
@@ -50,6 +54,28 @@ fn run_silk_cmd(args: &[String]) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_check_package_cmd(args: &[String]) -> ExitCode {
+    let (config, apk) = match args {
+        [apk] if !apk.starts_with('-') => (None, apk),
+        [flag, config, apk] if flag == "--config" => (Some(Path::new(config)), apk),
+        _ => {
+            eprintln!("usage: cymothoa check-package [--config <path>] <apk>");
+            return ExitCode::FAILURE;
+        }
+    };
+    let checked = load_config_strict(config).and_then(|cfg| {
+        let mut file = std::fs::File::open(apk).map_err(|e| e.to_string())?;
+        ensure_signed_by(&mut file, &cfg.watch.apk_signer_sha256).map_err(|e| e.to_string())
+    });
+    match checked {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{apk}: {err}");
             ExitCode::FAILURE
         }
     }

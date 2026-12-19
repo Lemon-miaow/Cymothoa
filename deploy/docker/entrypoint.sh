@@ -8,10 +8,12 @@ case "$host_kind" in
   *) echo "CYMOTHOA_HOST must be desktop or watch, got ${host_kind}" >&2; exit 1 ;;
 esac
 
-configured_host_kind() {
-  awk '
-    /^[[:space:]]*\[/ { in_host = ($0 ~ /^[[:space:]]*\[host\][[:space:]]*(#.*)?$/); next }
-    in_host && /^[[:space:]]*kind[[:space:]]*=/ {
+config_value() {
+  awk -v section="[$2]" -v key="$3" '
+    /^[[:space:]]*\[/ { header = $0; gsub(/[[:space:]]|#.*/, "", header); in_section = (header == section); next }
+    in_section {
+      name = $0; sub(/=.*/, "", name); gsub(/[[:space:]]/, "", name)
+      if (name != key) next
       sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); gsub(/"/, ""); print; exit
     }
   ' "$1"
@@ -19,7 +21,7 @@ configured_host_kind() {
 
 ensure_config_matches_host() {
   local configured
-  configured="$(configured_host_kind "$1")"
+  configured="$(config_value "$1" host kind)"
   if [ "${configured:-desktop}" != "$host_kind" ]; then
     echo "$1 is for a ${configured:-desktop} host but CYMOTHOA_HOST=${host_kind}; use a separate data directory" >&2
     exit 1
@@ -46,16 +48,19 @@ install_desktop_host() {
 }
 
 fetch_watch_package() {
-  local apk="${1:-/var/lib/cymothoa/qqlite-9.0.7.apk}"
-  [ -f "$apk" ] && return 0
+  local apk="$1"
+  if [ -z "$apk" ] || [ -f "$apk" ]; then
+    return 0
+  fi
   : "${WATCH_APK_URL:=https://bbs.hiwear.net/resources/2594/version/2852/download}"
   tmp_apk="$(mktemp "${apk%/*}/.client.XXXXXX")"
   trap 'rm -f "$tmp_apk"' EXIT
-  if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 6 "$WATCH_APK_URL" -o "$tmp_apk"; then
-    echo "could not download the watch client from ${WATCH_APK_URL}; place it at data/${apk##*/} or set WATCH_APK_URL" >&2
+  if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 6 "$WATCH_APK_URL" -o "$tmp_apk" \
+    || ! /usr/local/bin/cymothoa check-package --config /var/lib/cymothoa/config.toml "$tmp_apk"; then
+    echo "could not download an official watch client from ${WATCH_APK_URL}; place one at ${apk} or set WATCH_APK_URL" >&2
     exit 1
   fi
-  echo "0ca7700d747d4946a0121f3d73ab21bb5a4ae06bbf31f7b15e8017c2d7b16c84  ${tmp_apk}" | sha256sum -c -
+  chmod 644 "$tmp_apk"
   mv "$tmp_apk" "$apk"
   trap - EXIT
 }
@@ -79,11 +84,11 @@ if [ "$(id -u)" -eq 0 ]; then
     install_desktop_host
   fi
   mkdir -p /var/lib/cymothoa /srv/share
-  if [ "$host_kind" = watch ]; then
-    fetch_watch_package
-  fi
   if [ ! -f /var/lib/cymothoa/config.toml ]; then
     install -m 600 "$config_template" /var/lib/cymothoa/config.toml
+  fi
+  if [ "$host_kind" = watch ]; then
+    fetch_watch_package "$(config_value /var/lib/cymothoa/config.toml watch apk_path)"
   fi
   chown -R desktop:desktop /var/lib/cymothoa
   chmod 700 /var/lib/cymothoa

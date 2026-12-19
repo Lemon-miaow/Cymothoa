@@ -15,7 +15,7 @@ pub use bridge::{ChatType, Peer};
 pub use client::{ControlClient, ControlEventStream, MAX_CONTROL_LINE_BYTES, read_bounded_line};
 pub use config::{
     AdapterConfig, AdapterKind, AdapterRuntimeStatus, CymothoaConfig, HostConfig, HostKind,
-    LoaderConfig, MediaConfig, OneBotConfig, VERIFIED_WATCH_APK_SHA256, WatchConfig, WebUiConfig,
+    LoaderConfig, MediaConfig, OneBotConfig, WATCH_CLIENT_SIGNER_SHA256, WatchConfig, WebUiConfig,
     WsRole, is_loopback_host,
 };
 pub use events::{EmojiLikeItem, MessageFormat, NoticeEvent, RequestEvent};

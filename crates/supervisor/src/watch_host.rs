@@ -4,11 +4,11 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use control::{ControlClient, ControlCommand, ControlData, WatchConfig};
-use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout};
 
+use crate::apk_signer::ensure_signed_by;
 use crate::error::SupervisorError;
 use crate::logs::LogRing;
 use crate::slot::{
@@ -22,8 +22,8 @@ use crate::watchdog::{
 /// File name of the bridge dex inside `watch.artifact_dir`.
 pub const WATCH_BRIDGE_DEX: &str = "bridge.dex";
 
-/// Watch client versions whose bridge surface has been verified end to end.
-pub const VERIFIED_WATCH_VERSIONS: &[&str] = &["9.0.7"];
+/// Watch client builds, as `versionName (versionCode)`, whose bridge surface has been verified end to end.
+pub const VERIFIED_WATCH_BUILDS: &[&str] = &["9.0.7 (2564)"];
 
 const AGENT_SLOT: &str = "jvmti_attach";
 const PACKAGE: &str = "com.tencent.qqlite";
@@ -340,18 +340,17 @@ async fn probe_agent_abi(serial: &str) -> Result<AgentAbi, SupervisorError> {
 }
 
 async fn ensure_package(cfg: &WatchConfig, logs: &LogRing) -> Result<(), SupervisorError> {
-    let installed = run_adb(
-        &cfg.adb_serial,
-        &["shell", "pm", "path", PACKAGE],
-        ADB_TIMEOUT,
-    )
-    .await
-    .is_ok_and(|o| o.success && o.stdout.contains("package:"));
-    if !installed {
+    if !package_installed(&cfg.adb_serial).await {
         install_package(cfg, logs).await?;
     }
     report_package_version(&cfg.adb_serial, logs).await;
     Ok(())
+}
+
+async fn package_installed(serial: &str) -> bool {
+    run_adb(serial, &["shell", "pm", "path", PACKAGE], ADB_TIMEOUT)
+        .await
+        .is_ok_and(|o| o.success && o.stdout.contains("package:"))
 }
 
 async fn install_package(cfg: &WatchConfig, logs: &LogRing) -> Result<(), SupervisorError> {
@@ -360,16 +359,19 @@ async fn install_package(cfg: &WatchConfig, logs: &LogRing) -> Result<(), Superv
             "{PACKAGE} is not installed and watch.apk_path is unset"
         )));
     };
-    let expected = cfg.apk_sha256.to_ascii_lowercase();
-    let actual = tokio::task::spawn_blocking({
+    let checked = tokio::task::spawn_blocking({
         let apk = apk.clone();
-        move || file_sha256(&apk)
+        let signer = cfg.apk_signer_sha256.clone();
+        move || ensure_signed_by(&mut std::fs::File::open(&apk)?, &signer)
     })
     .await
-    .map_err(|e| SupervisorError::Device(format!("digest task: {e}")))??;
-    if actual != expected {
-        return Err(SupervisorError::PackageDigest { expected, actual });
-    }
+    .map_err(|e| SupervisorError::Device(format!("signature task: {e}")))?;
+    checked.map_err(|e| {
+        SupervisorError::Package(format!(
+            "{}: {e}; supply an official {PACKAGE} APK",
+            apk.display()
+        ))
+    })?;
     let apk_arg = apk.to_string_lossy();
     let out = run_adb(
         &cfg.adb_serial,
@@ -383,6 +385,12 @@ async fn install_package(cfg: &WatchConfig, logs: &LogRing) -> Result<(), Superv
             out.stdout.trim()
         )));
     }
+    if !package_installed(&cfg.adb_serial).await {
+        return Err(SupervisorError::Device(format!(
+            "{PACKAGE} is still missing after installing {}; the file may be another app",
+            apk.display()
+        )));
+    }
     logs.push(format!("installed {PACKAGE} from {}", apk.display()));
     Ok(())
 }
@@ -391,24 +399,17 @@ async fn report_package_version(serial: &str, logs: &LogRing) {
     let dump = adb_shell(serial, &["dumpsys", "package", PACKAGE])
         .await
         .unwrap_or_default();
-    let line = match parse_version_name(&dump) {
-        Some(v) if VERIFIED_WATCH_VERSIONS.contains(&v) => {
-            format!("watch host version {v} is verified")
+    let line = match parse_build(&dump) {
+        Some(b) if VERIFIED_WATCH_BUILDS.contains(&b.as_str()) => {
+            format!("watch host {b} is verified")
         }
-        Some(v) => format!(
-            "warning: watch host version {v} is unverified; verified: {}",
-            VERIFIED_WATCH_VERSIONS.join(", ")
+        Some(b) => format!(
+            "warning: watch host {b} is unverified; verified: {}",
+            VERIFIED_WATCH_BUILDS.join(", ")
         ),
         None => "warning: watch host version unknown".to_string(),
     };
     logs.push(line);
-}
-
-fn file_sha256(path: &Path) -> Result<String, SupervisorError> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher)?;
-    Ok(hex::encode(hasher.finalize()))
 }
 
 fn attach_spec(slot: &RuntimeSlot, cfg: &WatchConfig) -> Result<AttachSpec, SupervisorError> {
@@ -448,10 +449,17 @@ pub fn device_path(host_path: &Path, shared_dir: &Path, device_dir: &Path) -> Op
     Some(device_dir.join(rel))
 }
 
-/// Reads `versionName=` from `dumpsys package` output.
-pub fn parse_version_name(dump: &str) -> Option<&str> {
-    let start = dump.find("versionName=")? + "versionName=".len();
-    dump[start..].split_whitespace().next()
+/// Formats `versionName (versionCode)` from `dumpsys package` output.
+pub fn parse_build(dump: &str) -> Option<String> {
+    let field = |key: &str| {
+        let start = dump.find(key)? + key.len();
+        dump[start..].split_whitespace().next()
+    };
+    Some(format!(
+        "{} ({})",
+        field("versionName=")?,
+        field("versionCode=")?
+    ))
 }
 
 /// Detects `am` failures, which may still exit zero on older shells.
@@ -629,10 +637,11 @@ mod tests {
     }
 
     #[test]
-    fn reads_version_name_from_dumpsys() {
+    fn reads_build_from_dumpsys() {
         let dump = "    versionCode=2564 minSdk=19 targetSdk=28\n    versionName=9.0.7\n";
-        assert_eq!(parse_version_name(dump), Some("9.0.7"));
-        assert_eq!(parse_version_name("Unable to find package"), None);
+        assert_eq!(parse_build(dump).as_deref(), Some("9.0.7 (2564)"));
+        assert_eq!(parse_build("    versionName=9.0.7\n"), None);
+        assert_eq!(parse_build("Unable to find package"), None);
     }
 
     #[test]
@@ -647,16 +656,5 @@ mod tests {
         assert!(!adb_connect_succeeded(
             "failed to connect to redroid:5555\n"
         ));
-    }
-
-    #[test]
-    fn package_digest_is_hex_sha256_of_file_contents() {
-        let path = std::env::temp_dir().join(format!("pkg_digest_{}", std::process::id()));
-        std::fs::write(&path, b"abc").expect("write");
-        assert_eq!(
-            file_sha256(&path).expect("digest"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        let _ = std::fs::remove_file(&path);
     }
 }
