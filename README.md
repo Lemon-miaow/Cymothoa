@@ -67,7 +67,7 @@ docker compose logs -f cymothoa
 - 反向 WebSocket 与 HTTP POST 上报在控制台「网络适配器」页添加，保存后立即生效。机器人框架与 Docker 在同一台主机上时，地址中的主机名写 `host.docker.internal`。
 - 端口只映射到 `127.0.0.1`。局域网访问时删除映射前的 `127.0.0.1:`，Docker 发布的端口不受 ufw / firewalld 限制。连接来源默认只放行本机与局域网，放宽时设置 `allowed_ips`。
 - 经同机反向代理访问时，连接来源均为代理本身，需在 `[webui]` 的 `trusted_proxies` 中登记代理。
-- 更新执行 `docker compose pull && docker compose up -d`。固定版本时将 `latest` 换成版本号，如 `0.1.1`。容器重建后首次启动会重新下载宿主安装包。
+- 更新执行 `docker compose pull && docker compose up -d`。固定版本时将 `latest` 换成版本号，如 `0.2.0`。容器重建后首次启动会重新下载宿主安装包。
 - 默认安装已验证版本的宿主。换用其他版本时设置环境变量 `HOST_PKG_URL` 与 `HOST_PKG_SHA256`。
 
 ## 手表版宿主（实验性）
@@ -83,26 +83,23 @@ docker compose logs -f cymothoa
    - 什么都不放：入口脚本启动时从同一页面的附件自动下载，同样的签名核对通过后才保存，之后不再重复下载；可用 `WATCH_APK_URL` 换成其他地址。
 
    已验证的版本是 9.0.7（versionCode 2564）。其他版本同样能安装，日志会给出未验证警告，部分功能可能不可用。
-3. v0.1.1 及更早的镜像不含手表支持。新版发布前，先按「开发」一节的工具链构建同名本地镜像，compose 会直接使用它：
+3. 拉取镜像并启动。手表支持从 v0.2.0 起包含在镜像里，先 `pull` 可避免沿用本机旧的 `latest`；本地构建 redroid 镜像需要 Docker Engine 25 或更新版本：
 
    ```sh
-   cargo xtask dist --arch x86_64
-   docker build -f deploy/docker/Dockerfile -t ghcr.io/lemon-miaow/cymothoa:latest .
-   ```
-
-4. 启动并取控制台密码与访问令牌：
-
-   ```sh
+   docker compose -f compose.watch.yaml pull cymothoa
    docker compose -f compose.watch.yaml up -d --build
-   docker compose -f compose.watch.yaml logs cymothoa | grep generated
+   docker compose -f compose.watch.yaml logs -f cymothoa
    ```
 
-5. 打开 <http://127.0.0.1:3000> 登录控制台。全新安装的客户端会先停在隐私政策页：在「宿主屏幕」切换到接管，点「同意」，再到「会话登录」页刷新二维码扫码。
-6. 机器人框架的连接方式与桌面版相同：`http://127.0.0.1:5700` 或 `ws://127.0.0.1:6700`，并填写访问令牌。
+   需要自动下载安装包时，协议端等下载完成才启动。日志输出 `generated console password`（控制台密码）与 `generated onebot access token`（访问令牌）后进行下一步。
+4. 打开 <http://127.0.0.1:3000> 登录控制台。全新安装的客户端会先停在隐私政策页：在「宿主屏幕」切换到接管，点「同意」，再到「会话登录」页刷新二维码扫码。
+5. 机器人框架的连接方式与桌面版相同：`http://127.0.0.1:5700` 或 `ws://127.0.0.1:6700`，并填写访问令牌。
+
+手表版的 compose 命令都要带 `-f compose.watch.yaml`，更新执行 `docker compose -f compose.watch.yaml pull cymothoa && docker compose -f compose.watch.yaml up -d --build`。「配置与更新」里不带 `-f` 的命令读取桌面版 `compose.yaml`，会把手表版容器重建成桌面版。
 
 redroid 镜像在本地构建，构建时按固定提交下载 libndk_translation 并校验 SHA-256。容器内的 adb 端口只在 compose 内部网络开放，不要映射到主机。
 
-启用 SELinux 的主机上，redroid 的 init 要设置 Android 安全上下文并注册 binder 管理者，特权容器所在的 `spc_t` 域默认没有这些权限。实测（Fedora + Podman）需要加载本地策略模块 `(typepermissive spc_t)`，它会放宽主机上所有特权容器，按自身安全要求权衡。
+启用 SELinux 的主机上，redroid 的 init 要设置 Android 安全上下文并注册 binder 管理者，特权容器所在的 `spc_t` 域默认没有这些权限。实测（Fedora + Podman）需要加载本地策略模块 `(typepermissive spc_t)`，它会放宽主机上所有特权容器，按自身安全要求权衡。cymothoa 服务的 `./data`、`./home` 挂载同样要加 `:Z`。
 
 状态：扫码前的整条链路已实测；登录后的消息收发与群管理尚待真实账号验证，暂不支持发送图片等媒体。
 
