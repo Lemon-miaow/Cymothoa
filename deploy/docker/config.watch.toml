@@ -1,4 +1,4 @@
-# Watch-host container defaults. Place the verified client package at watch.apk_path before first start.
+# Watch-host container defaults. The entrypoint downloads the pinned client package to this apk_path when it is missing.
 data_dir = "/var/lib/cymothoa"
 
 [host]

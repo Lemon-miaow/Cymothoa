@@ -45,6 +45,21 @@ install_desktop_host() {
   trap - EXIT
 }
 
+fetch_watch_package() {
+  local apk="${1:-/var/lib/cymothoa/qqlite-9.0.7.apk}"
+  [ -f "$apk" ] && return 0
+  : "${WATCH_APK_URL:=https://bbs.hiwear.net/resources/2594/version/2852/download}"
+  tmp_apk="$(mktemp "${apk%/*}/.client.XXXXXX")"
+  trap 'rm -f "$tmp_apk"' EXIT
+  if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 6 "$WATCH_APK_URL" -o "$tmp_apk"; then
+    echo "could not download the watch client from ${WATCH_APK_URL}; place it at data/${apk##*/} or set WATCH_APK_URL" >&2
+    exit 1
+  fi
+  echo "0ca7700d747d4946a0121f3d73ab21bb5a4ae06bbf31f7b15e8017c2d7b16c84  ${tmp_apk}" | sha256sum -c -
+  mv "$tmp_apk" "$apk"
+  trap - EXIT
+}
+
 start_display() {
   export XAUTHORITY="${HOME:?HOME must be set}/.Xauthority"
   xauth -q -f "$XAUTHORITY" add :99 . "$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')"
@@ -64,6 +79,9 @@ if [ "$(id -u)" -eq 0 ]; then
     install_desktop_host
   fi
   mkdir -p /var/lib/cymothoa /srv/share
+  if [ "$host_kind" = watch ]; then
+    fetch_watch_package
+  fi
   if [ ! -f /var/lib/cymothoa/config.toml ]; then
     install -m 600 "$config_template" /var/lib/cymothoa/config.toml
   fi

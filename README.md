@@ -77,7 +77,7 @@ docker compose logs -f cymothoa
 [`compose.watch.yaml`](compose.watch.yaml) 启动两个容器：`redroid` 运行安卓 11 与手表版客户端，`cymothoa` 是协议端（与桌面版同一镜像，`CYMOTHOA_HOST=watch`）。已在 x86_64 Linux 上实测；arm64 主机的 CPU 需支持 32 位用户态，尚未实测。在仓库根目录执行以下步骤，`data/`、`home/`、`android/` 会建在这里：
 
 1. 加载 binder：`sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"`。
-2. 自备客户端安装包（SHA-256 `0ca7700d747d4946a0121f3d73ab21bb5a4ae06bbf31f7b15e8017c2d7b16c84`），放到 `data/qqlite-9.0.7.apk`。首次启动时校验后安装，摘要不符会拒绝。
+2. 客户端安装包（SHA-256 `0ca7700d747d4946a0121f3d73ab21bb5a4ae06bbf31f7b15e8017c2d7b16c84`）在 `data/qqlite-9.0.7.apk` 缺失时由入口脚本自动下载。腾讯官方渠道已不提供这个版本，默认来源是第三方手表论坛 HiWear 上与官方签名包逐字节一致的附件，下载后按上述摘要校验，不符即拒绝启动。来源失效时可以把安装包自行放到该路径，或用 `WATCH_APK_URL` 指定其他地址。
 3. v0.1.1 及更早的镜像不含手表支持。新版发布前，先按「开发」一节的工具链构建同名本地镜像，compose 会直接使用它：
 
    ```sh
