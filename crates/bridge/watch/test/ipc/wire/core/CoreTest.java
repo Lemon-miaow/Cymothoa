@@ -21,6 +21,7 @@ public final class CoreTest {
         suite("marshal", MarshalTest::run);
         suite("frames", FrameTest::run);
         suite("host call", HostCallTest::run);
+        suite("qr login", QrLoginTest::run);
         System.out.println(passed + " checks passed, " + failed + " failed");
         if (failed > 0) {
             System.exit(1);

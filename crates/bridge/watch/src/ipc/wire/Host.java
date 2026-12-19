@@ -8,6 +8,8 @@ final class Host {
     private static final String KERNEL_SERVICE = "com.tencent.qqnt.kernel.api.IKernelService";
     private static final String WT_LOGIN_SERVICE = "com.tencent.qqnt.account.wtlogin.api.IWtLoginService";
     private static final String NET_CONN_INFO = "com.tencent.mobileqq.msf.core.NetConnInfoCenter";
+    private static final String PRIVACY_POLICY = "com.tencent.mobileqq.app.PrivacyPolicyHelper";
+    private static final String AUTO_LOGIN = "mqq.app.AutoLoginUtil";
 
     private final ClassLoader loader;
 
@@ -59,13 +61,22 @@ final class Host {
             throw new IllegalStateException("app runtime not ready");
         }
         Object app = application();
-        // The app keeps MSF offline until its privacy screen is accepted, so a fetch would vanish silently.
-        if (!Boolean.TRUE.equals(Reflect.call(app, "isUserAllow"))) {
-            throw new HostException("privacy policy not accepted on host screen");
-        }
-        Object wtLogin = runtimeService(runtime, WT_LOGIN_SERVICE);
+        acceptPrivacyPolicy(app);
         Object appId = Reflect.call(app, "getAppId");
-        return (Integer) Reflect.call(wtLogin, "fetchCodeSigVerifyLogin", appId, null);
+        return (Integer) Reflect.call(wtLogin(runtime), "fetchCodeSigVerifyLogin", appId, null);
+    }
+
+    void queryQr(Object runtime) throws Exception {
+        Reflect.call(wtLogin(runtime), "queryCodeResult", (Object) null);
+    }
+
+    void loginWithQr(Object runtime, String account) throws Exception {
+        Object appId = Reflect.call(application(), "getAppId");
+        Reflect.call(wtLogin(runtime), "getStWithQrSig", account, appId, null);
+    }
+
+    void keepAutoLogin(String uin) throws Exception {
+        Reflect.callStatic(type(AUTO_LOGIN), "setAutoLogin", uin, Boolean.TRUE);
     }
 
     long serverTimeMillis() throws Exception {
@@ -74,6 +85,25 @@ final class Host {
 
     private Object application() throws Exception {
         return type(MOBILE_QQ).getField("sMobileQQ").get(null);
+    }
+
+    // MSF stays offline until this is accepted, and the console's refresh request stands in for the app's consent screen.
+    private void acceptPrivacyPolicy(Object app) throws Exception {
+        if (userAllowed(app)) {
+            return;
+        }
+        Reflect.callStatic(type(PRIVACY_POLICY), "b", "1");
+        if (!userAllowed(app)) {
+            throw new HostException("privacy policy consent did not take effect");
+        }
+    }
+
+    private static boolean userAllowed(Object app) throws Exception {
+        return Boolean.TRUE.equals(Reflect.call(app, "isUserAllow"));
+    }
+
+    private Object wtLogin(Object runtime) throws Exception {
+        return runtimeService(runtime, WT_LOGIN_SERVICE);
     }
 
     private Object runtimeService(Object runtime, String iface) throws Exception {

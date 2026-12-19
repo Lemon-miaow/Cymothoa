@@ -158,6 +158,7 @@ pub fn render_login(
 ) -> Markup {
     let status = session_badge(session_phase(login.connected, login.session_ready));
     let qr_svg = login.qr_url.as_deref().and_then(render_qr_svg);
+    let has_qr = qr_svg.is_some() || login.qr_png.is_some();
     let qr_card = card_with_action(
         "扫码登录",
         badge(&status),
@@ -183,8 +184,17 @@ pub fn render_login(
                 @if let Some(url) = &login.qr_url {
                     p class="qr-url muted" { code { (url) } }
                 }
-                button type="button" onclick="document.getElementById('refresh-qr-dialog').showModal()" {
-                    "重新获取二维码"
+                @if has_qr {
+                    button type="button" onclick="document.getElementById('refresh-qr-dialog').showModal()" {
+                        "重新获取二维码"
+                    }
+                } @else {
+                    form method="post" action="/login/refresh-qr" {
+                        button type="submit" { "获取二维码" }
+                    }
+                }
+                @if host == HostKind::Watch {
+                    p class="muted" { "获取二维码即表示同意手表 QQ 的隐私政策。" }
                 }
             }
         },
@@ -245,11 +255,7 @@ fn render_quick_login_card(accounts: &[LoginAccount]) -> Markup {
 fn qr_empty_hint(host: HostKind) -> Markup {
     match host {
         HostKind::Desktop => html! { "暂无可用二维码，会话已登录或等待拉取。" },
-        HostKind::Watch => html! {
-            "暂无可用二维码。手表 QQ 首次启动停在隐私政策页时无法取码，请在"
-            a href="/screen" { "宿主屏幕" }
-            "切到接管并点「同意」，再重新获取。"
-        },
+        HostKind::Watch => html! { "暂无可用二维码，会话已登录或尚未获取。" },
     }
 }
 

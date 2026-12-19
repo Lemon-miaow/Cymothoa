@@ -8,12 +8,15 @@ import com.tencent.qqnt.account.wtlogin.QrWtLoginExtObserver;
 final class QrObserver extends QrWtLoginExtObserver {
     private static final int TYPE_IMAGE = 1;
     private static final int TYPE_STATUS = 2;
+    private static final int TYPE_SIGNED = 3;
     private static final int RET_OK = 0;
 
     interface Listener {
-        void onQrImage(byte[] png);
+        void onQrImage(byte[] png, long expireSec, long querySec);
 
-        void onQrStatus(int ret);
+        void onQrStatus(int ret, String account);
+
+        void onQrSigned(int ret);
     }
 
     private final Listener listener;
@@ -31,9 +34,11 @@ final class QrObserver extends QrWtLoginExtObserver {
             int ret = data.getInt("ret", -1);
             byte[] png = data.getByteArray("picBuf");
             if (type == TYPE_IMAGE && ret == RET_OK && png != null) {
-                listener.onQrImage(png);
+                listener.onQrImage(png, data.getLong("expireTime"), data.getLong("queryTime"));
             } else if (type == TYPE_STATUS) {
-                listener.onQrStatus(ret);
+                listener.onQrStatus(ret, data.getString("account"));
+            } else if (type == TYPE_SIGNED) {
+                listener.onQrSigned(ret);
             }
         } catch (Throwable ignored) {
         }

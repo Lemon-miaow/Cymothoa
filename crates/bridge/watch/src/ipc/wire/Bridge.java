@@ -3,6 +3,7 @@ package ipc.wire;
 import ipc.wire.core.Frames;
 import ipc.wire.core.LoginState;
 import ipc.wire.core.Marshal;
+import ipc.wire.core.QrLogin;
 import ipc.wire.core.Reflect;
 import ipc.wire.core.SendWatch;
 import ipc.wire.core.Trees;
@@ -25,6 +26,7 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
     private static final int RPC_WORKERS = 32;
     private static final long RPC_IDLE_SECONDS = 30;
     private static final int QR_SCANNED = 53;
+    private static final int AUTO_QR_REFRESHES = 3;
 
     final Host host;
     final LoginState state = new LoginState();
@@ -38,6 +40,7 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
     private final ThreadPoolExecutor workers = new ThreadPoolExecutor(0, RPC_WORKERS, RPC_IDLE_SECONDS, TimeUnit.SECONDS,
             new SynchronousQueue<Runnable>(), Daemons.factory("ipc-wire-rpc"));
     private final QrObserver qrObserver = new QrObserver(this);
+    private final QrLogin qr = new QrLogin();
     private final KernelListeners listeners;
     private final Rpc rpc;
 
@@ -96,8 +99,9 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
     }
 
     @Override
-    public void onQrImage(byte[] png) {
+    public void onQrImage(byte[] png, long expireSec, long querySec) {
         post(() -> {
+            qr.image(now(), expireSec, querySec);
             String encoded = Base64.getEncoder().encodeToString(png);
             if (state.qrImage(encoded)) {
                 emit(LoginState.qrImageLine(encoded));
@@ -106,15 +110,24 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
     }
 
     @Override
-    public void onQrStatus(int ret) {
-        if (ret != QR_SCANNED) {
-            return;
-        }
+    public void onQrStatus(int ret, String account) {
         post(() -> {
-            if (state.markScanned()) {
+            qr.status(now(), ret, account);
+            if (ret == QR_SCANNED && state.markScanned()) {
                 emit(Frames.event("qr_scanned"));
             }
         });
+    }
+
+    @Override
+    public void onQrSigned(int ret) {
+        post(() -> qr.signed(now(), ret));
+    }
+
+    int refreshQr() throws Exception {
+        int result = host.refreshQr();
+        post(() -> qr.grant(AUTO_QR_REFRESHES));
+        return result;
     }
 
     void onKicked(String tips) {
@@ -181,7 +194,27 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
             watchRuntime(runtime);
             pollLogin(runtime);
             pollSession(runtime);
+            pollQr(runtime);
         } catch (Throwable ignored) {
+        }
+    }
+
+    private void pollQr(Object runtime) throws Exception {
+        if (state.loggedIn()) {
+            return;
+        }
+        switch (qr.tick(now())) {
+            case QUERY:
+                host.queryQr(runtime);
+                break;
+            case CONFIRM:
+                host.loginWithQr(runtime, qr.account());
+                break;
+            case REFRESH:
+                host.refreshQr();
+                break;
+            default:
+                break;
         }
     }
 
@@ -213,6 +246,10 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
         }
         if (state.login(uin, uid)) {
             emit(LoginState.loginLine(uin, uid));
+            // Only the app's login screen marks the account for auto-login, so a bridge-finished login does it here.
+            if (qr.loggedIn()) {
+                host.keepAutoLogin(uin);
+            }
         }
     }
 
@@ -304,5 +341,9 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
 
     private static boolean isBlank(String s) {
         return s == null || s.trim().isEmpty();
+    }
+
+    private static long now() {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
     }
 }

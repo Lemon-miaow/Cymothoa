@@ -772,20 +772,25 @@ mod tests {
             watch_html
                 .contains("<div class=\"qr-box\"><img src=\"data:image/png;base64,iVBORw0KGgo=\"")
         );
-        assert!(!watch_html.contains("隐私政策页"));
+        assert!(watch_html.contains("refresh-qr-dialog').showModal()"));
+        assert!(!watch_html.contains("<button type=\"submit\">获取二维码</button>"));
     }
 
     #[test]
-    fn login_page_shows_refresh_error_and_watch_privacy_hint() {
+    fn login_page_fetches_in_one_click_and_states_watch_consent() {
+        let one_click = "<form method=\"post\" action=\"/login/refresh-qr\"><button type=\"submit\">获取二维码</button></form>";
         let empty = LoginStateView::default();
         let watch =
             pages::render_login(&empty, &[], HostKind::Watch, Some("<b>x</b>")).into_string();
         assert!(watch.contains("刷新失败：<code>&lt;b&gt;x&lt;/b&gt;</code>"));
-        assert!(watch.contains("隐私政策页"));
+        assert!(watch.contains(one_click));
+        assert!(watch.contains("获取二维码即表示同意手表 QQ 的隐私政策。"));
+        assert!(!watch.contains("切到接管"));
 
         let desktop = pages::render_login(&empty, &[], HostKind::Desktop, None).into_string();
         assert!(!desktop.contains("刷新失败"));
-        assert!(!desktop.contains("隐私政策页"));
+        assert!(desktop.contains(one_click));
+        assert!(!desktop.contains("隐私政策"));
     }
 
     #[tokio::test]
@@ -805,7 +810,7 @@ mod tests {
                 id: 1,
                 reply: ControlReply::Err {
                     code: ErrorCode::BridgeFailed,
-                    message: "bridge RPC failed: privacy policy not accepted".into(),
+                    message: "bridge RPC failed: privacy policy consent did not take effect".into(),
                 },
             };
             let mut line = serde_json::to_string(&reply).expect("json");
@@ -835,7 +840,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert_eq!(
             resp.headers()["location"],
-            "/login?err=bridge%20RPC%20failed%3A%20privacy%20policy%20not%20accepted"
+            "/login?err=bridge%20RPC%20failed%3A%20privacy%20policy%20consent%20did%20not%20take%20effect"
         );
     }
 

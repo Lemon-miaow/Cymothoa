@@ -92,7 +92,7 @@ docker compose logs -f cymothoa
    ```
 
    需要自动下载安装包时，协议端等下载完成才启动。日志输出 `generated console password`（控制台密码）与 `generated onebot access token`（访问令牌）后进行下一步。
-4. 打开 <http://127.0.0.1:3000> 登录控制台。全新安装的客户端会先停在隐私政策页：在「宿主屏幕」切换到接管，点「同意」，再到「会话登录」页刷新二维码扫码。
+4. 打开 <http://127.0.0.1:3000> 登录控制台，在「会话登录」页点「获取二维码」，用手机 QQ 扫码确认即可登录。点击获取即表示同意手表 QQ 的隐私政策，协议端会代为完成客户端里的同意步骤；二维码过期后会自动换新，最多连续 3 次。
 5. 机器人框架的连接方式与桌面版相同：`http://127.0.0.1:5700` 或 `ws://127.0.0.1:6700`，并填写访问令牌。
 
 手表版的 compose 命令都要带 `-f compose.watch.yaml`，更新执行 `docker compose -f compose.watch.yaml pull cymothoa && docker compose -f compose.watch.yaml up -d --build`。「配置与更新」里不带 `-f` 的命令读取桌面版 `compose.yaml`，会把手表版容器重建成桌面版。
@@ -101,7 +101,7 @@ redroid 镜像在本地构建，构建时按固定提交下载 libndk_translatio
 
 启用 SELinux 的主机上，redroid 的 init 要设置 Android 安全上下文并注册 binder 管理者，特权容器所在的 `spc_t` 域默认没有这些权限。实测（Fedora + Podman）需要加载本地策略模块 `(typepermissive spc_t)`，它会放宽主机上所有特权容器，按自身安全要求权衡。cymothoa 服务的 `./data`、`./home` 挂载同样要加 `:Z`。
 
-状态：扫码前的整条链路已实测；登录后的消息收发与群管理尚待真实账号验证，暂不支持发送图片等媒体。
+状态：扫码前的整条链路已实测；扫码确认后的登录、登录后的消息收发与群管理尚待真实账号验证，暂不支持发送图片等媒体。
 
 ## 其他部署方式
 

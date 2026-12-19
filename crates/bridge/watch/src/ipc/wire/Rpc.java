@@ -26,7 +26,7 @@ final class Rpc {
         switch (method) {
             case "get_login_state": return bridge.state.snapshot();
             case "get_login_list": return Collections.singletonMap("LocalLoginInfoList", Collections.emptyList());
-            case "refresh_qr": return Collections.singletonMap("result", bridge.host.refreshQr());
+            case "refresh_qr": return Collections.singletonMap("result", bridge.refreshQr());
             case "quick_login": throw new HostException("quick login unsupported on watch host");
             case "send_msg": return messages.sendMsg(call);
             case "recall_msg": return recallMsg(call);
