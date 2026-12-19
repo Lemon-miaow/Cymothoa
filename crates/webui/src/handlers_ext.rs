@@ -155,6 +155,10 @@ pub async fn delete_adapter_handler(
 }
 
 fn redirect_network_err(err: &str) -> Response {
+    redirect_with_err("/network", err)
+}
+
+pub(crate) fn redirect_with_err(path: &str, err: &str) -> Response {
     let encoded: String = err
         .bytes()
         .map(|b| match b {
@@ -162,7 +166,7 @@ fn redirect_network_err(err: &str) -> Response {
             _ => format!("%{b:02X}"),
         })
         .collect();
-    Redirect::to(&format!("/network?err={encoded}")).into_response()
+    Redirect::to(&format!("{path}?err={encoded}")).into_response()
 }
 
 #[derive(Deserialize)]

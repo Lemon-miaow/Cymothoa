@@ -27,8 +27,8 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use control::{
-    ControlClient, ControlCommand, ControlData, CymothoaConfig, LogRing, MessageOrder, OutSegment,
-    OutboxConfig, WebUiConfig, is_source_allowed,
+    ControlClient, ControlCommand, ControlData, ControlError, CymothoaConfig, LogRing,
+    MessageOrder, OutSegment, OutboxConfig, WebUiConfig, is_source_allowed,
 };
 use serde::Deserialize;
 
@@ -332,7 +332,15 @@ async fn overview_handler(State(state): State<WebUiState>) -> impl IntoResponse 
     pages::render_overview(&status, &login)
 }
 
-async fn login_handler(State(state): State<WebUiState>) -> impl IntoResponse {
+#[derive(Deserialize, Default)]
+struct LoginQuery {
+    err: Option<String>,
+}
+
+async fn login_handler(
+    State(state): State<WebUiState>,
+    Query(q): Query<LoginQuery>,
+) -> impl IntoResponse {
     let login = match state.client.request(ControlCommand::GetLoginState).await {
         Ok(ControlData::LoginState(s)) => s,
         _ => Default::default(),
@@ -341,12 +349,22 @@ async fn login_handler(State(state): State<WebUiState>) -> impl IntoResponse {
         Ok(ControlData::LoginList { accounts }) => accounts,
         _ => Vec::new(),
     };
-    pages::render_login(&login, &accounts)
+    pages::render_login(
+        &login,
+        &accounts,
+        state.full_config.host.kind,
+        q.err.as_deref(),
+    )
 }
 
-async fn refresh_qr_handler(State(state): State<WebUiState>) -> impl IntoResponse {
-    let _ = state.client.request(ControlCommand::RefreshQr).await;
-    Redirect::to("/login")
+async fn refresh_qr_handler(State(state): State<WebUiState>) -> Response {
+    match state.client.request(ControlCommand::RefreshQr).await {
+        Ok(_) => Redirect::to("/login").into_response(),
+        Err(ControlError::Remote { message, .. }) => {
+            handlers_ext::redirect_with_err("/login", &message)
+        }
+        Err(e) => handlers_ext::redirect_with_err("/login", &e.to_string()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -574,25 +592,30 @@ async fn forward_sse_events(
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
+    use std::path::Path;
 
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
-    use control::{ConversationId, LoginAccount, LoginStateView, MessageSegment, MessageView};
+    use control::{
+        ControlFrame, ControlReply, ConversationId, ErrorCode, HostKind, LoginAccount,
+        LoginStateView, MessageSegment, MessageView,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tower::ServiceExt;
 
     use super::*;
 
     fn test_app(password: &str) -> Router {
+        test_app_at(Path::new("/tmp/nonexistent_cym_ui.sock"), password)
+    }
+
+    fn test_app_at(sock: &Path, password: &str) -> Router {
         let mut full = CymothoaConfig::default();
         full.webui.password = password.into();
         full.webui.allowed_ips = vec!["127.0.0.1".into()];
         let logs = LogRing::new(16);
         logs.push("[host] booted");
-        let state = WebUiState::with_runtime(
-            ControlClient::new("/tmp/nonexistent_cym_ui.sock"),
-            Arc::new(full),
-            logs,
-        );
+        let state = WebUiState::with_runtime(ControlClient::new(sock), Arc::new(full), logs);
         build_router(state)
     }
 
@@ -732,7 +755,7 @@ mod tests {
             nickname: "Tester".into(),
             quick_login: true,
         };
-        let login_html = pages::render_login(&login, &[acc]).into_string();
+        let login_html = pages::render_login(&login, &[acc], HostKind::Desktop, None).into_string();
         assert!(login_html.contains("<svg"));
         assert!(login_html.contains("1000000002"));
     }
@@ -743,10 +766,76 @@ mod tests {
             qr_png: Some("iVBORw0KGgo=".into()),
             ..LoginStateView::default()
         };
-        let watch_html = pages::render_login(&watch_login, &[]).into_string();
+        let watch_html =
+            pages::render_login(&watch_login, &[], HostKind::Watch, None).into_string();
         assert!(
             watch_html
                 .contains("<div class=\"qr-box\"><img src=\"data:image/png;base64,iVBORw0KGgo=\"")
+        );
+        assert!(!watch_html.contains("隐私政策页"));
+    }
+
+    #[test]
+    fn login_page_shows_refresh_error_and_watch_privacy_hint() {
+        let empty = LoginStateView::default();
+        let watch =
+            pages::render_login(&empty, &[], HostKind::Watch, Some("<b>x</b>")).into_string();
+        assert!(watch.contains("刷新失败：<code>&lt;b&gt;x&lt;/b&gt;</code>"));
+        assert!(watch.contains("隐私政策页"));
+
+        let desktop = pages::render_login(&empty, &[], HostKind::Desktop, None).into_string();
+        assert!(!desktop.contains("刷新失败"));
+        assert!(!desktop.contains("隐私政策页"));
+    }
+
+    #[tokio::test]
+    async fn refresh_qr_failure_redirects_with_engine_reason() {
+        let sock = std::env::temp_dir().join(format!("cym_ui_refresh_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).expect("bind");
+        let engine = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (read, mut write) = stream.into_split();
+            let mut request = String::new();
+            BufReader::new(read)
+                .read_line(&mut request)
+                .await
+                .expect("read");
+            let reply = ControlFrame::Reply {
+                id: 1,
+                reply: ControlReply::Err {
+                    code: ErrorCode::BridgeFailed,
+                    message: "bridge RPC failed: privacy policy not accepted".into(),
+                },
+            };
+            let mut line = serde_json::to_string(&reply).expect("json");
+            line.push('\n');
+            write.write_all(line.as_bytes()).await.expect("write");
+            request
+        });
+
+        let mut req = HttpRequest::post("/login/refresh-qr")
+            .header("authorization", "Bearer secret")
+            .header("host", "127.0.0.1:3000")
+            .header("origin", "http://127.0.0.1:3000")
+            .body(Body::empty())
+            .expect("req");
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            1234,
+        )));
+        let resp = test_app_at(&sock, "secret")
+            .oneshot(req)
+            .await
+            .expect("resp");
+        let request = engine.await.expect("engine");
+        let _ = std::fs::remove_file(&sock);
+
+        assert!(request.contains("refresh_qr"));
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            resp.headers()["location"],
+            "/login?err=bridge%20RPC%20failed%3A%20privacy%20policy%20not%20accepted"
         );
     }
 

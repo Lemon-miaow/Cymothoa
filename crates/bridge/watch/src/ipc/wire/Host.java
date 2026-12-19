@@ -1,5 +1,6 @@
 package ipc.wire;
 
+import ipc.wire.core.HostException;
 import ipc.wire.core.Reflect;
 
 final class Host {
@@ -57,8 +58,13 @@ final class Host {
         if (runtime == null) {
             throw new IllegalStateException("app runtime not ready");
         }
+        Object app = application();
+        // The app keeps MSF offline until its privacy screen is accepted, so a fetch would vanish silently.
+        if (!Boolean.TRUE.equals(Reflect.call(app, "isUserAllow"))) {
+            throw new HostException("privacy policy not accepted on host screen");
+        }
         Object wtLogin = runtimeService(runtime, WT_LOGIN_SERVICE);
-        Object appId = Reflect.call(application(), "getAppId");
+        Object appId = Reflect.call(app, "getAppId");
         return (Integer) Reflect.call(wtLogin, "fetchCodeSigVerifyLogin", appId, null);
     }
 

@@ -1,6 +1,6 @@
 use control::{
-    AlertView, EngineStatusView, LoginAccount, LoginStateView, MessageSegment, MessageView,
-    OutboxConfig, OutboxView,
+    AlertView, EngineStatusView, HostKind, LoginAccount, LoginStateView, MessageSegment,
+    MessageView, OutboxConfig, OutboxView,
 };
 use maud::{Markup, PreEscaped, html};
 
@@ -150,7 +150,12 @@ fn account_initial(nickname: &str, uin: Option<u64>) -> String {
     )
 }
 
-pub fn render_login(login: &LoginStateView, accounts: &[LoginAccount]) -> Markup {
+pub fn render_login(
+    login: &LoginStateView,
+    accounts: &[LoginAccount],
+    host: HostKind,
+    refresh_err: Option<&str>,
+) -> Markup {
     let status = session_badge(session_phase(login.connected, login.session_ready));
     let qr_svg = login.qr_url.as_deref().and_then(render_qr_svg);
     let qr_card = card_with_action(
@@ -160,6 +165,9 @@ pub fn render_login(login: &LoginStateView, accounts: &[LoginAccount]) -> Markup
             @if let Some(tips) = &login.kicked_tips {
                 p class="alert-error" { "离线提示：" (tips) }
             }
+            @if let Some(err) = refresh_err {
+                p class="alert-error" { "刷新失败：" code { (err) } }
+            }
             div class="qr-stage" {
                 p class="muted" style="margin:0" { (format_account(login.uin, &login.nickname)) }
                 @if let Some(svg) = qr_svg {
@@ -167,7 +175,7 @@ pub fn render_login(login: &LoginStateView, accounts: &[LoginAccount]) -> Markup
                 } @else if let Some(png) = &login.qr_png {
                     div class="qr-box" { img src=(qr_png_data_uri(png)) alt="登录二维码"; }
                 } @else {
-                    div class="empty-state" style="width:100%;margin:14px 0" { "暂无可用二维码，会话已登录或等待拉取。" }
+                    div class="empty-state" style="width:100%;margin:14px 0" { (qr_empty_hint(host)) }
                 }
                 @if login.scanned {
                     p class="alert-ok" { "二维码已扫描，等待移动端确认。" }
@@ -232,6 +240,17 @@ fn render_quick_login_card(accounts: &[LoginAccount]) -> Markup {
             }
         },
     )
+}
+
+fn qr_empty_hint(host: HostKind) -> Markup {
+    match host {
+        HostKind::Desktop => html! { "暂无可用二维码，会话已登录或等待拉取。" },
+        HostKind::Watch => html! {
+            "暂无可用二维码。手表 QQ 首次启动停在隐私政策页时无法取码，请在"
+            a href="/screen" { "宿主屏幕" }
+            "切到接管并点「同意」，再重新获取。"
+        },
+    }
 }
 
 fn refresh_qr_modal() -> Markup {
