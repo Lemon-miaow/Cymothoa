@@ -55,6 +55,15 @@ public final class Reflect {
         return f.get(target);
     }
 
+    public static void setField(Object target, String name, Object value) throws Exception {
+        if (target == null) {
+            throw new HostException("host field unavailable: " + name);
+        }
+        Field f = target.getClass().getField(name);
+        f.setAccessible(true);
+        f.set(target, value);
+    }
+
     private static Method match(Class<?> type, String name, Object[] args) throws HostException {
         for (Method m : methods(type, name)) {
             if (accepts(m.getParameterTypes(), args)) {

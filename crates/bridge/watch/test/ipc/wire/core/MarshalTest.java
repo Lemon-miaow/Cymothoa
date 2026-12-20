@@ -38,6 +38,15 @@ final class MarshalTest {
         rejectsMalformedFields();
         guardsRecursion();
         namesCallbackArguments();
+        passesHostRecordsThrough();
+    }
+
+    private static void passesHostRecordsThrough() {
+        Member own = new Member();
+        own.uid = "u_self";
+        check(Marshal.fromTree(own, Member.class) == own, "a host record goes back as the same object");
+        Map<String, Object> ocr = CallbackShape.toTree("IWindowsOcrCallback", new Object[] {0, "", new ArrayList<>()});
+        equal(Arrays.asList("result", "errMsg", "ocrResult"), new ArrayList<>(ocr.keySet()), "ocr callback names");
     }
 
     private static void writesLongsAsStrings() {

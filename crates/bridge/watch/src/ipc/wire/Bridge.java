@@ -38,6 +38,7 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
     final PushWatch<Map<String, Object>> groupDetails = new PushWatch<>();
     final PushWatch<Map<String, Object>> groupNotifies = new PushWatch<>();
     final PushWatch<Map<String, Object>> fileLists = new PushWatch<>();
+    final PushWatch<Map<String, Object>> bulletinLists = new PushWatch<>();
     final PushWatch<List<Object>> devices = new PushWatch<>();
 
     private final String generation;

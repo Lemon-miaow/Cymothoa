@@ -103,7 +103,7 @@ redroid 镜像在本地构建，构建时按固定提交下载 libndk_translatio
 
 状态：扫码前的整条链路已实测；扫码确认后的登录、登录后的消息收发与群管理尚待真实账号验证。图片、语音、视频与文件的收发经桥连接分块中转（宿主侧暂存在应用缓存目录，超过一小时的暂存在下次上传时清理），同样待真实账号验证。
 
-手表内核缺少网页登录凭据（pskey）和部分接口，以下动作在手表版返回 `retcode 1501`（HTTP 501），错误信息写明原因：`get_cookies`、`get_csrf_token`、`get_credentials`、`_get_group_notice`、`_send_group_notice`、`_del_group_notice`、`get_essence_msg_list`、`get_group_honor_info`、`send_like`、`send_poke`（含 `group_poke`、`friend_poke`）、`ocr_image`、`set_qq_profile` 和快捷登录。
+手表宿主没有点赞、戳一戳接口，也不能写资料里的公司和学校，以下动作在手表版返回 `retcode 1501`（HTTP 501），错误信息写明原因：`send_like`、`send_poke`（含 `group_poke`、`friend_poke`），以及带 `company` 或 `college` 的 `set_qq_profile`。其余动作与桌面版一致，pskey、群公告、精华、OCR、改资料与快捷登录走手表宿主的原生接口，详见 [`docs/onebot-matrix.md`](docs/onebot-matrix.md) 4.6 节。
 
 ## 其他部署方式
 

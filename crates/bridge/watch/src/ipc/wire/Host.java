@@ -4,6 +4,8 @@ import ipc.wire.core.HostException;
 import ipc.wire.core.Reflect;
 
 import java.io.File;
+import java.util.Collections;
+import java.util.List;
 
 final class Host {
     private static final String MOBILE_QQ = "mqq.app.MobileQQ";
@@ -13,6 +15,8 @@ final class Host {
     private static final String PRIVACY_POLICY = "com.tencent.mobileqq.app.PrivacyPolicyHelper";
     private static final String AUTO_LOGIN = "mqq.app.AutoLoginUtil";
     private static final String WRAPPER_UTIL = "com.tencent.qqnt.kernel.nativeinterface.QQNTWrapperUtil$CppProxy";
+    private static final String TICKET_SERVICE = "com.tencent.qqnt.account.login.api.ITicketRuntimeService";
+    static final String TICKET_PROMISE = "oicq.wlogin_sdk.request.WtTicketPromise";
 
     private final ClassLoader loader;
 
@@ -76,6 +80,20 @@ final class Host {
     void loginWithQr(Object runtime, String account) throws Exception {
         Object appId = Reflect.call(application(), "getAppId");
         Reflect.call(wtLogin(runtime), "getStWithQrSig", account, appId, null);
+    }
+
+    Object tickets(Object runtime) throws Exception {
+        return runtimeService(runtime, TICKET_SERVICE);
+    }
+
+    /** Accounts the app has signed in before, as the app's own login screen lists them; null until the first login. */
+    List<?> savedAccounts() throws Exception {
+        List<?> accounts = (List<?>) Reflect.call(application(), "getAllAccounts");
+        return accounts == null ? Collections.emptyList() : accounts;
+    }
+
+    void login(Object runtime, Object savedAccount) throws Exception {
+        Reflect.call(runtime, "login", savedAccount);
     }
 
     void keepAutoLogin(String uin) throws Exception {

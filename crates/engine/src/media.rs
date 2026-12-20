@@ -1199,7 +1199,7 @@ async fn download_via_bridge(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -1221,7 +1221,7 @@ mod tests {
         ))
     }
 
-    fn split_dirs(label: &str) -> (PathBuf, MediaConfig) {
+    pub(crate) fn split_dirs(label: &str) -> (PathBuf, MediaConfig) {
         let base = temp_path(label, "dir");
         fs::create_dir_all(base.join("cache")).expect("mkdir cache");
         fs::create_dir_all(base.join("upload")).expect("mkdir upload");
@@ -1496,7 +1496,7 @@ mod tests {
         let _ = fs::remove_dir_all(&stage);
     }
 
-    type RemoteFiles = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+    pub(crate) type RemoteFiles = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
     const REMOTE_READ_CAP: usize = 100;
 
@@ -1522,7 +1522,10 @@ mod tests {
         (handle.with_remote_files(), server_task, (r, w))
     }
 
-    async fn remote_bridge(label: &str, files: RemoteFiles) -> (BridgeHandle, Vec<JoinHandle<()>>) {
+    pub(crate) async fn remote_bridge(
+        label: &str,
+        files: RemoteFiles,
+    ) -> (BridgeHandle, Vec<JoinHandle<()>>) {
         let (handle, server_task, (r, w)) = connect_fake_host(label).await;
         let host_task = tokio::spawn(serve_remote_files(r, w, files));
         (handle, vec![server_task, host_task])
@@ -1602,8 +1605,25 @@ mod tests {
                     data: json!({ "filePath": "/device/qq/77.bin" }),
                 }
             }
+            RpcCall::ServiceCall { args, .. } => remote_service(&files, args),
             other => RpcReply::Err {
                 message: format!("unexpected {other:?}"),
+            },
+        }
+    }
+
+    // The host can only open paths it holds, so an engine-side path in the arguments fails the call.
+    fn remote_service(files: &HashMap<String, Vec<u8>>, args: Vec<Value>) -> RpcReply {
+        let foreign = args
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|a| a.starts_with('/') && !files.contains_key(*a));
+        match foreign {
+            Some(path) => RpcReply::Err {
+                message: format!("host cannot open {path}"),
+            },
+            None => RpcReply::Ok {
+                data: json!({ "args": args }),
             },
         }
     }

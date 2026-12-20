@@ -39,6 +39,7 @@ final class KernelEvents extends ProxyHandler {
             case "onMemberInfoChange": memberChange(args); break;
             case "onGroupDetailInfoChange": groupDetail(args[0]); break;
             case "onGroupEssenceListChange": bridge.emitRaw("group_essence_change", field("groupCode", args[0])); break;
+            case "onGetGroupBulletinListResult": bulletinList(args); break;
             case "onBuddyReqChange": bridge.emitRaw("buddy_req", args[0]); break;
             default: break;
         }
@@ -128,6 +129,14 @@ final class KernelEvents extends ProxyHandler {
         Map<String, Object> tree = Trees.object(Marshal.toTree(detail));
         bridge.groupDetails.publish(tree);
         bridge.emitTree("group_detail_change", tree);
+    }
+
+    private void bulletinList(Object[] args) {
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("groupCode", args[0]);
+        raw.put("context", args[1] == null ? "" : args[1]);
+        raw.put("result", args[2]);
+        bridge.bulletinLists.publish(Trees.object(Marshal.toTree(raw)));
     }
 
     private void memberChange(Object[] args) {

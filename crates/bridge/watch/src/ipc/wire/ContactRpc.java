@@ -202,6 +202,13 @@ final class ContactRpc {
         }
     }
 
+    /** Returns the host's profile record itself, for calls that take it back. */
+    Object hostProfile(String uid) throws Exception {
+        Object infos = Reflect.call(services.get("profile"), "getCoreAndBaseInfo", NODE_STORE,
+                new ArrayList<>(Collections.singletonList(uid)));
+        return infos instanceof Map ? ((Map<?, ?>) infos).get(uid) : null;
+    }
+
     Map<String, Object> coreAndBaseInfo(List<String> uids) throws Exception {
         Object infos = Reflect.call(services.get("profile"), "getCoreAndBaseInfo", NODE_STORE, new ArrayList<>(uids));
         return Trees.object(Marshal.toTree(infos));

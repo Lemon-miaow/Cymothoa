@@ -245,6 +245,9 @@ public final class Marshal {
         if (Map.class.isAssignableFrom(type)) {
             return toHashMap(tree, String.class, Object.class, depth);
         }
+        if (type.isInstance(tree)) {
+            return tree;
+        }
         return record(tree, type, depth);
     }
 

@@ -230,7 +230,11 @@ async fn execute_ocr_image(
         Ok(s) => s,
         Err(e) => return err(ErrorCode::InvalidArgument, e.to_string()),
     };
-    svc_call(bridge, "helper", "ocrImage", vec![json!(staged.path)]).await
+    let path = match relay_staged_file(bridge, &staged).await {
+        Ok(path) => path,
+        Err(e) => return err(ErrorCode::BridgeFailed, e.to_string()),
+    };
+    svc_call(bridge, "helper", "ocrImage", vec![json!(path)]).await
 }
 
 pub async fn execute_account_action(
@@ -569,10 +573,13 @@ async fn execute_send_notice(
         },
         None => None,
     };
-    let img_arg = staged
-        .as_ref()
-        .map(|s| json!(s.path))
-        .unwrap_or(Value::Null);
+    let img_arg = match &staged {
+        Some(s) => match relay_staged_file(bridge, s).await {
+            Ok(path) => json!(path),
+            Err(e) => return err(ErrorCode::BridgeFailed, e.to_string()),
+        },
+        None => Value::Null,
+    };
     svc_ack(
         bridge,
         "helper",
@@ -962,11 +969,39 @@ fn err(code: ErrorCode, msg: impl Into<String>) -> ControlReply {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::media::tests::{RemoteFiles, remote_bridge, split_dirs};
 
     #[test]
     fn computes_standard_djb_bkn_csrf_token() {
         assert_eq!(compute_bkn(""), 5381);
         assert_eq!(compute_bkn("@123456789"), 2_080_594_018);
+    }
+
+    #[tokio::test]
+    async fn ocr_and_notice_images_reach_a_remote_host_as_relayed_copies() {
+        let files = RemoteFiles::default();
+        let (bridge, tasks) = remote_bridge("ext_relay", Arc::clone(&files)).await;
+        let (base, cfg) = split_dirs("ext_relay");
+        let local = cfg.upload_dir.as_ref().expect("upload dir").join("pic.png");
+        fs::write(&local, b"png bytes").expect("write");
+        let local = local.to_string_lossy().into_owned();
+
+        let ocr = execute_ocr_image(&bridge, &cfg, &local).await;
+        let ControlReply::Ok(ControlData::Json { value }) = ocr else {
+            panic!("ocr_image failed: {ocr:?}");
+        };
+        assert_eq!(value["args"][0], "/device/up/0.png");
+
+        let notice = execute_send_notice(&bridge, &cfg, 1, "hi".into(), Some(local)).await;
+        assert!(
+            matches!(notice, ControlReply::Ok(ControlData::Ack)),
+            "send_notice failed: {notice:?}"
+        );
+        assert_eq!(files.lock().expect("files").len(), 2);
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -29,6 +29,7 @@ public final class CallbackShape {
         NAMES.put("IRenameGroupFileCallback", third("renameGroupFileResult"));
         NAMES.put("ITransGroupFileCallback", third("transGroupFileResult"));
         NAMES.put("IGroupSpaceCallback", third("groupSpaceResult"));
+        NAMES.put("IWindowsOcrCallback", third("ocrResult"));
         NAMES.put("IBatchGroupFileCountCallback", new String[] {"result", "errMsg", "groupCodes", "groupFileCounts"});
     }
 

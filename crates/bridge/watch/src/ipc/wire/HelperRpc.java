@@ -5,6 +5,7 @@ import ipc.wire.core.HostCall;
 import ipc.wire.core.HostException;
 import ipc.wire.core.Marshal;
 import ipc.wire.core.PushWatch;
+import ipc.wire.core.Reflect;
 import ipc.wire.core.Trees;
 
 import java.util.ArrayList;
@@ -20,16 +21,18 @@ final class HelperRpc {
     private static final int NOTIFY_PAGE = 14;
     private static final int INFO_SOURCE_DATACARD = 2;
     private static final String ROOT_FOLDER = "/";
-    private static final String NEEDS_COOKIES = "web cookies (pskey), which the watch kernel cannot issue";
+    private static final int NOTICE_PAGE = 20;
 
     private final Bridge bridge;
     private final Services services;
     private final ContactRpc contacts;
+    private final Tickets tickets;
 
     HelperRpc(Bridge bridge, Services services, ContactRpc contacts) {
         this.bridge = bridge;
         this.services = services;
         this.contacts = contacts;
+        this.tickets = new Tickets(bridge);
     }
 
     Object helper(String fn, List<Object> args) throws Exception {
@@ -42,30 +45,104 @@ final class HelperRpc {
             case "getGroupFsInfo": return groupFsInfo(text(args, 0));
             case "getGroupFileList": return groupFileList(text(args, 0), Trees.object(arg(args, 1)));
             case "forwardSingle": return forwardSingle(args);
-            case "getPskey": throw HostException.unsupported("cookies and csrf tokens", NEEDS_COOKIES);
-            case "sendPoke": throw HostException.unsupported("poke", "the watch kernel has no nudge call");
-            case "getGroupBulletins":
-            case "publishGroupBulletin":
-            case "deleteGroupBulletin": throw HostException.unsupported("group notices", NEEDS_COOKIES);
-            case "ocrImage": throw HostException.unsupported("image OCR", "the watch kernel has no OCR call");
+            case "getPskey": return tickets.pskeys(Trees.list(arg(args, 0)));
+            case "getGroupBulletins": return groupBulletins(text(args, 0));
+            case "publishGroupBulletin": return publishBulletin(text(args, 0), text(args, 1), text(args, 2));
+            case "deleteGroupBulletin": return deleteBulletin(text(args, 0), text(args, 1));
+            case "ocrImage": return services.callTree("rich_media", "getScreenOCR", text(args, 0));
+            case "sendPoke":
+                throw HostException.unsupported("poke",
+                        "the watch kernel has no nudge call; only a raw OIDB 0xed3 packet could send one");
             default: throw new HostException("unimplemented helper: " + fn);
         }
     }
 
     /** Returns the substitute result for a host call the watch kernel lacks, or null to call the host as-is. */
-    Object substitute(String service, String fn) throws Exception {
+    Object substitute(String service, String fn, List<Object> args) throws Exception {
         switch (service + "." + fn) {
             case "msg.getOnLineDev": return onlineDevices();
-            case "group.fetchGroupEssenceListV2": throw HostException.unsupported("group essence list", NEEDS_COOKIES);
-            case "group.getGroupHonorList": throw HostException.unsupported("group honor list", NEEDS_COOKIES);
-            case "profile.modifySelfProfile":
-                throw HostException.unsupported("editing the account profile", "the watch app never edits it");
+            case "group.fetchGroupEssenceListV2": return essenceList(Trees.object(arg(args, 0)));
+            case "profile.modifySelfProfile": return editProfile(Trees.object(arg(args, 0)));
             default: break;
         }
         if ("profile_like".equals(service)) {
-            throw HostException.unsupported("profile likes", "the watch kernel has no like service");
+            throw HostException.unsupported("profile likes",
+                    "the watch kernel has no profile-like service; only a raw OIDB 0x7e5 packet could send one");
         }
         return null;
+    }
+
+    private Object groupBulletins(String groupCode) throws Exception {
+        String pskey = tickets.pskey(Tickets.DEFAULT_DOMAIN);
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("startIndex", -1);
+        req.put("num", NOTICE_PAGE);
+        req.put("needInstructionsForJoinGroup", 0);
+        req.put("needPublisherInfo", 1);
+        try (PushWatch<Map<String, Object>>.Subscription pushes = bridge.bulletinLists.subscribe()) {
+            failIfRejected(services.callArgs("group", "getGroupBulletinList", groupCode, pskey, "", req),
+                    "getGroupBulletinList");
+            return require(pushes.await(field("groupCode", groupCode), PUSH_WAIT_MS), "group notices");
+        }
+    }
+
+    private Object publishBulletin(String groupCode, String text, String imagePath) throws Exception {
+        String pskey = tickets.pskey(Tickets.DEFAULT_DOMAIN);
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("text", text);
+        req.put("oldFeedsId", "");
+        req.put("pinned", 0);
+        if (!imagePath.isEmpty()) {
+            Object[] uploaded = services.callArgs("group", "uploadGroupBulletinPic", groupCode, pskey, imagePath);
+            failIfRejected(uploaded, "uploadGroupBulletinPic");
+            req.put("picInfo", Marshal.toTree(uploaded.length > 2 ? uploaded[2] : null));
+        }
+        return services.callTree("group", "publishGroupBulletin", groupCode, pskey, req);
+    }
+
+    private Object deleteBulletin(String groupCode, String noticeId) throws Exception {
+        String pskey = tickets.pskey(Tickets.DEFAULT_DOMAIN);
+        return services.callTree("group", "deleteGroupBulletin", groupCode, pskey, noticeId);
+    }
+
+    private Object essenceList(Map<String, Object> req) throws Exception {
+        Object[] args = services.callArgs("group", "fetchGroupEssenceList", req, tickets.pskey(Tickets.DEFAULT_DOMAIN));
+        failIfRejected(args, "fetchGroupEssenceList");
+        return Marshal.toTree(args.length > 2 ? args[2] : null);
+    }
+
+    // OneBot sends an empty string for every field the caller left out, so empty means unchanged.
+    private Object editProfile(Map<String, Object> profile) throws Exception {
+        for (String field : new String[] {"company", "college"}) {
+            if (!Trees.string(profile, field).isEmpty()) {
+                throw HostException.unsupported("setting the profile " + field, "the watch kernel has no setter for it");
+            }
+        }
+        String email = Trees.string(profile, "email");
+        // Goes first: it writes back a cached copy of the whole record, which could undo the setters below.
+        if (!email.isEmpty()) {
+            setEmail(email);
+        }
+        String nick = Trees.string(profile, "nick");
+        if (!nick.isEmpty()) {
+            failIfRejected(services.callArgs("profile", "setNickName", nick), "setNickName");
+        }
+        String longNick = Trees.string(profile, "longNick");
+        if (!longNick.isEmpty()) {
+            failIfRejected(services.callArgs("profile", "setLongNick", longNick), "setLongNick");
+        }
+        return Collections.singletonMap("result", 0);
+    }
+
+    // modifySelfProfile writes the whole record, so the host's own copy goes back with only the address changed.
+    private void setEmail(String email) throws Exception {
+        String uid = bridge.state.uid();
+        Object own = uid == null ? null : contacts.hostProfile(uid);
+        if (own == null) {
+            throw new HostException("own profile not available from the host");
+        }
+        Reflect.setField(Reflect.field(own, "baseInfo"), "eMail", email);
+        failIfRejected(services.callArgs("profile", "modifySelfProfile", own), "modifySelfProfile");
     }
 
     private Object userDetail(String uid, String uin) throws Exception {

@@ -2,9 +2,13 @@ package ipc.wire;
 
 import ipc.wire.core.HostCall;
 import ipc.wire.core.HostException;
+import ipc.wire.core.Reflect;
 import ipc.wire.core.Trees;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /** Routes RpcCall bodies by method name; names and result shapes follow the desktop bridge. */
@@ -29,9 +33,9 @@ final class Rpc {
         String method = Trees.string(call, "method");
         switch (method) {
             case "get_login_state": return bridge.state.snapshot();
-            case "get_login_list": return Collections.singletonMap("LocalLoginInfoList", Collections.emptyList());
+            case "get_login_list": return loginList();
             case "refresh_qr": return Collections.singletonMap("result", bridge.refreshQr());
-            case "quick_login": throw HostException.unsupported("quick login", "the watch app signs in by QR code only");
+            case "quick_login": return quickLogin(Trees.string(call, "uin"));
             case "send_msg": return messages.sendMsg(call);
             case "recall_msg": return recallMsg(call);
             case "get_multi_msg": return multiMsg(call);
@@ -51,6 +55,44 @@ final class Rpc {
         }
     }
 
+    private Object loginList() throws Exception {
+        List<Object> accounts = new ArrayList<>();
+        for (Object saved : bridge.host.savedAccounts()) {
+            String uin = (String) Reflect.call(saved, "getUin");
+            if (uin == null || uin.isEmpty()) {
+                continue;
+            }
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("uin", uin);
+            entry.put("nickName", "");
+            entry.put("isQuickLogin", Boolean.TRUE.equals(Reflect.call(saved, "isLogined")));
+            accounts.add(entry);
+        }
+        return Collections.singletonMap("LocalLoginInfoList", accounts);
+    }
+
+    // Same path as the app's own "log in as" button, which it offers only while signed out and only for a live saved session.
+    private Object quickLogin(String uin) throws Exception {
+        Object runtime = bridge.host.runtime();
+        if (runtime == null) {
+            throw new HostException("app runtime not ready");
+        }
+        if (bridge.host.isLogin(runtime)) {
+            String current = bridge.host.account(runtime);
+            if (uin.equals(current)) {
+                return Collections.singletonMap("result", 0);
+            }
+            throw new HostException("already signed in as " + current + " on the watch; log out before switching accounts");
+        }
+        for (Object saved : bridge.host.savedAccounts()) {
+            if (uin.equals(Reflect.call(saved, "getUin")) && Boolean.TRUE.equals(Reflect.call(saved, "isLogined"))) {
+                bridge.host.login(runtime, saved);
+                return Collections.singletonMap("result", 0);
+            }
+        }
+        throw new HostException("no live saved session for " + uin + " on the watch; sign in by QR code");
+    }
+
     private Object recallMsg(Map<String, Object> call) throws Exception {
         Map<String, Object> peer = Services.contact(Trees.object(call, "peer"));
         return services.callTree("msg", "recallMsg", peer, Trees.list(call, "msg_ids"));
@@ -68,7 +110,7 @@ final class Rpc {
         if ("helper".equals(service)) {
             return helpers.helper(fn, Trees.list(call, "args"));
         }
-        Object substitute = helpers.substitute(service, fn);
+        Object substitute = helpers.substitute(service, fn, Trees.list(call, "args"));
         if (substitute != null) {
             return substitute;
         }

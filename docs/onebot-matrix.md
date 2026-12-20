@@ -109,15 +109,23 @@
 
 ### 4.6 手表版（`host.kind = "watch"`）额外拒绝的动作（`retcode = 1501`）
 
-手表宿主内核没有网页登录凭据（pskey）和下列接口，桥直接回 `unsupported`，错误信息写明原因。表中未列出的动作与桌面版一致。
+手表宿主没有下列能力，要实现只能自行拼装 OIDB 原始包，超出 4.5 的架构边界。桥直接回 `unsupported`，错误信息写明原因。表中未列出的动作与桌面版一致。
 
 | 动作 | 原因 |
 | :--- | :--- |
-| `get_cookies` / `get_csrf_token` / `get_credentials` | 内核无法签发 pskey |
-| `_get_group_notice` / `_send_group_notice` / `_del_group_notice` | 群公告接口依赖 pskey |
-| `get_essence_msg_list` / `get_group_honor_info` | 精华列表与群荣誉依赖 pskey |
-| `send_like` | 内核没有点赞服务 |
-| `send_poke` / `group_poke` / `friend_poke` | 内核没有戳一戳接口 |
-| `ocr_image` | 内核没有 OCR 接口 |
-| `set_qq_profile` | 手表应用从不修改资料，接口未经验证 |
-| 快捷登录（WebUI） | 手表应用只支持扫码登录 |
+| `send_like` | 内核没有点赞服务，只能发 OIDB 0x7e5 原始包 |
+| `send_poke` / `group_poke` / `friend_poke` | 内核没有戳一戳接口，只能发 OIDB 0xed3 原始包 |
+| 带 `company` 或 `college` 的 `set_qq_profile` | 宿主没有这两个字段的写接口，整个调用返回 1501，不做任何修改 |
+
+手表版走宿主原生接口、与桌面版实现方式不同的动作：
+
+| 动作 | 手表版实现 |
+| :--- | :--- |
+| `get_cookies` / `get_csrf_token` / `get_credentials` | `ITicketRuntimeService.getPskey` 换取 pskey，过期时等待宿主刷新，刷新失败时返回宿主给出的错误 |
+| `_get_group_notice` / `_send_group_notice` / `_del_group_notice` | 内核群公告接口带 pskey 调用，配图先中转到宿主再上传 |
+| `get_essence_msg_list` | `group.fetchGroupEssenceList`（手表内核没有 V2 版本） |
+| `ocr_image` | `rich_media.getScreenOCR`，图片先中转到宿主 |
+| `set_qq_profile` | 昵称 `setNickName`，签名 `setLongNick`，邮箱改写宿主资料记录后 `modifySelfProfile` |
+| 快捷登录（WebUI） | 列出手表应用保存过的账号，未登录时按应用自己的「以该账号登录」路径恢复仍有效的会话；已登录其他账号时先登出再切换 |
+
+以上手表版路径尚待真实账号验证。
