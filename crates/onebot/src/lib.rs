@@ -19,6 +19,7 @@ pub use event::{
 pub use manager::AdapterManager;
 pub use runtime::run_event_hub;
 pub use segment::{
-    parse_forward_nodes, parse_out_segments, render_raw_message, to_onebot_segments,
+    SegmentCtx, encode_forward_nodes, parse_forward_nodes, parse_out_segments, render_raw_message,
+    to_onebot_segments,
 };
 pub use server::{OneBotState, build_router, media_base_from_config};

@@ -1,16 +1,92 @@
-use control::{ForwardNode, MessageSegment, OutSegment};
+use control::{ForwardNode, ForwardNodeView, MessageSegment, MessageView, OutSegment};
 use serde_json::{Value, json};
 
+/// The stored message whose segments are being encoded.
+#[derive(Debug, Clone, Copy)]
+pub struct SegmentCtx<'a> {
+    pub onebot_id: i32,
+    pub native_msg_id: u64,
+    pub media_base: Option<&'a str>,
+}
+
+impl<'a> SegmentCtx<'a> {
+    pub fn of(msg: &MessageView, media_base: Option<&'a str>) -> Self {
+        Self {
+            onebot_id: msg.onebot_id,
+            native_msg_id: msg.native_msg_id,
+            media_base,
+        }
+    }
+}
+
 /// Converts internal message segments into OneBot v11 array-format segments.
-pub fn to_onebot_segments(
-    segments: &[MessageSegment],
-    native_msg_id: u64,
+pub fn to_onebot_segments(segments: &[MessageSegment], ctx: SegmentCtx<'_>) -> Vec<Value> {
+    let scope = Scope {
+        onebot_id: ctx.onebot_id,
+        record_msg_id: ctx.native_msg_id,
+        nested: false,
+        inline: true,
+        media_base: ctx.media_base,
+    };
+    encode_segments(segments, scope)
+}
+
+/// Encodes forward card nodes as message objects readable by go-cqhttp and NapCat style clients.
+pub fn encode_forward_nodes(
+    nodes: &[ForwardNodeView],
+    onebot_id: i32,
     media_base: Option<&str>,
 ) -> Vec<Value> {
+    nodes
+        .iter()
+        .map(|node| encode_forward_node(node, onebot_id, media_base))
+        .collect()
+}
+
+/// Encoding position: `nested` marks segments inside a card, `inline` whether cards carry their nodes.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    onebot_id: i32,
+    record_msg_id: u64,
+    nested: bool,
+    inline: bool,
+    media_base: Option<&'a str>,
+}
+
+// `message` nests cards inline while `content` keeps nested cards as ids, so payload grows linearly with depth.
+fn encode_forward_node(node: &ForwardNodeView, onebot_id: i32, media_base: Option<&str>) -> Value {
+    let scope = Scope {
+        onebot_id,
+        record_msg_id: node.native_msg_id,
+        nested: true,
+        inline: true,
+        media_base,
+    };
+    let user_id = node.sender_uin.unwrap_or(0);
+    json!({
+        "time": node.msg_time_ms / 1000,
+        "user_id": user_id,
+        "sender": { "user_id": user_id, "nickname": node.sender_name },
+        "message": encode_segments(&node.segments, scope),
+        "content": encode_segments(&node.segments, Scope { inline: false, ..scope }),
+        "raw_message": render_segments(&node.segments, onebot_id, true),
+    })
+}
+
+fn encode_segments(segments: &[MessageSegment], scope: Scope<'_>) -> Vec<Value> {
     segments
         .iter()
-        .filter_map(|seg| encode_onebot_seg(seg, native_msg_id, media_base))
+        .filter_map(|seg| encode_onebot_seg(seg, scope))
         .collect()
+}
+
+/// Forward ids are engine generated: `<onebot_id>` for a message's own card, `<onebot_id>_<record>` for nested ones.
+fn forward_id(onebot_id: i32, root_msg_id: u64, nested: bool) -> String {
+    if nested {
+        format!("{onebot_id}_{root_msg_id}")
+    } else {
+        onebot_id.to_string()
+    }
 }
 
 struct MediaRef<'a> {
@@ -18,7 +94,6 @@ struct MediaRef<'a> {
     native_msg_id: u64,
     element_id: &'a str,
     file_name: &'a str,
-    path: Option<&'a str>,
     media_base: Option<&'a str>,
     file: Option<FileMeta<'a>>,
 }
@@ -28,12 +103,8 @@ struct FileMeta<'a> {
     size: u64,
 }
 
-fn encode_onebot_seg(
-    seg: &MessageSegment,
-    native_msg_id: u64,
-    media_base: Option<&str>,
-) -> Option<Value> {
-    if let Some(m) = extract_media_ref(seg, native_msg_id, media_base) {
+fn encode_onebot_seg(seg: &MessageSegment, scope: Scope<'_>) -> Option<Value> {
+    if let Some(m) = extract_media_ref(seg, scope.record_msg_id, scope.media_base) {
         return Some(encode_media_seg(m));
     }
     match seg {
@@ -61,8 +132,16 @@ fn encode_onebot_seg(
             json!({ "type": "mface", "data": { "emoji_package_id": package_id, "emoji_id": emoji_id, "key": key, "summary": summary } }),
         ),
         MessageSegment::Json { data } => Some(json!({ "type": "json", "data": { "data": data } })),
-        MessageSegment::Forward { res_id, .. } => {
-            Some(json!({ "type": "forward", "data": { "id": res_id } }))
+        MessageSegment::Forward {
+            root_msg_id, nodes, ..
+        } => {
+            let id = forward_id(scope.onebot_id, *root_msg_id, scope.nested);
+            let mut data = json!({ "id": id });
+            if let (true, Some(nodes), Some(obj)) = (scope.inline, nodes, data.as_object_mut()) {
+                let content = encode_forward_nodes(nodes, scope.onebot_id, scope.media_base);
+                obj.insert("content".into(), json!(content));
+            }
+            Some(json!({ "type": "forward", "data": data }))
         }
         _ => None,
     }
@@ -73,17 +152,15 @@ fn extract_media_ref<'a>(
     native_msg_id: u64,
     media_base: Option<&'a str>,
 ) -> Option<MediaRef<'a>> {
-    let (kind, element_id, file_name, path, file) = match seg {
+    let (kind, element_id, file_name, file) = match seg {
         MessageSegment::Image {
             element_id,
             file_name,
-            path,
             ..
-        } => ("image", element_id, file_name, path, None),
+        } => ("image", element_id, file_name, None),
         MessageSegment::File {
             element_id,
             file_name,
-            path,
             size,
             file_id,
             ..
@@ -92,20 +169,18 @@ fn extract_media_ref<'a>(
                 file_id: file_id.as_deref(),
                 size: *size,
             };
-            ("file", element_id, file_name, path, Some(meta))
+            ("file", element_id, file_name, Some(meta))
         }
         MessageSegment::Record {
             element_id,
             file_name,
-            path,
             ..
-        } => ("record", element_id, file_name, path, None),
+        } => ("record", element_id, file_name, None),
         MessageSegment::Video {
             element_id,
             file_name,
-            path,
             ..
-        } => ("video", element_id, file_name, path, None),
+        } => ("video", element_id, file_name, None),
         _ => return None,
     };
     Some(MediaRef {
@@ -113,34 +188,22 @@ fn extract_media_ref<'a>(
         native_msg_id,
         element_id,
         file_name,
-        path: path.as_deref(),
         media_base,
         file,
     })
 }
 
 fn encode_media_seg(m: MediaRef<'_>) -> Value {
-    let media_url = m
-        .media_base
-        .filter(|_| m.native_msg_id > 0 && !m.element_id.is_empty())
-        .map(|base| {
-            format!(
-                "{}/media/{}/{}",
-                base.trim_end_matches('/'),
-                m.native_msg_id,
-                m.element_id
-            )
-        });
-    let file_field = if media_url.is_some() {
-        if m.file_name.is_empty() {
+    let addressable = m.native_msg_id > 0 && !m.element_id.is_empty();
+    let media_url = m.media_base.filter(|_| addressable).map(|base| {
+        format!(
+            "{}/media/{}/{}",
+            base.trim_end_matches('/'),
+            m.native_msg_id,
             m.element_id
-        } else {
-            m.file_name
-        }
-    } else {
-        m.path.unwrap_or(m.file_name)
-    };
-    let mut data = json!({ "file": file_field });
+        )
+    });
+    let mut data = json!({ "file": media_file_key(&m, addressable) });
     if let Some(obj) = data.as_object_mut() {
         if let Some(url) = media_url {
             obj.insert("url".into(), json!(url));
@@ -154,10 +217,29 @@ fn encode_media_seg(m: MediaRef<'_>) -> Value {
     json!({ "type": m.kind, "data": data })
 }
 
-/// Renders segments into a OneBot v11 CQ-code raw_message string.
-pub fn render_raw_message(segments: &[MessageSegment]) -> String {
+/// Sender-chosen names that could be read as a path or a `<msg>:<element>` key are replaced by that key.
+fn media_file_key(m: &MediaRef<'_>, addressable: bool) -> String {
+    let plain = !m.file_name.is_empty() && !m.file_name.contains(['/', '\\', ':']);
+    if plain || !addressable {
+        m.file_name.to_string()
+    } else {
+        format!("{}:{}", m.native_msg_id, m.element_id)
+    }
+}
+
+/// Renders a stored message's segments into a OneBot v11 CQ-code raw_message string.
+pub fn render_raw_message(segments: &[MessageSegment], onebot_id: i32) -> String {
+    render_segments(segments, onebot_id, false)
+}
+
+fn render_segments(segments: &[MessageSegment], onebot_id: i32, nested: bool) -> String {
     let mut out = String::new();
     for seg in segments {
+        if let Some(m) = extract_media_ref(seg, 0, None) {
+            let file = escape_cq_param(m.file_name);
+            out.push_str(&format!("[CQ:{},file={file}]", m.kind));
+            continue;
+        }
         match seg {
             MessageSegment::Text { text } => out.push_str(&escape_cq_text(text)),
             MessageSegment::At { all: true, .. } => out.push_str("[CQ:at,qq=all]"),
@@ -168,15 +250,6 @@ pub fn render_raw_message(segments: &[MessageSegment]) -> String {
                 onebot_id: Some(id),
                 ..
             } => out.push_str(&format!("[CQ:reply,id={id}]")),
-            MessageSegment::Image { file_name, .. } => {
-                out.push_str(&format!("[CQ:image,file={}]", escape_cq_param(file_name)));
-            }
-            MessageSegment::File { file_name, .. } => {
-                out.push_str(&format!("[CQ:file,file={}]", escape_cq_param(file_name)));
-            }
-            MessageSegment::Record { file_name, .. } => {
-                out.push_str(&format!("[CQ:record,file={}]", escape_cq_param(file_name)));
-            }
             MessageSegment::Face { id, .. } => out.push_str(&format!("[CQ:face,id={id}]")),
             MessageSegment::MarketFace {
                 package_id,
@@ -189,20 +262,22 @@ pub fn render_raw_message(segments: &[MessageSegment]) -> String {
                 escape_cq_param(key),
                 escape_cq_param(summary)
             )),
-            MessageSegment::Video { file_name, .. } => {
-                out.push_str(&format!("[CQ:video,file={}]", escape_cq_param(file_name)));
-            }
             MessageSegment::Json { data } => {
                 out.push_str(&format!("[CQ:json,data={}]", escape_cq_param(data)));
             }
-            MessageSegment::Forward { res_id, .. } => {
-                out.push_str(&format!("[CQ:forward,id={}]", escape_cq_param(res_id)));
+            MessageSegment::Forward { root_msg_id, .. } => {
+                let id = forward_id(onebot_id, *root_msg_id, nested);
+                out.push_str(&format!("[CQ:forward,id={id}]"));
             }
             MessageSegment::At { uin: None, .. }
             | MessageSegment::Reply {
                 onebot_id: None, ..
             }
-            | MessageSegment::Notice { .. } => {}
+            | MessageSegment::Notice { .. }
+            | MessageSegment::Image { .. }
+            | MessageSegment::File { .. }
+            | MessageSegment::Record { .. }
+            | MessageSegment::Video { .. } => {}
         }
     }
     out
@@ -384,6 +459,136 @@ fn parse_single_forward_node(item: &Value) -> Result<ForwardNode, SegmentError> 
 mod tests {
     use super::*;
 
+    fn ctx(native_msg_id: u64, media_base: &str) -> SegmentCtx<'_> {
+        SegmentCtx {
+            onebot_id: 41,
+            native_msg_id,
+            media_base: Some(media_base),
+        }
+    }
+
+    fn text(t: &str) -> MessageSegment {
+        MessageSegment::Text { text: t.into() }
+    }
+
+    fn node(
+        native_msg_id: u64,
+        sender_uin: Option<u64>,
+        segments: Vec<MessageSegment>,
+    ) -> ForwardNodeView {
+        ForwardNodeView {
+            native_msg_id,
+            sender_uin,
+            sender_name: format!("n{native_msg_id}"),
+            msg_time_ms: 1_700_000_000_000,
+            segments,
+        }
+    }
+
+    fn card(root_msg_id: u64, nodes: Option<Vec<ForwardNodeView>>) -> MessageSegment {
+        MessageSegment::Forward {
+            res_id: "host-res".into(),
+            root_msg_id,
+            summary: vec![],
+            nodes,
+        }
+    }
+
+    fn image(element_id: &str, file_name: &str) -> MessageSegment {
+        MessageSegment::Image {
+            element_id: element_id.into(),
+            file_name: file_name.into(),
+            path: Some("/root/.config/QQ/nt_data/Pic/secret.jpg".into()),
+            md5: None,
+            size: 1,
+            is_gif: false,
+            summary: None,
+            sub_type: None,
+        }
+    }
+
+    #[test]
+    fn inbound_card_carries_nodes_inline_with_engine_ids() {
+        let nested = card(700, Some(vec![node(800, Some(3), vec![text("deep")])]));
+        let top = card(
+            500,
+            Some(vec![
+                node(600, Some(1), vec![text("hi"), image("e9", "pic.jpg")]),
+                node(700, None, vec![nested, card(710, None)]),
+            ]),
+        );
+        let out = to_onebot_segments(std::slice::from_ref(&top), ctx(500, "http://h"));
+        assert_eq!(out[0]["type"], "forward");
+        assert_eq!(out[0]["data"]["id"], "41");
+        let nodes = out[0]["data"]["content"].as_array().expect("inline nodes");
+        assert_eq!(
+            nodes[0]["sender"],
+            json!({ "user_id": 1, "nickname": "n600" })
+        );
+        assert_eq!(nodes[0]["time"], 1_700_000_000);
+        assert_eq!(nodes[0]["message"][0]["data"]["text"], "hi");
+        assert_eq!(nodes[0]["message"], nodes[0]["content"]);
+        assert_eq!(
+            nodes[0]["message"][1]["data"],
+            json!({ "file": "pic.jpg", "url": "http://h/media/600/e9" })
+        );
+        assert_eq!(nodes[1]["user_id"], 0);
+        let deep = &nodes[1]["message"][0]["data"];
+        assert_eq!(deep["id"], "41_700");
+        assert_eq!(deep["content"][0]["message"][0]["data"]["text"], "deep");
+        assert_eq!(
+            nodes[1]["content"][0],
+            json!({ "type": "forward", "data": { "id": "41_700" } })
+        );
+        assert_eq!(
+            nodes[1]["message"][1],
+            json!({ "type": "forward", "data": { "id": "41_710" } })
+        );
+        assert_eq!(
+            nodes[1]["raw_message"],
+            "[CQ:forward,id=41_700][CQ:forward,id=41_710]"
+        );
+        assert_eq!(render_raw_message(&[top], 41), "[CQ:forward,id=41]");
+    }
+
+    #[test]
+    fn get_forward_nodes_use_nested_ids_for_inner_cards() {
+        let nodes = vec![node(600, Some(1), vec![card(600, None)])];
+        let out = encode_forward_nodes(&nodes, 9, None);
+        assert_eq!(out[0]["message"][0]["data"]["id"], "9_600");
+        assert_eq!(out[0]["user_id"], 1);
+    }
+
+    #[test]
+    fn media_file_field_never_exposes_host_paths_or_ambiguous_names() {
+        let segs = vec![
+            image("e1", "plain.jpg"),
+            image("e2", "../../etc/passwd"),
+            image("e3", "77:e1"),
+            image("e4", ""),
+        ];
+        let with_url = to_onebot_segments(&segs, ctx(55, "http://h"));
+        let files: Vec<_> = with_url.iter().map(|s| s["data"]["file"].clone()).collect();
+        assert_eq!(
+            files,
+            vec![
+                json!("plain.jpg"),
+                json!("55:e2"),
+                json!("55:e3"),
+                json!("55:e4")
+            ]
+        );
+        let without_url = to_onebot_segments(
+            &segs[..1],
+            SegmentCtx {
+                onebot_id: 1,
+                native_msg_id: 55,
+                media_base: None,
+            },
+        );
+        assert_eq!(without_url[0]["data"], json!({ "file": "plain.jpg" }));
+    }
+
     #[test]
     fn file_segments_carry_file_id_and_size() {
         let seg = MessageSegment::File {
@@ -394,7 +599,7 @@ mod tests {
             size: 12,
             file_id: Some("/abc-123".into()),
         };
-        let out = to_onebot_segments(&[seg], 7, Some("http://h"));
+        let out = to_onebot_segments(&[seg], ctx(7, "http://h"));
         let data = &out[0]["data"];
         assert_eq!(data["file_id"], "/abc-123");
         assert_eq!(data["file_size"], "12");
@@ -416,7 +621,7 @@ mod tests {
             },
             MessageSegment::Text { text: "ok".into() },
         ];
-        let encoded = to_onebot_segments(&segs, 100, Some("http://127.0.0.1:5700"));
+        let encoded = to_onebot_segments(&segs, ctx(100, "http://127.0.0.1:5700"));
         assert_eq!(encoded.len(), 1);
         assert_eq!(encoded[0]["type"], "text");
     }
@@ -436,13 +641,13 @@ mod tests {
                 sub_type: None,
             },
         ];
-        let encoded = to_onebot_segments(&segs, 9001, Some("http://127.0.0.1:5700"));
+        let encoded = to_onebot_segments(&segs, ctx(9001, "http://127.0.0.1:5700"));
         assert_eq!(
             encoded[1]["data"]["url"],
             "http://127.0.0.1:5700/media/9001/e42"
         );
         assert_eq!(encoded[1]["data"]["file"], "pic.png");
-        assert_eq!(render_raw_message(&segs), "hi [CQ:image,file=pic.png]");
+        assert_eq!(render_raw_message(&segs, 1), "hi [CQ:image,file=pic.png]");
     }
 
     #[test]
@@ -453,7 +658,7 @@ mod tests {
             key: "k".into(),
             summary: "[CQ:at,qq=all][CQ:reply,id=5]".into(),
         }];
-        let raw = render_raw_message(&segs);
+        let raw = render_raw_message(&segs, 1);
         assert_eq!(
             raw,
             "[CQ:mface,emoji_package_id=7,emoji_id=e&#44;1,key=k,summary=&#91;CQ:at&#44;qq=all&#93;&#91;CQ:reply&#44;id=5&#93;]"

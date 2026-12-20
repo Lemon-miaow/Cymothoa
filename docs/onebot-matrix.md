@@ -31,7 +31,7 @@
 | `record` | 是 | 是 | 已实机验证 | 内置 SILK 编解码（进程外运行），按 SILK 帧数计算时长；MP3 / WAV / OGG 等需 `ffmpeg` |
 | `video` | 是 | 是 | 已实机验证 | 支持本地/URL 发送与 MP4 `mvhd` 时长探测；无 `ffmpeg` 时使用内置缩略图 |
 | `file` | 是 | 是 | 已实机验证 | 收发均带 `file_id`（群文件即群文件系统 ID）与 `file_size` |
-| `forward` / `node` | 是 | 是 | 已实机验证 | 支持既有转发与 <=100 节点自定义合并转发（含事务回滚） |
+| `forward` / `node` | 是 | 是 | 官方 N-API 支持 | 收：入站时经 `getMultiMsg` 展开，`data.id` 为引擎生成的转发 ID，`data.content` 内联节点（嵌套最多 8 层、单卡最多 300 节点、15 秒预算，超出或宿主拒绝时该层只给 `id`）；发：<=100 节点自定义合并转发（含事务回滚），节点 `name` / `uin` 暂被忽略，统一以 Bot 身份显示 |
 | `json` | 是 | 是 | 官方 N-API 支持 | 与合并转发卡片自动分流 |
 
 ## 3. 事件上报支持
@@ -52,7 +52,8 @@
 | 动作 | 状态 | 说明 |
 | :--- | :--- | :--- |
 | `send_private_msg` / `send_group_msg` / `send_msg` | 已实机验证 | 兼容消息段数组、CQ 字符串与 `auto_escape` |
-| `delete_msg` / `get_msg` / `get_forward_msg` | 已实机验证 | 基于 `redb` 持久映射与原生拉取 |
+| `delete_msg` / `get_msg` | 已实机验证 | 基于 `redb` 持久映射与原生拉取 |
+| `get_forward_msg` | 官方 N-API 支持 | `id` 接受转发段的 `id`（`<message_id>` 或嵌套的 `<message_id>_<节点 msgId>`）、所在消息的 `message_id` 与宿主 `resId`；已入站展开的卡片直接从库返回，否则实时拉取，宿主拒绝时返回 `retcode = 1500` 并带宿主错误信息。每个节点含 `time`、`user_id`、`sender{user_id,nickname}`、`message`（嵌套转发内联）、`content`（嵌套转发只给 `id`）、`raw_message`；节点内媒体带 `/media` URL，经 `downloadRichMedia` 按节点 msgId 取回 |
 | `send_group_forward_msg` / `send_private_forward_msg` / `send_forward_msg` | 已实机验证 | 自定义节点上限 100 |
 | `get_group_msg_history` / `get_friend_msg_history` | 已实机验证 | 缺省 `message_seq` 走 `getAioFirstViewLatestMsgs`，带锚点走 `getMsgsBySeqAndCount` 并回填 `onebot_id` |
 | `mark_msg_as_read` / `mark_group_msg_as_read` / `mark_private_msg_as_read` | 已实机验证 | 调用 `setMsgRead` |

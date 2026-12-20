@@ -106,6 +106,9 @@ pub enum MessageSegment {
         res_id: String,
         root_msg_id: u64,
         summary: Vec<String>,
+        /// Card nodes pulled from the host; `None` means the card was never expanded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nodes: Option<Vec<ForwardNodeView>>,
     },
     Face {
         id: u32,
@@ -189,11 +192,12 @@ pub enum ForwardNode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForwardNodeView {
+    #[serde(default)]
+    pub native_msg_id: u64,
     pub sender_uin: Option<u64>,
     pub sender_name: String,
     pub msg_time_ms: i64,
     pub segments: Vec<MessageSegment>,
-    pub nested: Vec<ForwardNodeView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

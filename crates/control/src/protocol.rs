@@ -104,7 +104,7 @@ pub enum ControlCommand {
         onebot_id: i32,
     },
     GetForwardMsg {
-        res_id: String,
+        id: String,
     },
     SendMessage {
         conversation: ConversationId,
@@ -169,18 +169,41 @@ pub enum ControlData {
     Ack,
     Status(EngineStatusView),
     LoginState(LoginStateView),
-    LoginList { accounts: Vec<LoginAccount> },
+    LoginList {
+        accounts: Vec<LoginAccount>,
+    },
     Message(MessageView),
-    Messages { messages: Vec<MessageView> },
-    ForwardMessages { nodes: Vec<ForwardNodeView> },
-    Sent { job_id: u64, onebot_id: Option<i32> },
+    Messages {
+        messages: Vec<MessageView>,
+    },
+    /// Nodes of one forward card; `onebot_id` is the stored message that carries the card.
+    ForwardMessages {
+        onebot_id: i32,
+        nodes: Vec<ForwardNodeView>,
+    },
+    Sent {
+        job_id: u64,
+        onebot_id: Option<i32>,
+    },
     Media(MediaView),
-    Friends { friends: Vec<FriendInfo> },
-    Groups { groups: Vec<GroupInfo> },
-    GroupMembers { members: Vec<GroupMemberInfo> },
-    Outbox { jobs: Vec<OutboxView> },
-    Alerts { alerts: Vec<AlertView> },
-    Json { value: serde_json::Value },
+    Friends {
+        friends: Vec<FriendInfo>,
+    },
+    Groups {
+        groups: Vec<GroupInfo>,
+    },
+    GroupMembers {
+        members: Vec<GroupMemberInfo>,
+    },
+    Outbox {
+        jobs: Vec<OutboxView>,
+    },
+    Alerts {
+        alerts: Vec<AlertView>,
+    },
+    Json {
+        value: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

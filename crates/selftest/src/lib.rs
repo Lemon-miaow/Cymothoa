@@ -365,10 +365,10 @@ async fn verify_live_custom_forward(
     else {
         return fail("live_custom_forward_and_expand", "forward missing id");
     };
-    let ControlData::ForwardMessages { nodes: expanded } = client
-        .request(ControlCommand::GetForwardMsg {
-            res_id: id.to_string(),
-        })
+    let ControlData::ForwardMessages {
+        nodes: expanded, ..
+    } = client
+        .request(ControlCommand::GetForwardMsg { id: id.to_string() })
         .await?
     else {
         return fail(

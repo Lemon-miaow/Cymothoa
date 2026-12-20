@@ -1,12 +1,11 @@
 use control::{
-    ControlClient, ControlCommand, ControlData, ConversationId, ForwardNodeView, MessageAction,
-    MessageView,
+    ControlClient, ControlCommand, ControlData, ConversationId, MessageAction, MessageView,
 };
 use serde_json::{Value, json};
 
 use crate::segment::{
-    EscapeMode, parse_forward_nodes, parse_out_segments_mode, render_raw_message,
-    to_onebot_segments,
+    EscapeMode, SegmentCtx, encode_forward_nodes, parse_forward_nodes, parse_out_segments_mode,
+    render_raw_message, to_onebot_segments,
 };
 
 use super::{
@@ -38,7 +37,7 @@ async fn dispatch_core(
         "send_group_msg" => handle_send_msg(client, params, Some(TargetKind::Group)).await,
         "send_msg" => handle_send_msg(client, params, None).await,
         "delete_msg" => handle_delete_msg(client, params).await,
-        "get_forward_msg" => handle_get_forward(client, params).await,
+        "get_forward_msg" => handle_get_forward(client, params, media_base).await,
         "send_group_forward_msg" => {
             handle_send_forward(client, params, Some(TargetKind::Group)).await
         }
@@ -160,7 +159,11 @@ async fn handle_delete_msg(client: &ControlClient, params: &Value) -> OneBotResp
     }
 }
 
-async fn handle_get_forward(client: &ControlClient, params: &Value) -> OneBotResponse {
+async fn handle_get_forward(
+    client: &ControlClient,
+    params: &Value,
+    media_base: Option<&str>,
+) -> OneBotResponse {
     let Some(id) = params
         .get("id")
         .or_else(|| params.get("message_id"))
@@ -172,35 +175,13 @@ async fn handle_get_forward(client: &ControlClient, params: &Value) -> OneBotRes
     else {
         return OneBotResponse::err(1400, "missing forward id");
     };
-    match client
-        .request(ControlCommand::GetForwardMsg { res_id: id })
-        .await
-    {
-        Ok(ControlData::ForwardMessages { nodes }) => {
-            let messages: Vec<Value> = nodes.iter().map(encode_forward_node).collect();
-            OneBotResponse::ok(json!({ "messages": messages }))
-        }
+    match client.request(ControlCommand::GetForwardMsg { id }).await {
+        Ok(ControlData::ForwardMessages { onebot_id, nodes }) => OneBotResponse::ok(
+            json!({ "messages": encode_forward_nodes(&nodes, onebot_id, media_base) }),
+        ),
         Ok(_) => OneBotResponse::err(1500, "unexpected reply"),
         Err(e) => map_ctrl_err(e),
     }
-}
-
-fn encode_forward_node(node: &ForwardNodeView) -> Value {
-    let mut content = to_onebot_segments(&node.segments, 0, None);
-    for child in &node.nested {
-        content.push(encode_forward_node(child));
-    }
-    let mut data = json!({
-        "nickname": node.sender_name,
-        "time": node.msg_time_ms / 1000,
-        "content": content,
-    });
-    if let Some(uin) = node.sender_uin
-        && let Some(obj) = data.as_object_mut()
-    {
-        obj.insert("user_id".into(), json!(uin));
-    }
-    json!({ "type": "node", "data": data })
 }
 
 async fn handle_send_forward(
@@ -287,8 +268,8 @@ fn encode_history_message(m: &MessageView, media_base: Option<&str>) -> Value {
         "message_type": message_type,
         "time": m.msg_time_ms / 1000,
         "sender": sender,
-        "message": to_onebot_segments(&m.segments, m.native_msg_id, media_base),
-        "raw_message": render_raw_message(&m.segments),
+        "message": to_onebot_segments(&m.segments, SegmentCtx::of(m, media_base)),
+        "raw_message": render_raw_message(&m.segments, m.onebot_id),
     });
     if let Some(obj) = out.as_object_mut() {
         if let Some(uin) = m.sender_uin {

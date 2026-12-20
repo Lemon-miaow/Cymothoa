@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use bridge::ChatType;
-use control::{MessageSegment, NoticeKind, OutSegment};
+use control::{ForwardNodeView, MessageSegment, NoticeKind, OutSegment};
 use serde_json::{Value, json};
 
 use crate::error::EngineError;
@@ -99,6 +99,27 @@ pub fn decode_raw_message(raw: &Value) -> Result<DecodedMessage, EngineError> {
         msg_time_ms,
         segments,
     })
+}
+
+/// Decodes one record of a forward card into a node plus its sender uid; card records may carry any chat type.
+pub fn decode_forward_record(raw: &Value) -> Option<(ForwardNodeView, String)> {
+    let native_msg_id = parse_u64_field(raw, "msgId")?;
+    let elements = raw
+        .get("elements")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let node = ForwardNodeView {
+        native_msg_id,
+        sender_uin: parse_u64_field(raw, "senderUin").filter(|&u| u > 0),
+        sender_name: first_non_empty(raw, &["sendMemberName", "sendNickName", "sendRemarkName"]),
+        msg_time_ms: parse_time_ms(raw),
+        segments: elements
+            .iter()
+            .filter_map(|el| decode_element(el, native_msg_id))
+            .collect(),
+    };
+    Some((node, field_str(raw, "senderUid").unwrap_or_default()))
 }
 
 /// Encodes high-level outbound segments into N-API element JSON objects.
@@ -424,14 +445,14 @@ fn decode_ark_element(ark: &Value, root_msg_id: u64) -> Option<MessageSegment> {
             data: raw_bytes.to_string(),
         });
     }
-    let detail = parsed.get("meta")?.get("detail")?;
+    let detail = parsed.get("meta").and_then(|meta| meta.get("detail"));
     let res_id = detail
-        .get("resid")
+        .and_then(|d| d.get("resid"))
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())?
+        .unwrap_or_default()
         .to_string();
     let summary = detail
-        .get("news")
+        .and_then(|d| d.get("news"))
         .and_then(Value::as_array)
         .map(|items| {
             items
@@ -444,6 +465,7 @@ fn decode_ark_element(ark: &Value, root_msg_id: u64) -> Option<MessageSegment> {
         res_id,
         root_msg_id,
         summary,
+        nodes: None,
     })
 }
 
@@ -488,6 +510,7 @@ fn decode_forward(fwd: &Value, root_msg_id: u64) -> Option<MessageSegment> {
         res_id,
         root_msg_id,
         summary,
+        nodes: None,
     })
 }
 
@@ -641,6 +664,7 @@ mod tests {
                 res_id: "ark_res_42".into(),
                 root_msg_id: 8888,
                 summary: vec!["Alice: hi".into(), "Bob: yo".into()],
+                nodes: None,
             }]
         );
     }

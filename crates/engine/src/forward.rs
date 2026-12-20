@@ -6,139 +6,278 @@ use std::time::Duration;
 use bridge::{BridgeHandle, Peer, RpcCall};
 use control::{ForwardNode, ForwardNodeView, MediaConfig, MessageSegment, OutSegment};
 use serde_json::Value;
+use tokio::time::Instant;
 
-use crate::decode::{decode_raw_message, encode_out_elements};
+use crate::decode::{decode_forward_record, encode_out_elements};
 use crate::error::EngineError;
-use crate::identity::resolve_uin_to_uid;
+use crate::host_result::host_rejection;
+use crate::identity::{resolve_uid_to_uin, resolve_uin_to_uid};
 use crate::media::{
     BRIDGE_REPLY_MARGIN, PreparedOutbound, duration_ms, prepare_outbound_segments,
     relay_outbound_files,
 };
 use crate::store::EngineStore;
 
-/// Default maximum recursion depth for nested multi-forward cards.
+/// Deepest nesting level expanded inline; deeper cards keep only their id.
 pub const MAX_FORWARD_DEPTH: usize = 8;
+
+/// Most nodes pulled for one card across all nesting levels.
+pub const MAX_FORWARD_TREE_NODES: usize = 300;
 
 /// Hard cap on custom nodes per multi-forward request.
 pub const MAX_CUSTOM_FORWARD_NODES: usize = 100;
 
+/// Time allowed to expand cards before an inbound message is published.
+pub const INLINE_FORWARD_BUDGET: Duration = Duration::from_secs(15);
+
 const FORWARD_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Recursively expands nested multi-forward cards with depth and cycle guards.
+/// Host coordinates of a forward card: `root_msg_id` is the stored message, `parent_msg_id` the record holding the card.
+#[derive(Debug, Clone)]
+pub struct ForwardSource {
+    pub peer: Peer,
+    pub root_msg_id: u64,
+    pub parent_msg_id: u64,
+}
+
+/// Pulls a card's nodes and expands nested cards inline until the depth, node or time budget runs out.
 pub async fn expand_forward_tree(
+    store: &EngineStore,
     bridge: &BridgeHandle,
-    peer: &Peer,
-    root_msg_id: &str,
-    max_depth: usize,
+    source: &ForwardSource,
+    budget: Duration,
 ) -> Result<Vec<ForwardNodeView>, EngineError> {
-    let mut visited = HashSet::new();
-    expand_level(
+    let mut walk = TreeWalk {
+        store,
         bridge,
-        peer,
-        root_msg_id,
-        root_msg_id,
-        0,
-        max_depth,
-        &mut visited,
-    )
-    .await
+        peer: &source.peer,
+        root: source.root_msg_id.to_string(),
+        deadline: Instant::now() + budget,
+        nodes_left: MAX_FORWARD_TREE_NODES,
+        visited: HashSet::new(),
+        uins: HashMap::new(),
+    };
+    walk.level(source.parent_msg_id, 0).await
 }
 
-fn expand_level<'a>(
-    bridge: &'a BridgeHandle,
-    peer: &'a Peer,
-    root_msg_id: &'a str,
-    parent_msg_id: &'a str,
-    depth: usize,
-    max_depth: usize,
-    visited: &'a mut HashSet<String>,
-) -> Pin<Box<dyn Future<Output = Result<Vec<ForwardNodeView>, EngineError>> + Send + 'a>> {
-    Box::pin(async move {
-        if depth >= max_depth {
-            return Err(EngineError::ForwardDepthExceeded(max_depth));
-        }
-        if !visited.insert(parent_msg_id.to_string()) {
-            return Ok(Vec::new());
-        }
-
-        let raw = bridge
-            .call(
-                RpcCall::GetMultiMsg {
-                    peer: peer.clone(),
-                    root_msg_id: root_msg_id.to_string(),
-                    parent_msg_id: parent_msg_id.to_string(),
-                },
-                FORWARD_RPC_TIMEOUT,
-            )
-            .await?;
-
-        let items = extract_msg_list(&raw);
-        let mut nodes = Vec::with_capacity(items.len());
-        for item in items {
-            let Ok(decoded) = decode_raw_message(item) else {
-                continue;
-            };
-            let nested = expand_nested_segments(
-                bridge,
-                peer,
-                root_msg_id,
-                &decoded.segments,
-                depth + 1,
-                max_depth,
-                visited,
-            )
-            .await?;
-            nodes.push(ForwardNodeView {
-                sender_uin: decoded.sender_uin,
-                sender_name: decoded.sender_name,
-                msg_time_ms: decoded.msg_time_ms,
-                segments: decoded.segments,
-                nested,
-            });
-        }
-        Ok(nodes)
-    })
-}
-
-async fn expand_nested_segments(
+/// Expands the top-level cards of a message that is about to be stored, leaving failed cards unexpanded.
+pub async fn expand_inline_forwards(
+    store: &EngineStore,
     bridge: &BridgeHandle,
     peer: &Peer,
-    root_msg_id: &str,
-    segments: &[MessageSegment],
-    next_depth: usize,
-    max_depth: usize,
-    visited: &mut HashSet<String>,
-) -> Result<Vec<ForwardNodeView>, EngineError> {
-    let mut nested = Vec::new();
+    native_msg_id: u64,
+    segments: &mut [MessageSegment],
+) {
     for seg in segments {
-        if let MessageSegment::Forward {
-            root_msg_id: child_id,
-            ..
+        let MessageSegment::Forward {
+            root_msg_id, nodes, ..
         } = seg
+        else {
+            continue;
+        };
+        let source = ForwardSource {
+            peer: peer.clone(),
+            root_msg_id: native_msg_id,
+            parent_msg_id: *root_msg_id,
+        };
+        if let Ok(expanded) =
+            expand_forward_tree(store, bridge, &source, INLINE_FORWARD_BUDGET).await
         {
-            let child_key = child_id.to_string();
-            let children = expand_level(
-                bridge,
-                peer,
-                root_msg_id,
-                &child_key,
-                next_depth,
-                max_depth,
-                visited,
-            )
-            .await?;
-            nested.extend(children);
+            *nodes = Some(expanded);
         }
     }
-    Ok(nested)
 }
 
-fn extract_msg_list(raw: &Value) -> &[Value] {
-    raw.get("msgList")
-        .and_then(Value::as_array)
-        .or_else(|| raw.as_array())
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
+/// A forward card inside a message; `top` marks cards that are not nested in another card.
+pub(crate) struct CardRef<'a> {
+    pub top: bool,
+    pub res_id: &'a str,
+    pub root_msg_id: u64,
+    pub nodes: Option<&'a [ForwardNodeView]>,
+}
+
+/// Lists every forward card in `segments`, top-level cards first.
+pub(crate) fn forward_cards(segments: &[MessageSegment]) -> Vec<CardRef<'_>> {
+    let mut cards = Vec::new();
+    let mut pending = vec![(segments, true)];
+    while let Some((segs, top)) = pending.pop() {
+        for seg in segs {
+            let MessageSegment::Forward {
+                res_id,
+                root_msg_id,
+                nodes,
+                ..
+            } = seg
+            else {
+                continue;
+            };
+            let nodes = nodes.as_deref();
+            cards.push(CardRef {
+                top,
+                res_id,
+                root_msg_id: *root_msg_id,
+                nodes,
+            });
+            pending.extend(
+                nodes
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|n| (n.segments.as_slice(), false)),
+            );
+        }
+    }
+    cards
+}
+
+/// Finds an expanded node by its host record id anywhere in the card tree.
+pub(crate) fn find_forward_node(
+    segments: &[MessageSegment],
+    native_msg_id: u64,
+) -> Option<&ForwardNodeView> {
+    forward_cards(segments)
+        .into_iter()
+        .flat_map(|card| card.nodes.unwrap_or_default())
+        .find(|node| node.native_msg_id == native_msg_id)
+}
+
+type LevelFuture<'s> =
+    Pin<Box<dyn Future<Output = Result<Vec<ForwardNodeView>, EngineError>> + Send + 's>>;
+
+struct TreeWalk<'a> {
+    store: &'a EngineStore,
+    bridge: &'a BridgeHandle,
+    peer: &'a Peer,
+    root: String,
+    deadline: Instant,
+    nodes_left: usize,
+    visited: HashSet<u64>,
+    uins: HashMap<String, Option<u64>>,
+}
+
+impl TreeWalk<'_> {
+    fn level(&mut self, parent_msg_id: u64, depth: usize) -> LevelFuture<'_> {
+        Box::pin(async move {
+            self.visited.insert(parent_msg_id);
+            let records = self.fetch(parent_msg_id).await?;
+            let mut nodes = self.decode_nodes(&records).await;
+            for node in &mut nodes {
+                self.expand_children(&mut node.segments, depth + 1).await;
+            }
+            Ok(nodes)
+        })
+    }
+
+    async fn decode_nodes(&mut self, records: &[Value]) -> Vec<ForwardNodeView> {
+        let mut nodes = Vec::new();
+        for record in records {
+            if self.nodes_left == 0 {
+                break;
+            }
+            let Some((mut node, sender_uid)) = decode_forward_record(record) else {
+                continue;
+            };
+            self.nodes_left -= 1;
+            self.resolve_refs(&mut node, &sender_uid).await;
+            nodes.push(node);
+        }
+        nodes
+    }
+
+    async fn fetch(&self, parent_msg_id: u64) -> Result<Vec<Value>, EngineError> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(EngineError::NotReady(
+                "forward expansion ran out of time".into(),
+            ));
+        }
+        let call = RpcCall::GetMultiMsg {
+            peer: self.peer.clone(),
+            root_msg_id: self.root.clone(),
+            parent_msg_id: parent_msg_id.to_string(),
+        };
+        let raw = self
+            .bridge
+            .call(call, left.min(FORWARD_RPC_TIMEOUT))
+            .await?;
+        if let Some(reason) = host_rejection(&raw) {
+            return Err(EngineError::HostRejected(reason));
+        }
+        Ok(into_msg_list(raw))
+    }
+
+    async fn expand_children(&mut self, segments: &mut [MessageSegment], depth: usize) {
+        for seg in segments {
+            let MessageSegment::Forward {
+                root_msg_id, nodes, ..
+            } = seg
+            else {
+                continue;
+            };
+            if depth >= MAX_FORWARD_DEPTH
+                || self.nodes_left == 0
+                || self.visited.contains(root_msg_id)
+            {
+                continue;
+            }
+            if let Ok(children) = self.level(*root_msg_id, depth).await {
+                *nodes = Some(children);
+            }
+        }
+    }
+
+    async fn resolve_refs(&mut self, node: &mut ForwardNodeView, sender_uid: &str) {
+        if node.sender_uin.is_none() {
+            node.sender_uin = self.uin_of(sender_uid).await;
+        }
+        for seg in &mut node.segments {
+            match seg {
+                MessageSegment::At {
+                    uin,
+                    uid: Some(uid),
+                    all: false,
+                } if uin.is_none() => *uin = self.uin_of(uid).await,
+                MessageSegment::Reply {
+                    native_msg_id,
+                    onebot_id,
+                } if onebot_id.is_none() => {
+                    *onebot_id = self
+                        .store
+                        .messages()
+                        .onebot_id_for_native(*native_msg_id)
+                        .ok()
+                        .flatten();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn uin_of(&mut self, uid: &str) -> Option<u64> {
+        if uid.is_empty() {
+            return None;
+        }
+        if let Some(known) = self.uins.get(uid) {
+            return *known;
+        }
+        let lookup = resolve_uid_to_uin(self.store, self.bridge, uid);
+        let uin = tokio::time::timeout_at(self.deadline, lookup)
+            .await
+            .ok()
+            .flatten();
+        self.uins.insert(uid.to_string(), uin);
+        uin
+    }
+}
+
+fn into_msg_list(raw: Value) -> Vec<Value> {
+    match raw {
+        Value::Array(items) => items,
+        Value::Object(mut map) => match map.remove("msgList") {
+            Some(Value::Array(items)) => items,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
 }
 
 enum PreparedNode {
@@ -334,14 +473,14 @@ mod tests {
         while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
             let frame: BridgeFrame = serde_json::from_str(line.trim()).expect("frame");
             line.clear();
-            let BridgeFrame::Call {
-                id,
-                call: RpcCall::GetMultiMsg { parent_msg_id, .. },
-            } = frame
-            else {
+            let BridgeFrame::Call { id, call } = frame else {
                 continue;
             };
-            let data = mock_forward_payload(&parent_msg_id);
+            let data = match call {
+                RpcCall::GetMultiMsg { parent_msg_id, .. } => mock_forward_payload(&parent_msg_id),
+                RpcCall::UidToUin { .. } => json!({ "u_anon": "10009" }),
+                _ => continue,
+            };
             let reply = BridgeFrame::Reply {
                 id,
                 reply: RpcReply::Ok { data },
@@ -351,15 +490,43 @@ mod tests {
         }
     }
 
+    fn card_record(msg_id: u64) -> Value {
+        json!({ "msgId": msg_id.to_string(), "chatType": 2, "senderUid": "u1", "senderUin": "10001", "msgTime": "1700000000", "elements": [{ "elementType": 16, "elementId": "e1", "multiForwardMsgElement": { "resId": format!("r{msg_id}") } }] })
+    }
+
     fn mock_forward_payload(parent_msg_id: &str) -> Value {
-        match parent_msg_id {
-            "100" => {
-                json!({ "msgList": [{ "msgId": "200", "chatType": 2, "peerUid": "1", "senderUid": "u1", "senderUin": "10001", "msgTime": "1700000000", "elements": [{ "elementType": 16, "elementId": "e1", "multiForwardMsgElement": { "resId": "r2" } }] }] })
+        let parent: u64 = parent_msg_id.parse().expect("numeric parent");
+        match parent {
+            100 => json!({ "msgList": [card_record(200), card_record(210)] }),
+            200 => {
+                json!({ "result": 0, "msgList": [{ "msgId": "300", "chatType": 0, "senderUid": "u_anon", "senderUin": "0", "sendNickName": "anon", "msgTime": "1700000001", "elements": [{ "elementType": 1, "elementId": "e2", "textElement": { "content": "leaf", "atType": 0 } }] }] })
             }
-            "200" => {
-                json!({ "msgList": [{ "msgId": "300", "chatType": 2, "peerUid": "1", "senderUid": "u2", "senderUin": "10002", "msgTime": "1700000001", "elements": [{ "elementType": 1, "elementId": "e2", "textElement": { "content": "leaf", "atType": 0 } }] }] })
-            }
+            210 | 999 => json!({ "result": 5, "errMsg": "record expired" }),
+            500..600 => json!({ "msgList": [card_record(parent + 1)] }),
             _ => json!({ "msgList": [] }),
+        }
+    }
+
+    fn only_card(node: &ForwardNodeView) -> (u64, Option<&[ForwardNodeView]>) {
+        match node.segments.as_slice() {
+            [
+                MessageSegment::Forward {
+                    root_msg_id, nodes, ..
+                },
+            ] => (*root_msg_id, nodes.as_deref()),
+            other => panic!("expected one card, got {other:?}"),
+        }
+    }
+
+    fn source(root: u64) -> ForwardSource {
+        ForwardSource {
+            peer: Peer {
+                chat_type: ChatType::Group,
+                peer_uid: "1".into(),
+                guild_id: String::new(),
+            },
+            root_msg_id: root,
+            parent_msg_id: root,
         }
     }
 
@@ -369,8 +536,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expands_nested_forward_and_blocks_excessive_depth() {
+    async fn expands_nested_cards_inline_and_truncates_failed_or_deep_branches() {
         let sock = sock_path("depth");
+        let db = std::env::temp_dir().join(format!("cym_fwd_tree_{}.redb", std::process::id()));
+        let store = EngineStore::open(&db).expect("open");
         let (server, handle, mut events) = BridgeServer::bind(&sock).expect("bind");
         let srv_task = tokio::spawn(server.run());
 
@@ -384,25 +553,45 @@ mod tests {
         let _ = events.recv().await;
 
         let mock_host = tokio::spawn(serve_mock_forward(r, w));
+        let budget = Duration::from_secs(5);
 
-        let peer = Peer {
-            chat_type: ChatType::Group,
-            peer_uid: "1".into(),
-            guild_id: String::new(),
-        };
-        let nodes = expand_forward_tree(&handle, &peer, "100", 4)
+        let nodes = expand_forward_tree(&store, &handle, &source(100), budget)
             .await
             .expect("expand");
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(nodes[0].nested.len(), 1);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].native_msg_id, 200);
+        let (child_parent, children) = only_card(&nodes[0]);
+        assert_eq!(child_parent, 200);
+        let leaf = &children.expect("nested card expanded")[0];
+        assert_eq!(leaf.native_msg_id, 300);
+        assert_eq!(leaf.sender_uin, Some(10009));
+        assert_eq!(leaf.sender_name, "anon");
+        assert_eq!(
+            leaf.segments,
+            vec![MessageSegment::Text {
+                text: "leaf".into()
+            }]
+        );
+        assert_eq!(only_card(&nodes[1]), (210, None));
 
-        let err = expand_forward_tree(&handle, &peer, "100", 1)
+        let err = expand_forward_tree(&store, &handle, &source(999), budget)
             .await
-            .expect_err("depth 1 must reject 2-level nesting");
-        assert!(matches!(err, EngineError::ForwardDepthExceeded(1)));
+            .expect_err("host refusal must surface");
+        assert!(matches!(err, EngineError::HostRejected(ref m) if m == "record expired"));
+
+        let mut level = expand_forward_tree(&store, &handle, &source(500), budget)
+            .await
+            .expect("expand chain");
+        let mut depth = 1;
+        while let (_, Some(next)) = only_card(&level[0]) {
+            level = next.to_vec();
+            depth += 1;
+        }
+        assert_eq!(depth, MAX_FORWARD_DEPTH);
 
         mock_host.abort();
         srv_task.abort();
+        let _ = std::fs::remove_file(&db);
     }
 
     #[tokio::test]

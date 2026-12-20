@@ -1,7 +1,7 @@
 use control::{ConversationId, MessageFormat, MessageView, NoticeEvent, RequestEvent};
 use serde_json::{Value, json};
 
-use crate::segment::{render_raw_message, to_onebot_segments};
+use crate::segment::{SegmentCtx, render_raw_message, to_onebot_segments};
 
 /// Encodes a persisted message into a OneBot v11 event, omitting events with unresolved sender UIN.
 pub fn encode_message_event(
@@ -16,12 +16,11 @@ pub fn encode_message_event(
     } else {
         "message"
     };
-    let raw_message = render_raw_message(&msg.segments);
+    let raw_message = render_raw_message(&msg.segments, msg.onebot_id);
     let message_field = match format {
         MessageFormat::Array => json!(to_onebot_segments(
             &msg.segments,
-            msg.native_msg_id,
-            media_base
+            SegmentCtx::of(msg, media_base)
         )),
         MessageFormat::String => json!(raw_message),
     };

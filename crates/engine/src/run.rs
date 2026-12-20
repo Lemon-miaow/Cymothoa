@@ -18,10 +18,11 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::control_server::{ControlServer, IncomingCommand};
-use crate::decode::{decode_raw_message, encode_out_elements, is_chat_record};
+use crate::decode::{DecodedMessage, decode_raw_message, encode_out_elements, is_chat_record};
 use crate::error::EngineError;
 use crate::forward::{
-    MAX_CUSTOM_FORWARD_NODES, MAX_FORWARD_DEPTH, expand_forward_tree, send_custom_forward,
+    CardRef, ForwardSource, MAX_CUSTOM_FORWARD_NODES, expand_forward_tree, expand_inline_forwards,
+    find_forward_node, forward_cards, send_custom_forward,
 };
 use crate::host_result::{bridge_error_code, host_rejection};
 use crate::identity::{resolve_uid_to_uin, resolve_uin_to_uid};
@@ -37,6 +38,7 @@ use crate::outbox::{OutboxScheduler, QueuedSend};
 use crate::store::{AlertFilter, EngineStore, NewMessage};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const FORWARD_QUERY_BUDGET: Duration = Duration::from_secs(30);
 const OUTBOX_TICK: Duration = Duration::from_millis(100);
 const MAX_CONCURRENT_ASYNC_COMMANDS: usize = 32;
 const MAX_QR_PNG_BYTES: usize = 64 * 1024;
@@ -361,6 +363,7 @@ async fn persist_raw_message(
     )
     .await?;
     resolve_segment_refs(store, bridge, &mut decoded.segments).await;
+    expand_cards_of_new_message(store, bridge, conversation, &mut decoded).await;
     let new_msg = NewMessage {
         native_msg_id: decoded.native_msg_id,
         conversation,
@@ -380,6 +383,38 @@ async fn persist_raw_message(
         let _ = event_tx.send(ControlEvent::Message(view.clone()));
     }
     Some(view)
+}
+
+async fn expand_cards_of_new_message(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    conversation: ConversationId,
+    decoded: &mut DecodedMessage,
+) {
+    let has_card = decoded
+        .segments
+        .iter()
+        .any(|seg| matches!(seg, MessageSegment::Forward { .. }));
+    let stored = || {
+        store
+            .messages()
+            .onebot_id_for_native(decoded.native_msg_id)
+            .is_ok_and(|id| id.is_some())
+    };
+    if !has_card || stored() {
+        return;
+    }
+    let Some(peer) = conversation_peer(store, bridge, conversation).await else {
+        return;
+    };
+    expand_inline_forwards(
+        store,
+        bridge,
+        &peer,
+        decoded.native_msg_id,
+        &mut decoded.segments,
+    )
+    .await;
 }
 
 async fn resolve_conversation(
@@ -565,8 +600,8 @@ async fn execute_async_command(ctx: &AsyncCtx, cmd: ControlCommand) -> ControlRe
         ControlCommand::RecallMessage { onebot_id } => {
             execute_recall(&ctx.store, &ctx.bridge, onebot_id).await
         }
-        ControlCommand::GetForwardMsg { res_id } => {
-            execute_get_forward(&ctx.store, &ctx.bridge, &res_id).await
+        ControlCommand::GetForwardMsg { id } => {
+            execute_get_forward(&ctx.store, &ctx.bridge, &id).await
         }
         ControlCommand::SendForwardMessage {
             conversation,
@@ -714,39 +749,101 @@ async fn execute_recall(
     .await
 }
 
-async fn execute_get_forward(
-    store: &EngineStore,
-    bridge: &BridgeHandle,
-    res_id: &str,
-) -> ControlReply {
-    let Some(msg) = find_forward_message(store, res_id) else {
+async fn execute_get_forward(store: &EngineStore, bridge: &BridgeHandle, id: &str) -> ControlReply {
+    let Some((msg, target)) = find_forward_card(store, id) else {
         return err_reply(ErrorCode::NotFound, "forward message not found");
+    };
+    let cards = forward_cards(&msg.segments);
+    let card = cards.iter().find(|card| target.matches(card));
+    let parent_msg_id = match (card, target) {
+        (Some(card), _) => match card.nodes {
+            Some(nodes) => {
+                return ControlReply::Ok(ControlData::ForwardMessages {
+                    onebot_id: msg.onebot_id,
+                    nodes: nodes.to_vec(),
+                });
+            }
+            None => card.root_msg_id,
+        },
+        (None, CardTarget::Parent(parent)) => parent,
+        (None, _) => return err_reply(ErrorCode::NotFound, "forward message not found"),
     };
     let Some(peer) = conversation_peer(store, bridge, msg.conversation).await else {
         return err_reply(ErrorCode::NotReady, "peer uid unresolved");
     };
-    let root = msg.native_msg_id.to_string();
-    match expand_forward_tree(bridge, &peer, &root, MAX_FORWARD_DEPTH).await {
-        Ok(nodes) => ControlReply::Ok(ControlData::ForwardMessages { nodes }),
-        Err(EngineError::ForwardDepthExceeded(d)) => err_reply(
-            ErrorCode::LimitExceeded,
-            format!("forward depth exceeded {d}"),
-        ),
+    let source = ForwardSource {
+        peer,
+        root_msg_id: msg.native_msg_id,
+        parent_msg_id,
+    };
+    match expand_forward_tree(store, bridge, &source, FORWARD_QUERY_BUDGET).await {
+        Ok(nodes) => ControlReply::Ok(ControlData::ForwardMessages {
+            onebot_id: msg.onebot_id,
+            nodes,
+        }),
+        Err(EngineError::HostRejected(reason)) => err_reply(ErrorCode::HostRejected, reason),
+        Err(EngineError::Bridge(e)) => err_reply(bridge_error_code(&e), e.to_string()),
         Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
     }
 }
 
-fn find_forward_message(store: &EngineStore, res_id: &str) -> Option<MessageView> {
-    if let Ok(ob_id) = res_id.parse::<i32>()
-        && let Ok(Some(msg)) = store.messages().get_by_onebot_id(ob_id)
-    {
-        return Some(msg);
+/// Which card of a stored message a forward id points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardTarget<'a> {
+    Top,
+    Parent(u64),
+    ResId(&'a str),
+}
+
+impl CardTarget<'_> {
+    fn matches(self, card: &CardRef<'_>) -> bool {
+        match self {
+            Self::Top => card.top,
+            Self::Parent(parent) => !card.top && card.root_msg_id == parent,
+            Self::ResId(res_id) => card.res_id == res_id,
+        }
     }
-    store
-        .messages()
-        .get_by_forward_res_id(res_id)
-        .ok()
-        .flatten()
+}
+
+/// Resolves `<onebot_id>` or `<onebot_id>_<parent_msg_id>` first, then a host res_id.
+fn find_forward_card<'a>(
+    store: &EngineStore,
+    id: &'a str,
+) -> Option<(MessageView, CardTarget<'a>)> {
+    if let Some((onebot_id, target)) = parse_forward_id(id)
+        && let Ok(Some(msg)) = store.messages().get_by_onebot_id(onebot_id)
+        && forward_cards(&msg.segments)
+            .first()
+            .is_some_and(|card| card.top)
+    {
+        return Some((msg, target));
+    }
+    let msg = store.messages().get_by_forward_res_id(id).ok().flatten()?;
+    Some((msg, CardTarget::ResId(id)))
+}
+
+fn parse_forward_id(id: &str) -> Option<(i32, CardTarget<'static>)> {
+    match id.split_once('_') {
+        Some((msg, parent)) => Some((msg.parse().ok()?, CardTarget::Parent(parent.parse().ok()?))),
+        None => Some((id.parse().ok()?, CardTarget::Top)),
+    }
+}
+
+/// Finds the message owning a media element, including nodes of expanded forward cards.
+fn media_owner(store: &EngineStore, native_msg_id: u64) -> Option<MessageView> {
+    let messages = store.messages();
+    if let Some(onebot_id) = messages.onebot_id_for_native(native_msg_id).ok().flatten() {
+        return messages.get_by_onebot_id(onebot_id).ok().flatten();
+    }
+    let owner = messages.forward_node_owner(native_msg_id).ok().flatten()?;
+    let segments = find_forward_node(&owner.segments, native_msg_id)?
+        .segments
+        .clone();
+    Some(MessageView {
+        native_msg_id,
+        segments,
+        ..owner
+    })
 }
 
 fn resolve_file_key(store: &EngineStore, file_key: &str) -> Option<(u64, String)> {
@@ -879,10 +976,7 @@ async fn execute_get_media(
     native_msg_id: u64,
     element_id: &str,
 ) -> ControlReply {
-    let Ok(Some(ob_id)) = store.messages().onebot_id_for_native(native_msg_id) else {
-        return err_reply(ErrorCode::NotFound, "message not found");
-    };
-    let Ok(Some(msg)) = store.messages().get_by_onebot_id(ob_id) else {
+    let Some(msg) = media_owner(store, native_msg_id) else {
         return err_reply(ErrorCode::NotFound, "message not found");
     };
     match fetch_media(store, bridge, media_cfg, &msg, element_id).await {
@@ -1520,6 +1614,120 @@ mod tests {
     use tokio::net::UnixStream;
 
     use super::*;
+
+    fn forward_store(label: &str) -> (EngineStore, PathBuf) {
+        let db = std::env::temp_dir().join(format!("cym_run_{label}_{}.redb", std::process::id()));
+        let store = EngineStore::open(&db).expect("open");
+        let leaf = control::ForwardNodeView {
+            native_msg_id: 7002,
+            sender_uin: Some(3),
+            sender_name: "leaf".into(),
+            msg_time_ms: 0,
+            segments: vec![MessageSegment::Text {
+                text: "deep".into(),
+            }],
+        };
+        let nested = MessageSegment::Forward {
+            res_id: "res_nested".into(),
+            root_msg_id: 7001,
+            summary: vec![],
+            nodes: Some(vec![leaf]),
+        };
+        let top = control::ForwardNodeView {
+            native_msg_id: 7001,
+            sender_uin: Some(2),
+            sender_name: "top".into(),
+            msg_time_ms: 0,
+            segments: vec![nested],
+        };
+        let mut msg = NewMessage {
+            native_msg_id: 5001,
+            conversation: ConversationId::Group { group_id: 999 },
+            peer_uid: "999".into(),
+            sender_uin: Some(1),
+            sender_uid: "u1".into(),
+            sender_name: "a".into(),
+            sender_card: None,
+            sender_role: None,
+            msg_seq: None,
+            temp_group_id: None,
+            msg_time_ms: 1,
+            segments: vec![MessageSegment::Forward {
+                res_id: "res_top".into(),
+                root_msg_id: 5001,
+                summary: vec![],
+                nodes: Some(vec![top]),
+            }],
+        };
+        store.messages().save(&msg).expect("save card");
+        msg.native_msg_id = 5002;
+        msg.segments = vec![MessageSegment::Text { text: "7".into() }];
+        store.messages().save(&msg).expect("save plain");
+        (store, db)
+    }
+
+    #[test]
+    fn forward_ids_resolve_to_the_owning_card() {
+        assert_eq!(parse_forward_id("41"), Some((41, CardTarget::Top)));
+        assert_eq!(
+            parse_forward_id("41_700"),
+            Some((41, CardTarget::Parent(700)))
+        );
+        assert_eq!(parse_forward_id("Pq_3f"), None);
+        fn target<'a>(store: &EngineStore, id: &'a str) -> Option<(u64, CardTarget<'a>)> {
+            find_forward_card(store, id).map(|(m, t)| (m.native_msg_id, t))
+        }
+        let (store, db) = forward_store("fwdid");
+        assert_eq!(target(&store, "1"), Some((5001, CardTarget::Top)));
+        assert_eq!(
+            target(&store, "1_7001"),
+            Some((5001, CardTarget::Parent(7001)))
+        );
+        let by_res = target(&store, "res_nested");
+        assert_eq!(by_res, Some((5001, CardTarget::ResId("res_nested"))));
+        assert_eq!(target(&store, "2"), None);
+        let node_msg = media_owner(&store, 7002).expect("node owner");
+        assert_eq!(
+            node_msg.conversation,
+            ConversationId::Group { group_id: 999 }
+        );
+        assert_eq!(
+            node_msg.segments,
+            vec![MessageSegment::Text {
+                text: "deep".into()
+            }]
+        );
+        assert!(media_owner(&store, 9999).is_none());
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn stored_card_trees_answer_without_asking_the_host() {
+        let (store, db) = forward_store("fwdcache");
+        let sock = std::env::temp_dir().join(format!("cym_run_fwd_{}.sock", std::process::id()));
+        let (_server, bridge, _events) = BridgeServer::bind(&sock).expect("bind");
+        let names = |reply: ControlReply| match reply {
+            ControlReply::Ok(ControlData::ForwardMessages { onebot_id, nodes }) => (
+                onebot_id,
+                nodes.into_iter().map(|n| n.sender_name).collect::<Vec<_>>(),
+            ),
+            other => panic!("unexpected {other:?}"),
+        };
+        let top = execute_get_forward(&store, &bridge, "1").await;
+        assert_eq!(names(top), (1, vec!["top".to_string()]));
+        let nested = execute_get_forward(&store, &bridge, "1_7001").await;
+        assert_eq!(names(nested), (1, vec!["leaf".to_string()]));
+        let missing = execute_get_forward(&store, &bridge, "2").await;
+        assert!(matches!(
+            missing,
+            ControlReply::Err {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(&sock);
+    }
 
     #[test]
     fn friend_approval_splits_uid_and_request_time() {

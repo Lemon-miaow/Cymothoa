@@ -11,8 +11,8 @@ pub enum EngineError {
     Decode(String),
     #[error("outbox limit exceeded: {0}")]
     OutboxFull(usize),
-    #[error("forward depth exceeded limit ({0})")]
-    ForwardDepthExceeded(usize),
+    #[error("host rejected: {0}")]
+    HostRejected(String),
     #[error("custom forward node count exceeds limit ({0})")]
     ForwardNodesExceeded(usize),
     #[error("media file exceeds size limit ({0} bytes)")]

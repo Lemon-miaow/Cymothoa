@@ -3,13 +3,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use control::{
-    AlertSeverity, AlertView, ConversationId, ConversationRecord, MediaView, MessageOrder,
-    MessageSegment, MessageView, OutSegment, OutboxStatus, OutboxView,
+    AlertSeverity, AlertView, ConversationId, ConversationRecord, ForwardNodeView, MediaView,
+    MessageOrder, MessageSegment, MessageView, OutSegment, OutboxStatus, OutboxView,
 };
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
+use crate::forward::forward_cards;
 use crate::outbox::QueuedSend;
 
 const MESSAGES: TableDefinition<(&str, i64, u64), &[u8]> = TableDefinition::new("messages");
@@ -17,6 +18,7 @@ const MSG_BY_NATIVE: TableDefinition<u64, &[u8]> = TableDefinition::new("msg_by_
 const ONEBOT_IDS: TableDefinition<i32, u64> = TableDefinition::new("onebot_ids");
 const NATIVE_BY_ONEBOT: TableDefinition<u64, i32> = TableDefinition::new("native_by_onebot");
 const FORWARD_INDEX: TableDefinition<&str, u64> = TableDefinition::new("forward_index");
+const FORWARD_NODES: TableDefinition<u64, u64> = TableDefinition::new("forward_nodes");
 const CONVERSATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("conversations");
 const UID_TO_UIN: TableDefinition<&str, u64> = TableDefinition::new("uid_to_uin");
 const UIN_TO_UID: TableDefinition<u64, &str> = TableDefinition::new("uin_to_uid");
@@ -148,6 +150,16 @@ impl MessageRepo<'_> {
             return Ok(None);
         };
         read_message_by_native(&rx, native.value())
+    }
+
+    /// Returns the stored message whose expanded forward tree holds the node record `node_msg_id`.
+    pub fn forward_node_owner(&self, node_msg_id: u64) -> Result<Option<MessageView>, EngineError> {
+        let rx = self.db.begin_read()?;
+        let nodes = rx.open_table(FORWARD_NODES)?;
+        let Some(owner) = nodes.get(node_msg_id)? else {
+            return Ok(None);
+        };
+        read_message_by_native(&rx, owner.value())
     }
 
     pub fn onebot_id_for_native(&self, native_msg_id: u64) -> Result<Option<i32>, EngineError> {
@@ -359,6 +371,7 @@ fn init_tables(db: &Database) -> Result<(), EngineError> {
         let _ = tx.open_table(ONEBOT_IDS)?;
         let _ = tx.open_table(NATIVE_BY_ONEBOT)?;
         let _ = tx.open_table(FORWARD_INDEX)?;
+        let _ = tx.open_table(FORWARD_NODES)?;
         let _ = tx.open_table(CONVERSATIONS)?;
         let _ = tx.open_table(UID_TO_UIN)?;
         let _ = tx.open_table(UIN_TO_UID)?;
@@ -492,10 +505,45 @@ fn index_forward_segments_tx(
     tx: &redb::WriteTransaction,
     msg: &NewMessage,
 ) -> Result<(), EngineError> {
-    let mut fwd = tx.open_table(FORWARD_INDEX)?;
-    for seg in &msg.segments {
-        if let MessageSegment::Forward { res_id, .. } = seg {
-            fwd.insert(res_id.as_str(), msg.native_msg_id)?;
+    let mut by_res = tx.open_table(FORWARD_INDEX)?;
+    let mut by_node = tx.open_table(FORWARD_NODES)?;
+    let mut by_name = tx.open_table(MEDIA_BY_NAME)?;
+    for card in forward_cards(&msg.segments) {
+        let res_taken = card.res_id.is_empty() || by_res.get(card.res_id)?.is_some();
+        if !res_taken {
+            by_res.insert(card.res_id, msg.native_msg_id)?;
+        }
+        for node in card.nodes.unwrap_or_default() {
+            if node.native_msg_id == 0 || node.native_msg_id == msg.native_msg_id {
+                continue;
+            }
+            let node_taken = by_node.get(node.native_msg_id)?.is_some();
+            if !node_taken {
+                by_node.insert(node.native_msg_id, msg.native_msg_id)?;
+            }
+            index_node_media_tx(&mut by_name, node)?;
+        }
+    }
+    Ok(())
+}
+
+fn index_node_media_tx(
+    by_name: &mut redb::Table<&str, &[u8]>,
+    node: &ForwardNodeView,
+) -> Result<(), EngineError> {
+    for seg in &node.segments {
+        let Some((el_id, keys)) = media_lookup_keys(seg) else {
+            continue;
+        };
+        let ptr = serde_json::to_vec(&MediaPointer {
+            native_msg_id: node.native_msg_id,
+            element_id: el_id.to_string(),
+        })?;
+        for key in keys.into_iter().flatten() {
+            let taken = by_name.get(key)?.is_some();
+            if !taken {
+                by_name.insert(key, ptr.as_slice())?;
+            }
         }
     }
     Ok(())
@@ -835,6 +883,7 @@ mod tests {
                 res_id: "res_99".into(),
                 root_msg_id: 5001,
                 summary: vec![],
+                nodes: None,
             }],
         };
         let saved = store.messages().save(&msg).expect("save");
@@ -849,6 +898,88 @@ mod tests {
                 .get_by_forward_res_id("res_99")
                 .expect("fwd")
                 .is_some()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn forward_node(native_msg_id: u64, segments: Vec<MessageSegment>) -> ForwardNodeView {
+        ForwardNodeView {
+            native_msg_id,
+            sender_uin: Some(10001),
+            sender_name: "n".into(),
+            msg_time_ms: 0,
+            segments,
+        }
+    }
+
+    fn card(res_id: &str, root_msg_id: u64, nodes: Vec<ForwardNodeView>) -> MessageSegment {
+        MessageSegment::Forward {
+            res_id: res_id.into(),
+            root_msg_id,
+            summary: vec![],
+            nodes: Some(nodes),
+        }
+    }
+
+    fn group_message(native_msg_id: u64, segments: Vec<MessageSegment>) -> NewMessage {
+        NewMessage {
+            native_msg_id,
+            conversation: ConversationId::Group { group_id: 999 },
+            peer_uid: "999".into(),
+            sender_uin: Some(12345),
+            sender_uid: "u_alice".into(),
+            sender_name: "Alice".into(),
+            sender_card: None,
+            sender_role: None,
+            msg_seq: None,
+            temp_group_id: None,
+            msg_time_ms: 1_700_000_000_000,
+            segments,
+        }
+    }
+
+    #[test]
+    fn indexes_expanded_forward_nodes_and_keeps_the_first_card_owner() {
+        let path = temp_db("fwdtree");
+        let store = EngineStore::open(&path).expect("open");
+        let image = MessageSegment::Image {
+            element_id: "e_img".into(),
+            file_name: "node.png".into(),
+            path: None,
+            md5: None,
+            size: 1,
+            is_gif: false,
+            summary: None,
+            sub_type: None,
+        };
+        let nested = card("res_nested", 7001, vec![forward_node(7002, vec![])]);
+        let tree = vec![forward_node(7001, vec![image, nested])];
+        let mut msg = group_message(5001, vec![card("res_top", 5001, tree)]);
+        store.messages().save(&msg).expect("save");
+        msg.native_msg_id = 5002;
+        msg.segments = vec![card("res_top", 5002, vec![forward_node(7001, vec![])])];
+        store.messages().save(&msg).expect("save forged");
+
+        let messages = store.messages();
+        let owner_of_res = |res: &str| {
+            messages
+                .get_by_forward_res_id(res)
+                .expect("res")
+                .map(|m| m.native_msg_id)
+        };
+        assert_eq!(owner_of_res("res_top"), Some(5001));
+        assert_eq!(owner_of_res("res_nested"), Some(5001));
+        let owner_of_node = |node: u64| {
+            messages
+                .forward_node_owner(node)
+                .expect("node")
+                .map(|m| m.native_msg_id)
+        };
+        assert_eq!(owner_of_node(7001), Some(5001));
+        assert_eq!(owner_of_node(7002), Some(5001));
+        assert_eq!(
+            messages.lookup_media_by_name("node.png").expect("media"),
+            Some((7001, "e_img".to_string()))
         );
         let _ = std::fs::remove_file(&path);
     }
