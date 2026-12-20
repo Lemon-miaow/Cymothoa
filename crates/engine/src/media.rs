@@ -1238,6 +1238,7 @@ pub(crate) mod tests {
             onebot_id: 1,
             native_msg_id: 77,
             conversation: ConversationId::Group { group_id: 1 },
+            peer_name: String::new(),
             sender_uin: Some(100),
             sender_uid: "u1".into(),
             sender_name: "A".into(),

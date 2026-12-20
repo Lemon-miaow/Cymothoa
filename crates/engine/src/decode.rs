@@ -41,6 +41,7 @@ pub struct DecodedMessage {
     pub chat_type: ChatType,
     pub peer_uid: String,
     pub peer_uin: Option<u64>,
+    pub peer_name: String,
     pub sender_uid: String,
     pub sender_uin: Option<u64>,
     pub sender_name: String,
@@ -58,6 +59,7 @@ impl DecodedMessage {
             native_msg_id: self.native_msg_id,
             conversation,
             peer_uid: self.peer_uid,
+            peer_name: self.peer_name,
             sender_uin: self.sender_uin,
             sender_uid: self.sender_uid,
             sender_name: self.sender_name,
@@ -84,8 +86,9 @@ pub fn decode_raw_message(raw: &Value) -> Result<DecodedMessage, EngineError> {
     let peer_uin = parse_u64_field(raw, "peerUin").filter(|&u| u > 0);
     let sender_uid = field_str(raw, "senderUid").unwrap_or_default();
     let sender_uin = parse_u64_field(raw, "senderUin").filter(|&u| u > 0);
-    let sender_name = first_non_empty(raw, &["sendMemberName", "sendNickName", "peerName"]);
-    let sender_card = field_str(raw, "sendMemberName").filter(|s| !s.is_empty());
+    let from_peer = sender_uid == peer_uid;
+    let (peer_name, sender_name, sender_card) =
+        decode_names(raw, chat_type == ChatType::Group, from_peer);
     let sender_role = decode_role(raw.get("roleType").and_then(Value::as_u64));
     let msg_seq = parse_u64_field(raw, "msgSeq").filter(|&s| s > 0);
     let temp_group_id = (chat_type == ChatType::Temp)
@@ -109,6 +112,7 @@ pub fn decode_raw_message(raw: &Value) -> Result<DecodedMessage, EngineError> {
         chat_type,
         peer_uid,
         peer_uin,
+        peer_name,
         sender_uid,
         sender_uin,
         sender_name,
@@ -569,6 +573,17 @@ fn first_non_empty(obj: &Value, keys: &[&str]) -> String {
     String::new()
 }
 
+/// Returns (peer name, QQ nickname, group card); only a private peer's own messages borrow `peerName` as nickname.
+fn decode_names(raw: &Value, is_group: bool, from_peer: bool) -> (String, String, Option<String>) {
+    let peer_name = first_non_empty(raw, &["peerName"]);
+    let mut nickname = first_non_empty(raw, &["sendNickName", "sendMemberName"]);
+    if nickname.is_empty() && !is_group && from_peer {
+        nickname.clone_from(&peer_name);
+    }
+    let card = field_str(raw, "sendMemberName").filter(|s| !s.is_empty());
+    (peer_name, nickname, card)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,6 +686,29 @@ mod tests {
             }
         ));
         assert!(matches!(d.segments[2], MessageSegment::Json { .. }));
+    }
+
+    #[test]
+    fn splits_group_name_nickname_and_card() {
+        let names = |raw: Value| {
+            let d = decode_raw_message(&raw).expect("decode");
+            (d.peer_name, d.sender_name, d.sender_card)
+        };
+        let group = json!({ "msgId": "1", "chatType": 2, "peerUid": "555", "senderUid": "u_a",
+            "peerName": "测试群", "sendNickName": "Alice", "sendMemberName": "群名片" });
+        let named = (
+            "测试群".to_string(),
+            "Alice".to_string(),
+            Some("群名片".to_string()),
+        );
+        assert_eq!(names(group), named);
+        let bare = json!({ "msgId": "2", "chatType": 2, "peerUid": "555", "senderUid": "u_a",
+            "peerName": "测试群", "sendNickName": "", "sendMemberName": "" });
+        assert_eq!(names(bare), ("测试群".to_string(), String::new(), None));
+        let friend = json!({ "msgId": "3", "chatType": 1, "peerUid": "u_f", "senderUid": "u_f", "peerName": "Bob" });
+        assert_eq!(names(friend), ("Bob".to_string(), "Bob".to_string(), None));
+        let mine = json!({ "msgId": "4", "chatType": 1, "peerUid": "u_f", "senderUid": "u_me", "peerName": "Bob" });
+        assert_eq!(names(mine), ("Bob".to_string(), String::new(), None));
     }
 
     #[test]

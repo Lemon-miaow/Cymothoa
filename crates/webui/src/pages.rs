@@ -6,8 +6,8 @@ use maud::{Markup, PreEscaped, html};
 
 use crate::assets::render_qr_svg;
 use crate::view::{
-    NavSection, alert_badge, format_account, format_conversation, outbox_badge, session_badge,
-    session_phase, summarize_segments,
+    NavSection, alert_badge, format_account, format_conversation, format_conversation_named,
+    format_sender, outbox_badge, session_badge, session_phase, summarize_segments,
 };
 use crate::widgets::{badge, bare_shell, brand_emblem, card, card_with_action, page_shell};
 
@@ -334,8 +334,8 @@ fn render_messages_table(messages: &[MessageView]) -> Markup {
                         @for m in messages {
                             tr {
                                 td class="mono muted" { "#" (m.onebot_id) }
-                                td { code { (format_conversation(m.conversation)) } }
-                                td { (format_account(m.sender_uin, &m.sender_name)) }
+                                td { (format_conversation_named(m.conversation, &m.peer_name)) }
+                                td { (format_sender(m.sender_uin, &m.sender_name, m.sender_card.as_deref())) }
                                 td class="msg-text" {
                                     (summarize_segments(&m.segments))
                                     (render_image_previews(m))

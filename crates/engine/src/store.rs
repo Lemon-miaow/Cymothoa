@@ -42,6 +42,7 @@ pub struct NewMessage {
     pub native_msg_id: u64,
     pub conversation: ConversationId,
     pub peer_uid: String,
+    pub peer_name: String,
     pub sender_uin: Option<u64>,
     pub sender_uid: String,
     pub sender_name: String,
@@ -566,6 +567,7 @@ fn upsert_conversation_tx(
         .and_then(|v| serde_json::from_slice::<ConversationRecord>(v.value()).ok())
         .map(|r| r.title);
     let title = match msg.conversation {
+        _ if !msg.peer_name.is_empty() => msg.peer_name.clone(),
         ConversationId::Group { group_id } => {
             existing_title.unwrap_or_else(|| format!("Group {group_id}"))
         }
@@ -688,6 +690,7 @@ fn build_message_view(msg: &NewMessage, onebot_id: i32) -> MessageView {
         onebot_id,
         native_msg_id: msg.native_msg_id,
         conversation: msg.conversation,
+        peer_name: msg.peer_name.clone(),
         sender_uin: msg.sender_uin,
         sender_uid: msg.sender_uid.clone(),
         sender_name: msg.sender_name.clone(),
@@ -982,6 +985,7 @@ mod tests {
             native_msg_id: 5001,
             conversation: ConversationId::Group { group_id: 999 },
             peer_uid: "999".into(),
+            peer_name: "测试群".into(),
             sender_uin: Some(12345),
             sender_uid: "u_alice".into(),
             sender_name: "Alice".into(),
@@ -999,6 +1003,8 @@ mod tests {
         };
         let saved = store.messages().save(&msg).expect("save");
         assert_eq!(saved.onebot_id, 1);
+        let reread = store.messages().get_by_onebot_id(1).expect("get");
+        assert_eq!(reread.map(|m| m.peer_name).as_deref(), Some("测试群"));
         assert_eq!(
             store.identities().lookup_uin("u_alice").expect("uin"),
             Some(12345)
@@ -1037,6 +1043,7 @@ mod tests {
             native_msg_id,
             conversation: ConversationId::Group { group_id: 999 },
             peer_uid: "999".into(),
+            peer_name: String::new(),
             sender_uin: Some(12345),
             sender_uid: "u_alice".into(),
             sender_name: "Alice".into(),
@@ -1124,6 +1131,7 @@ mod tests {
             native_msg_id: 7000 + idx,
             conversation: ConversationId::Group { group_id: 42 },
             peer_uid: "42".into(),
+            peer_name: String::new(),
             sender_uin: Some(100),
             sender_uid: "u_100".into(),
             sender_name: "U".into(),

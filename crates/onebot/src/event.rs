@@ -65,6 +65,9 @@ fn attach_conversation_fields(payload: &mut Value, msg: &MessageView, post_type:
             map.insert("message_type".into(), json!("group"));
             map.insert("sub_type".into(), json!("normal"));
             map.insert("group_id".into(), json!(group_id));
+            if !msg.peer_name.is_empty() {
+                map.insert("group_name".into(), json!(msg.peer_name));
+            }
         }
         ConversationId::Private { uin } => {
             map.insert("message_type".into(), json!("private"));
@@ -339,6 +342,7 @@ mod tests {
             onebot_id: 1,
             native_msg_id: 10,
             conversation: ConversationId::Group { group_id: 99 },
+            peer_name: String::new(),
             sender_uin: None,
             sender_uid: "u_pending".into(),
             sender_name: "Unknown".into(),
@@ -359,6 +363,7 @@ mod tests {
             onebot_id: 7,
             native_msg_id: 700,
             conversation: ConversationId::Private { uin: 20002 },
+            peer_name: String::new(),
             sender_uin: Some(10001),
             sender_uid: "u_self".into(),
             sender_name: "Bot".into(),
@@ -376,6 +381,33 @@ mod tests {
         assert_eq!(ev["message"], "pong");
         assert_eq!(ev["sub_type"], "group");
         assert_eq!(ev["message_seq"], 55);
+    }
+
+    #[test]
+    fn group_events_carry_group_name_nickname_and_card() {
+        let mut msg = MessageView {
+            onebot_id: 8,
+            native_msg_id: 800,
+            conversation: ConversationId::Group { group_id: 555 },
+            peer_name: "测试群".into(),
+            sender_uin: Some(10002),
+            sender_uid: "u_a".into(),
+            sender_name: "Alice".into(),
+            sender_card: Some("群名片".into()),
+            sender_role: Some("member".into()),
+            msg_seq: None,
+            temp_group_id: None,
+            msg_time_ms: 1_700_000_000_000,
+            segments: vec![MessageSegment::Text { text: "hi".into() }],
+            recalled: false,
+        };
+        let ev = encode_message_event(&msg, 10001, None, MessageFormat::Array).expect("encoded");
+        assert_eq!(ev["group_name"], "测试群");
+        assert_eq!(ev["sender"]["nickname"], "Alice");
+        assert_eq!(ev["sender"]["card"], "群名片");
+        msg.peer_name.clear();
+        let ev = encode_message_event(&msg, 10001, None, MessageFormat::Array).expect("encoded");
+        assert!(ev.get("group_name").is_none());
     }
 
     #[test]

@@ -683,7 +683,7 @@ fn send_reply(tx: oneshot::Sender<ControlReply>, reply: ControlReply) {
 
 fn get_single_message(rt: &EngineRuntime, onebot_id: i32) -> ControlReply {
     match rt.store.messages().get_by_onebot_id(onebot_id) {
-        Ok(Some(msg)) => ControlReply::Ok(ControlData::Message(msg)),
+        Ok(Some(msg)) => ControlReply::Ok(ControlData::Message(Box::new(msg))),
         Ok(None) => err_reply(ErrorCode::NotFound, "message not found"),
         Err(e) => err_reply(ErrorCode::Internal, e.to_string()),
     }
@@ -1672,6 +1672,7 @@ mod tests {
             native_msg_id: 5001,
             conversation: ConversationId::Group { group_id: 999 },
             peer_uid: "999".into(),
+            peer_name: String::new(),
             sender_uin: Some(1),
             sender_uid: "u1".into(),
             sender_name: "a".into(),

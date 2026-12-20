@@ -174,7 +174,7 @@ pub enum ControlData {
     LoginList {
         accounts: Vec<LoginAccount>,
     },
-    Message(MessageView),
+    Message(Box<MessageView>),
     Messages {
         messages: Vec<MessageView>,
     },

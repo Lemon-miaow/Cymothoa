@@ -1,4 +1,6 @@
-use control::{AlertSeverity, ConversationId, MessageSegment, OutboxStatus};
+use std::collections::HashMap;
+
+use control::{AlertSeverity, ConversationId, MessageSegment, MessageView, OutboxStatus};
 
 pub struct StatusBadge {
     pub label: &'static str,
@@ -138,6 +140,54 @@ pub fn format_conversation(conv: ConversationId) -> String {
     }
 }
 
+pub fn format_conversation_named(conv: ConversationId, name: &str) -> String {
+    match (conv, name.trim()) {
+        (_, "") => format_conversation(conv),
+        (ConversationId::Group { group_id }, name) => format!("群聊 {name} ({group_id})"),
+        (ConversationId::Private { uin }, name) => format!("私聊 {name} ({uin})"),
+    }
+}
+
+/// Shows the group card first and keeps the nickname beside it when the two differ.
+pub fn format_sender(uin: Option<u64>, nickname: &str, card: Option<&str>) -> String {
+    let name = match (card.unwrap_or("").trim(), nickname.trim()) {
+        ("", nick) => nick.to_string(),
+        (card, "") => card.to_string(),
+        (card, nick) if card == nick => card.to_string(),
+        (card, nick) => format!("{card} · {nick}"),
+    };
+    let id = uin.map_or_else(|| "QQ 号未解析".to_string(), |u| u.to_string());
+    if name.is_empty() {
+        id
+    } else {
+        format!("{name} ({id})")
+    }
+}
+
+/// Fills empty `peer_name`s from the same conversation on the page, a private peer's own nickname, or `groups`.
+pub fn fill_peer_names(msgs: &mut [MessageView], groups: &HashMap<u64, String>) {
+    let mut known: HashMap<ConversationId, String> = HashMap::new();
+    for m in msgs.iter() {
+        let name = match m.conversation {
+            _ if !m.peer_name.is_empty() => &m.peer_name,
+            ConversationId::Private { uin } if m.sender_uin == Some(uin) => &m.sender_name,
+            _ => continue,
+        };
+        if !name.is_empty() {
+            known.entry(m.conversation).or_insert_with(|| name.clone());
+        }
+    }
+    for m in msgs.iter_mut().filter(|m| m.peer_name.is_empty()) {
+        let listed = match m.conversation {
+            ConversationId::Group { group_id } => groups.get(&group_id),
+            ConversationId::Private { .. } => None,
+        };
+        if let Some(name) = known.get(&m.conversation).or(listed) {
+            m.peer_name.clone_from(name);
+        }
+    }
+}
+
 pub fn format_account(uin: Option<u64>, nickname: &str) -> String {
     match uin {
         Some(id) if !nickname.is_empty() => format!("{nickname} ({id})"),
@@ -186,4 +236,73 @@ pub fn summarize_segments(segments: &[MessageSegment]) -> String {
         parts.push(piece);
     }
     parts.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(
+        conversation: ConversationId,
+        peer_name: &str,
+        sender_uin: u64,
+        sender_name: &str,
+    ) -> MessageView {
+        MessageView {
+            onebot_id: 1,
+            native_msg_id: 1,
+            conversation,
+            peer_name: peer_name.into(),
+            sender_uin: Some(sender_uin),
+            sender_uid: String::new(),
+            sender_name: sender_name.into(),
+            sender_card: None,
+            sender_role: None,
+            msg_seq: None,
+            temp_group_id: None,
+            msg_time_ms: 0,
+            segments: vec![],
+            recalled: false,
+        }
+    }
+
+    #[test]
+    fn labels_conversations_and_senders_with_names() {
+        let group = ConversationId::Group { group_id: 555 };
+        assert_eq!(
+            format_conversation_named(group, "测试群"),
+            "群聊 测试群 (555)"
+        );
+        assert_eq!(format_conversation_named(group, " "), "群聊 555");
+        let friend = ConversationId::Private { uin: 7 };
+        assert_eq!(format_conversation_named(friend, "Bob"), "私聊 Bob (7)");
+        assert_eq!(
+            format_sender(Some(1), "Alice", Some("群名片")),
+            "群名片 · Alice (1)"
+        );
+        assert_eq!(format_sender(Some(1), "Alice", Some("Alice")), "Alice (1)");
+        assert_eq!(format_sender(Some(1), "", Some("群名片")), "群名片 (1)");
+        assert_eq!(format_sender(Some(1), "", None), "1");
+        assert_eq!(format_sender(None, "Alice", None), "Alice (QQ 号未解析)");
+    }
+
+    #[test]
+    fn fills_missing_peer_names_from_page_and_group_list() {
+        let (g1, g2) = (
+            ConversationId::Group { group_id: 1 },
+            ConversationId::Group { group_id: 2 },
+        );
+        let friend = ConversationId::Private { uin: 7 };
+        let mut msgs = vec![
+            msg(g1, "", 11, "b"),
+            msg(g1, "新群名", 10, "a"),
+            msg(g2, "", 12, "c"),
+            msg(friend, "", 99, "me"),
+            msg(friend, "", 7, "Bob"),
+        ];
+        let groups = HashMap::from([(1, "旧群名".to_string()), (2, "二群".to_string())]);
+        fill_peer_names(&mut msgs, &groups);
+        let names: Vec<&str> = msgs.iter().map(|m| m.peer_name.as_str()).collect();
+        assert_eq!(names, ["新群名", "新群名", "二群", "Bob", "Bob"]);
+    }
 }

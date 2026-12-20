@@ -40,7 +40,7 @@
 | 事件 (`post_type` / `notice_type` / `request_type`) | 状态 | 说明 |
 | :--- | :--- | :--- |
 | `meta_event`: `lifecycle.connect` / `heartbeat` | 已实机验证 | 按适配器心跳周期独立触发 |
-| `message`: `private` (`friend` / `group`) / `group` (`normal`) | 已实机验证 | 附带 `card`、`role`、`message_seq`、`temp_source`；群消息发送者 uid 未缓存时按群拉取一次成员列表并写入整批 uid↔uin（每群 60 秒冷却），仍解析不出的计入状态页 `dropped_unresolved`（成员列表兜底尚未实机验证） |
+| `message`: `private` (`friend` / `group`) / `group` (`normal`) | 已实机验证 | 附带 `card`、`role`、`message_seq`、`temp_source`；`sender.nickname` 为 QQ 昵称、`sender.card` 为群名片；群消息附带宿主 `peerName` 给出的 `group_name`（NapCat 扩展字段，宿主未给时省略）；群消息发送者 uid 未缓存时按群拉取一次成员列表并写入整批 uid↔uin（每群 60 秒冷却），仍解析不出的计入状态页 `dropped_unresolved`（成员列表兜底尚未实机验证） |
 | `notice`: `group_recall` / `friend_recall` | 已实机验证 | 撤回事件同步更新本地状态；同一条消息只在首次标记撤回时上报一次，手表无 `operatorUid` 的兜底撤回推迟 1.5 秒让带操作者的灰条先上报（去重与延迟尚未实机复验） |
 | `notice`: `group_increase` / `group_admin` / `group_upload` | 官方 N-API 支持 | 经 `bridge.js` 群与文件监听转发；`group_increase` 的 `sub_type` 按灰条 `memberAdd.showType` 判定：2–7（扫码、邀请）记 `invite` 并取邀请人为 `operator_id`，其余记 `approve`，8（已是成员）不上报；`showType` 序号与各分支字段路径来自宿主枚举定义，尚无实机样本 |
 | `notice`: `group_ban` | 官方 N-API 支持 | 来自禁言灰条；全员禁言上报 `user_id` 0、`duration` -1，解除记 `lift_ban`、`duration` 0；灰条成员与操作者 uid 未缓存时按群拉取成员列表补全 |

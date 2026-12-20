@@ -207,8 +207,12 @@ pub struct MessageView {
     pub onebot_id: i32,
     pub native_msg_id: u64,
     pub conversation: ConversationId,
+    /// Group name for group chats, the peer's name otherwise; empty when the host sent none.
+    #[serde(default)]
+    pub peer_name: String,
     pub sender_uin: Option<u64>,
     pub sender_uid: String,
+    /// QQ nickname; the group card lives in `sender_card`.
     pub sender_name: String,
     #[serde(default)]
     pub sender_card: Option<String>,

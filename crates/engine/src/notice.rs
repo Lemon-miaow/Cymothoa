@@ -1277,6 +1277,7 @@ mod tests {
             native_msg_id,
             conversation: ConversationId::Group { group_id: 555 },
             peer_uid: "555".into(),
+            peer_name: String::new(),
             sender_uin,
             sender_uid: "u_s".into(),
             sender_name: "s".into(),

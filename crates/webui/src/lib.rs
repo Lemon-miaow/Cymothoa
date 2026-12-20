@@ -13,7 +13,7 @@ pub mod screen_ws;
 pub mod view;
 pub mod widgets;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -29,8 +29,8 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use control::{
-    ControlClient, ControlCommand, ControlData, ControlError, CymothoaConfig, LogRing,
-    MessageOrder, OutSegment, OutboxConfig, WebUiConfig, is_source_allowed,
+    ControlClient, ControlCommand, ControlData, ControlError, ConversationId, CymothoaConfig,
+    LogRing, MessageOrder, OutSegment, OutboxConfig, WebUiConfig, is_source_allowed,
 };
 use serde::Deserialize;
 
@@ -41,10 +41,15 @@ use crate::access::{
 use crate::assets::{APP_CSS, APP_JS};
 use crate::hooks::{ActionRunner, NetworkAdmin, StaticNetworkAdmin, UnwiredActionRunner};
 use crate::view::{
-    format_conversation, format_conversation_key, parse_conversation_filter, parse_debug_target,
+    fill_peer_names, format_conversation, format_conversation_key, format_conversation_named,
+    parse_conversation_filter, parse_debug_target,
 };
 
 const SCREEN_CACHE_TTL: Duration = Duration::from_millis(500);
+const GROUP_NAME_TTL: Duration = Duration::from_secs(300);
+const GROUP_NAME_WAIT: Duration = Duration::from_secs(3);
+
+pub type GroupNameCache = Arc<tokio::sync::Mutex<Option<(Instant, HashMap<u64, String>)>>>;
 
 pub struct CachedScreen {
     pub captured_at: Instant,
@@ -66,6 +71,7 @@ pub struct WebUiState {
     pub actions: Arc<dyn ActionRunner>,
     pub takeover: Arc<AtomicBool>,
     pub live_slots: Arc<tokio::sync::Semaphore>,
+    pub group_names: GroupNameCache,
 }
 
 impl WebUiState {
@@ -97,6 +103,7 @@ impl WebUiState {
             actions: Arc::new(UnwiredActionRunner),
             takeover: Arc::new(AtomicBool::new(false)),
             live_slots: Arc::new(tokio::sync::Semaphore::new(screen_live::MAX_LIVE_VIEWERS)),
+            group_names: GroupNameCache::default(),
         }
     }
 
@@ -410,25 +417,53 @@ async fn messages_handler(
         order: MessageOrder::Recent,
         limit: 50,
     };
-    let msgs = match state.client.request(cmd).await {
+    let mut msgs = match state.client.request(cmd).await {
         Ok(ControlData::Messages { messages }) => messages,
         _ => Vec::new(),
     };
+    fill_peer_names(&mut msgs, &HashMap::new());
+    let unnamed_group = msgs
+        .iter()
+        .any(|m| m.peer_name.is_empty() && matches!(m.conversation, ConversationId::Group { .. }));
+    if unnamed_group {
+        fill_peer_names(&mut msgs, &group_names(&state).await);
+    }
     let mut conv_map = BTreeMap::new();
     for m in &msgs {
-        conv_map.insert(
-            format_conversation_key(m.conversation),
-            format_conversation(m.conversation),
-        );
+        conv_map
+            .entry(format_conversation_key(m.conversation))
+            .or_insert_with(|| format_conversation_named(m.conversation, &m.peer_name));
     }
     if let Some(conv) = conversation {
-        conv_map.insert(format_conversation_key(conv), format_conversation(conv));
+        conv_map
+            .entry(format_conversation_key(conv))
+            .or_insert_with(|| format_conversation(conv));
     }
     let next_cursor = (msgs.len() >= 50)
         .then(|| msgs.last().map(|m| m.onebot_id))
         .flatten();
     let conv_options: Vec<(String, String)> = conv_map.into_iter().collect();
     pages::render_messages(&msgs, q.conv.as_deref(), next_cursor, &conv_options)
+}
+
+/// Group names for messages stored before names were recorded; failures keep the old list until the TTL passes.
+async fn group_names(state: &WebUiState) -> HashMap<u64, String> {
+    let mut cache = state.group_names.lock().await;
+    if let Some((at, names)) = cache.as_ref()
+        && at.elapsed() < GROUP_NAME_TTL
+    {
+        return names.clone();
+    }
+    let request = state.client.request(ControlCommand::GetGroups);
+    let names = match tokio::time::timeout(GROUP_NAME_WAIT, request).await {
+        Ok(Ok(ControlData::Groups { groups })) => groups
+            .into_iter()
+            .map(|g| (g.group_id, g.group_name))
+            .collect(),
+        _ => cache.take().map(|(_, names)| names).unwrap_or_default(),
+    };
+    *cache = Some((Instant::now(), names.clone()));
+    names
 }
 
 async fn outbox_handler(State(state): State<WebUiState>) -> impl IntoResponse {
@@ -722,6 +757,7 @@ mod tests {
             onebot_id: 1,
             native_msg_id: 10,
             conversation: ConversationId::Group { group_id: 99 },
+            peer_name: "<i>群</i>".into(),
             sender_uin: Some(12345),
             sender_uid: "u1".into(),
             sender_name: "<script>alert(1)</script>".into(),
@@ -750,6 +786,7 @@ mod tests {
         let html = pages::render_messages(&[msg], None, Some(1), &[]).into_string();
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("群聊 &lt;i&gt;群&lt;/i&gt; (99)"));
         assert!(html.contains("/media/10/e1"));
 
         let login = LoginStateView {
