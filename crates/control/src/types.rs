@@ -72,6 +72,8 @@ pub enum MessageSegment {
     Reply {
         native_msg_id: u64,
         onebot_id: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
     },
     Image {
         element_id: String,

@@ -12,7 +12,7 @@ use bridge::{
 use control::{
     AlertSeverity, ControlCommand, ControlData, ControlEvent, ControlReply, ConversationId,
     EngineStatusView, ErrorCode, ForwardNode, FriendInfo, GroupAdminAction, GroupInfo,
-    LoginAccount, LoginStateView, MediaConfig, MessageSegment, MessageView, OutSegment,
+    LoginAccount, LoginStateView, MediaConfig, MediaView, MessageSegment, MessageView, OutSegment,
     OutboxConfig,
 };
 use serde_json::Value;
@@ -38,7 +38,8 @@ use crate::notice::{
     spawn_message_notices, spawn_recall_notice,
 };
 use crate::outbox::{OutboxScheduler, QueuedSend};
-use crate::store::{AlertFilter, EngineStore, NewMessage};
+use crate::refs::resolve_segment_refs;
+use crate::store::{AlertFilter, EngineStore};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const FORWARD_QUERY_BUDGET: Duration = Duration::from_secs(30);
@@ -383,22 +384,9 @@ async fn persist_raw_message(
             .await
             .or(fallback_sender_uin);
     }
-    resolve_segment_refs(store, bridge, &mut decoded.segments).await;
+    resolve_segment_refs(store, bridge, conversation, &mut decoded.segments).await;
     expand_cards_of_new_message(store, bridge, conversation, &mut decoded).await;
-    let new_msg = NewMessage {
-        native_msg_id: decoded.native_msg_id,
-        conversation,
-        peer_uid: decoded.peer_uid,
-        sender_uin: decoded.sender_uin,
-        sender_uid: decoded.sender_uid,
-        sender_name: decoded.sender_name,
-        sender_card: decoded.sender_card,
-        sender_role: decoded.sender_role,
-        msg_seq: decoded.msg_seq,
-        temp_group_id: decoded.temp_group_id,
-        msg_time_ms: decoded.msg_time_ms,
-        segments: decoded.segments,
-    };
+    let new_msg = decoded.into_new_message(conversation);
     let (view, is_new) = store.messages().save_if_new(&new_msg).ok()?;
     if is_new {
         let _ = event_tx.send(ControlEvent::Message(view.clone()));
@@ -471,35 +459,6 @@ async fn resolve_conversation(
                 None => resolve_uid_to_uin(store, bridge, peer_uid).await,
             }?;
             Some(ConversationId::Private { uin })
-        }
-    }
-}
-
-async fn resolve_segment_refs(
-    store: &EngineStore,
-    bridge: &BridgeHandle,
-    segments: &mut [MessageSegment],
-) {
-    for seg in segments {
-        match seg {
-            MessageSegment::At {
-                uin,
-                uid: Some(uid),
-                all: false,
-            } if uin.is_none() => {
-                *uin = resolve_uid_to_uin(store, bridge, uid).await;
-            }
-            MessageSegment::Reply {
-                native_msg_id,
-                onebot_id,
-            } if onebot_id.is_none() => {
-                *onebot_id = store
-                    .messages()
-                    .onebot_id_for_native(*native_msg_id)
-                    .ok()
-                    .flatten();
-            }
-            _ => {}
         }
     }
 }
@@ -915,20 +874,30 @@ async fn execute_get_media_by_file(
         Ok(dir) => dir,
         Err(e) => return err_reply(ErrorCode::NotReady, e.to_string()),
     };
-    match crate::transcode::decode_audio_to_format(
-        std::path::Path::new(&media.local_path),
-        fmt,
-        &out_dir,
-    )
-    .await
+    match crate::transcode::decode_audio_to_format(Path::new(&media.local_path), fmt, &out_dir)
+        .await
     {
         Ok(converted) => {
-            media.local_path = converted.to_string_lossy().into_owned();
+            if converted != Path::new(&media.local_path) {
+                retarget_media(&mut media, &converted, fmt);
+            }
             ControlReply::Ok(ControlData::Media(media))
         }
         Err(EngineError::NotReady(m)) => err_reply(ErrorCode::NotReady, m),
         Err(e) => err_reply(ErrorCode::InvalidArgument, e.to_string()),
     }
+}
+
+/// Points a media view at its transcoded copy, whose size, name and hashes differ from the original.
+fn retarget_media(view: &mut MediaView, converted: &Path, fmt: &str) {
+    view.local_path = converted.to_string_lossy().into_owned();
+    view.size = std::fs::metadata(converted).map_or(0, |meta| meta.len());
+    view.file_name = Path::new(&view.file_name)
+        .with_extension(fmt)
+        .to_string_lossy()
+        .into_owned();
+    view.md5 = None;
+    view.sha256 = None;
 }
 
 async fn execute_upload_file(ctx: &AsyncCtx, upload: FileUpload) -> ControlReply {
@@ -1649,6 +1618,30 @@ mod tests {
     use super::*;
     use crate::identity::tests::member_list_host;
     use crate::media::tests::rpc_bridge;
+    use crate::store::NewMessage;
+
+    #[test]
+    fn transcoded_records_report_the_converted_file() {
+        let dir = std::env::temp_dir().join(format!("cym_retarget_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let converted = dir.join("x.mp3");
+        std::fs::write(&converted, b"12345").expect("write");
+        let mut view = MediaView {
+            native_msg_id: 1,
+            element_id: "e".into(),
+            file_name: "a.amr".into(),
+            local_path: "/orig/a.amr".into(),
+            size: 999,
+            sha256: Some("s".into()),
+            md5: Some("m".into()),
+        };
+        retarget_media(&mut view, &converted, "mp3");
+        assert_eq!(view.size, 5);
+        assert_eq!(view.file_name, "a.mp3");
+        assert_eq!(view.local_path, converted.to_string_lossy());
+        assert_eq!((view.md5, view.sha256), (None, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn forward_store(label: &str) -> (EngineStore, PathBuf) {
         let db = std::env::temp_dir().join(format!("cym_run_{label}_{}.redb", std::process::id()));

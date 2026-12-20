@@ -107,10 +107,12 @@ fn build_group_file_action(action: &str, group_id: u64, params: &Value) -> Optio
         "get_group_root_files" => Some(FileAction::GetFiles {
             group_id,
             folder_id: None,
+            limit: file_count(params),
         }),
         "get_group_files_by_folder" => Some(FileAction::GetFiles {
             group_id,
-            folder_id: param_str(params, "folder_id"),
+            folder_id: first_param(params, &["folder_id", "folder"]),
+            limit: file_count(params),
         }),
         "create_group_file_folder" => Some(FileAction::CreateFolder {
             group_id,
@@ -163,6 +165,12 @@ fn first_param(params: &Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|k| param_str(params, k))
 }
 
+fn file_count(params: &Value) -> Option<u32> {
+    param_u64(params, "file_count")
+        .filter(|&n| n > 0)
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
 fn parent_directory(params: &Value) -> String {
     first_param(params, &["current_parent_directory", "parent_directory"])
         .unwrap_or_else(|| "/".into())
@@ -182,6 +190,9 @@ async fn handle_get_media(
     } else {
         None
     };
+    let converted = out_format
+        .as_deref()
+        .is_some_and(|f| !f.eq_ignore_ascii_case("silk"));
     match client
         .request(ControlCommand::GetMediaByFile {
             file_key,
@@ -189,18 +200,23 @@ async fn handle_get_media(
         })
         .await
     {
-        Ok(ControlData::Media(m)) => {
-            let url = media_base.map(|b| media_url(b, &m));
-            OneBotResponse::ok(json!({
-                "file": m.local_path,
-                "url": url,
-                "file_size": m.size,
-                "file_name": m.file_name,
-            }))
-        }
+        Ok(ControlData::Media(m)) => OneBotResponse::ok(media_body(&m, media_base, converted)),
         Ok(_) => OneBotResponse::err(1500, "unexpected reply"),
         Err(e) => map_ctrl_err(e),
     }
+}
+
+/// The media route serves only the original file, so a converted record gets no URL.
+fn media_body(m: &MediaView, media_base: Option<&str>, converted: bool) -> Value {
+    let mut body = json!({
+        "file": m.local_path,
+        "file_size": m.size,
+        "file_name": m.file_name,
+    });
+    if !converted {
+        body["url"] = json!(media_base.map(|b| media_url(b, m)));
+    }
+    body
 }
 
 async fn handle_upload(
@@ -228,4 +244,55 @@ async fn handle_upload(
         folder: param_str(params, "folder").or_else(|| param_str(params, "folder_id")),
     };
     unwrap_json_reply(client.request(cmd).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record() -> MediaView {
+        MediaView {
+            native_msg_id: 7,
+            element_id: "e1".into(),
+            file_name: "a.mp3".into(),
+            local_path: "/m/a.mp3".into(),
+            size: 5,
+            sha256: None,
+            md5: None,
+        }
+    }
+
+    #[test]
+    fn converted_records_carry_no_url_to_the_original_file() {
+        let base = Some("http://h:1");
+        assert!(media_body(&record(), base, true).get("url").is_none());
+        let plain = media_body(&record(), base, false);
+        assert_eq!(plain["url"], "http://h:1/media/7/e1");
+        assert_eq!(plain["file_size"], 5);
+        assert_eq!(plain["file_name"], "a.mp3");
+    }
+
+    #[test]
+    fn group_file_listing_reads_file_count_and_folder_alias() {
+        assert_eq!(
+            build_group_file_action(
+                "get_group_files_by_folder",
+                1,
+                &json!({ "folder": "/abc", "file_count": 30 })
+            ),
+            Some(FileAction::GetFiles {
+                group_id: 1,
+                folder_id: Some("/abc".into()),
+                limit: Some(30),
+            })
+        );
+        assert_eq!(
+            build_group_file_action("get_group_root_files", 1, &json!({})),
+            Some(FileAction::GetFiles {
+                group_id: 1,
+                folder_id: None,
+                limit: None,
+            })
+        );
+    }
 }

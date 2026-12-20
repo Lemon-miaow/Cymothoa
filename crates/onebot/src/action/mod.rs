@@ -51,11 +51,8 @@ pub async fn dispatch_action(
     media_base: Option<&str>,
 ) -> OneBotResponse {
     let canonical = strip_action_suffix(action);
-    if matches!(
-        canonical,
-        "send_packet" | "nc_get_packet_status" | "get_rkey"
-    ) {
-        return OneBotResponse::err(1501, "packet-layer action outside Cymothoa architecture");
+    if let Some(reason) = unsupported_reason(canonical) {
+        return OneBotResponse::err(1501, reason);
     }
     if let Some(resp) = account::dispatch(client, canonical, params).await {
         return resp;
@@ -73,6 +70,21 @@ pub async fn dispatch_action(
         return resp;
     }
     OneBotResponse::err(1404, format!("unsupported action: {action}"))
+}
+
+fn unsupported_reason(action: &str) -> Option<&'static str> {
+    match action {
+        "send_packet" | "nc_get_packet_status" | "get_rkey" => {
+            Some("packet-layer action outside Cymothoa architecture")
+        }
+        "set_group_anonymous" | "set_group_anonymous_ban" => Some(
+            "anonymous chat is retired server-side and neither host kernel exposes a working switch or ban call",
+        ),
+        "set_group_special_title" => Some(
+            "neither host kernel has a confirmed member special title setter; NapCat sets it with a raw OIDB packet",
+        ),
+        _ => None,
+    }
 }
 
 fn strip_action_suffix(action: &str) -> &str {
@@ -110,14 +122,22 @@ pub(crate) fn param_str(params: &Value, key: &str) -> Option<String> {
     params.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
+/// Reads a flag sent as a JSON bool, a 0/1 number, or a `true`/`false`/`1`/`0` string.
 pub(crate) fn param_bool(params: &Value, key: &str, default: bool) -> bool {
-    params
-        .get(key)
-        .and_then(|v| {
-            v.as_bool()
-                .or_else(|| v.as_str().and_then(|s| s.parse::<bool>().ok()))
-        })
-        .unwrap_or(default)
+    let Some(val) = params.get(key) else {
+        return default;
+    };
+    let parsed = match val {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => n.as_i64().map(|n| n != 0),
+        Value::String(s) => match s.as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    };
+    parsed.unwrap_or(default)
 }
 
 pub(crate) fn param_u64(params: &Value, key: &str) -> Option<u64> {
@@ -170,6 +190,37 @@ mod tests {
             strip_action_suffix("send_group_msg_async"),
             "send_group_msg"
         );
+    }
+
+    #[tokio::test]
+    async fn host_less_actions_get_1501_and_unknown_names_get_1404() {
+        let client = ControlClient::new("/tmp/nonexistent_cym_act.sock");
+        let params = serde_json::json!({ "group_id": 1, "user_id": 2 });
+        for action in [
+            "set_group_special_title",
+            "set_group_anonymous_ban",
+            "set_group_anonymous",
+        ] {
+            let resp = dispatch_action(&client, action, &params, None).await;
+            assert_eq!(resp.retcode, 1501, "{action}");
+        }
+        let unknown = dispatch_action(&client, "definitely_not_an_action", &params, None).await;
+        assert_eq!(unknown.retcode, 1404);
+    }
+
+    #[test]
+    fn flags_accept_bools_numbers_and_strings() {
+        let params = serde_json::json!({
+            "b": true, "n": 1, "z": 0, "s1": "1", "st": "true", "s0": "0", "junk": "yes"
+        });
+        for key in ["b", "n", "s1", "st"] {
+            assert!(param_bool(&params, key, false), "{key}");
+        }
+        for key in ["z", "s0"] {
+            assert!(!param_bool(&params, key, true), "{key}");
+        }
+        assert!(param_bool(&params, "junk", true));
+        assert!(!param_bool(&params, "missing", false));
     }
 
     #[test]

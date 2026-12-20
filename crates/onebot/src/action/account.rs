@@ -40,10 +40,19 @@ pub async fn dispatch(
         "get_credentials" => handle_credentials(client, params).await,
         "get_online_clients" => handle_account_json(client, AccountAction::GetOnlineClients).await,
         "clean_cache" => handle_account_ack(client, AccountAction::CleanCache).await,
+        "set_self_longnick" => match parse_long_nick(params) {
+            Some(act) => handle_account_ack(client, act).await,
+            None => OneBotResponse::err(1400, "missing longNick"),
+        },
         "set_restart" => handle_set_restart(client, params).await,
         _ => return None,
     };
     Some(resp)
+}
+
+fn parse_long_nick(params: &Value) -> Option<AccountAction> {
+    let long_nick = param_str(params, "longNick").or_else(|| param_str(params, "long_nick"))?;
+    Some(AccountAction::SetLongNick { long_nick })
 }
 
 async fn handle_login_info(client: &ControlClient) -> OneBotResponse {
@@ -131,5 +140,34 @@ async fn handle_account_ack(client: &ControlClient, action: AccountAction) -> On
     match client.request(ControlCommand::Account(action)).await {
         Ok(_) => OneBotResponse::ok(Value::Null),
         Err(e) => map_ctrl_err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_nick_reads_napcat_name_and_snake_case_alias() {
+        let set = |s: &str| {
+            Some(AccountAction::SetLongNick {
+                long_nick: s.into(),
+            })
+        };
+        assert_eq!(
+            parse_long_nick(&json!({ "longNick": "新签名" })),
+            set("新签名")
+        );
+        assert_eq!(parse_long_nick(&json!({ "long_nick": "b" })), set("b"));
+        assert_eq!(parse_long_nick(&json!({ "longNick": 5 })), None);
+    }
+
+    #[tokio::test]
+    async fn missing_long_nick_is_rejected_before_the_engine() {
+        let client = ControlClient::new("/tmp/nonexistent_cym_longnick.sock");
+        let resp = dispatch(&client, "set_self_longnick", &json!({}))
+            .await
+            .expect("routed");
+        assert_eq!(resp.retcode, 1400);
     }
 }

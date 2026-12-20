@@ -260,6 +260,8 @@ fn is_string_only_param(key: &str) -> bool {
             | "email"
             | "college"
             | "personal_note"
+            | "longNick"
+            | "long_nick"
             | "domain"
             | "emoji_id"
             | "notice_id"

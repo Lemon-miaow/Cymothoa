@@ -1,5 +1,5 @@
 use std::fs;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bridge::{BridgeError, BridgeHandle, ChatType, RpcCall};
 use control::{
@@ -10,17 +10,23 @@ use serde_json::{Value, json};
 
 use crate::decode::{decode_raw_message, is_chat_record};
 use crate::ext_normalize::{
-    civil_year, normalize_at_all_remain, normalize_friends_with_category, normalize_fs_info,
-    normalize_group_bulletins, normalize_group_files, normalize_group_info,
-    normalize_online_clients, normalize_shut_list, normalize_stranger_info, normalize_system_msg,
+    civil_year, group_file_items, next_file_page, normalize_at_all_remain,
+    normalize_friends_with_category, normalize_fs_info, normalize_group_bulletins,
+    normalize_group_files, normalize_group_info, normalize_online_clients, normalize_shut_list,
+    normalize_stranger_info, normalize_system_msg,
 };
 use crate::host_result::{bridge_error_code, host_rejection};
 use crate::identity::{resolve_uid_to_uin, resolve_uin_to_uid};
 use crate::media::{relay_staged_file, stage_single_file};
-use crate::store::{EngineStore, NewMessage};
+use crate::refs::resolve_segment_refs;
+use crate::store::EngineStore;
 
 const EXT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_COOKIE_DOMAIN: &str = "qun.qq.com";
+const FILE_PAGE_SIZE: u64 = 50;
+const MAX_FILE_PAGES: usize = 40;
+/// Stays under the control client's 45 s request timeout.
+const FILE_LIST_BUDGET: Duration = Duration::from_secs(35);
 
 /// Computes the DJB CSRF token (`bkn`) from `skey`.
 pub fn compute_bkn(skey: &str) -> i32 {
@@ -65,7 +71,8 @@ pub async fn execute_message_ext(
         MessageAction::FetchEmojiLike {
             onebot_id,
             emoji_id,
-        } => execute_fetch_emoji_like(store, bridge, onebot_id, &emoji_id).await,
+            emoji_type,
+        } => execute_fetch_emoji_like(store, bridge, onebot_id, &emoji_id, emoji_type).await,
         MessageAction::ForwardSingle { onebot_id, dst } => {
             execute_forward_single(store, bridge, onebot_id, dst).await
         }
@@ -127,16 +134,35 @@ async fn execute_get_history(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let mut messages = Vec::with_capacity(items.len());
-    for item in items {
-        if let Some(view) = persist_history_item(store, bridge, conversation, item).await {
-            messages.push(view);
-        }
-    }
+    let mut messages = persist_history_batch(store, bridge, conversation, items).await;
     if reverse_order {
         messages.reverse();
     }
     ControlReply::Ok(ControlData::Messages { messages })
+}
+
+/// Stores a history batch oldest seq first so in-batch reply targets exist, then returns host order.
+async fn persist_history_batch(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    conversation: ConversationId,
+    items: &[Value],
+) -> Vec<MessageView> {
+    let mut by_seq: Vec<(usize, &Value)> = items.iter().enumerate().collect();
+    by_seq.sort_by_key(|(_, raw)| raw.get("msgSeq").and_then(value_u64).unwrap_or(0));
+    let mut persisted = Vec::with_capacity(items.len());
+    for (idx, item) in by_seq {
+        if let Some(view) = persist_history_item(store, bridge, conversation, item).await {
+            persisted.push((idx, view));
+        }
+    }
+    persisted.sort_by_key(|(idx, _)| *idx);
+    persisted.into_iter().map(|(_, view)| view).collect()
+}
+
+fn value_u64(val: &Value) -> Option<u64> {
+    val.as_u64()
+        .or_else(|| val.as_str().and_then(|s| s.parse().ok()))
 }
 
 pub(crate) async fn persist_history_item(
@@ -152,20 +178,8 @@ pub(crate) async fn persist_history_item(
     if decoded.sender_uin.is_none() {
         decoded.sender_uin = resolve_uid_to_uin(store, bridge, &decoded.sender_uid).await;
     }
-    let new_msg = NewMessage {
-        native_msg_id: decoded.native_msg_id,
-        conversation,
-        peer_uid: decoded.peer_uid,
-        sender_uin: decoded.sender_uin,
-        sender_uid: decoded.sender_uid,
-        sender_name: decoded.sender_name,
-        sender_card: decoded.sender_card,
-        sender_role: decoded.sender_role,
-        msg_seq: decoded.msg_seq,
-        temp_group_id: decoded.temp_group_id,
-        msg_time_ms: decoded.msg_time_ms,
-        segments: decoded.segments,
-    };
+    resolve_segment_refs(store, bridge, conversation, &mut decoded.segments).await;
+    let new_msg = decoded.into_new_message(conversation);
     let (view, _) = store.messages().save_if_new(&new_msg).ok()?;
     Some(view)
 }
@@ -250,9 +264,11 @@ pub async fn execute_account_action(
         AccountAction::SendLike { user_id, times } => {
             execute_send_like(store, bridge, user_id, times).await
         }
-        AccountAction::DeleteFriend { user_id } => {
-            execute_delete_friend(store, bridge, user_id).await
-        }
+        AccountAction::DeleteFriend {
+            user_id,
+            temp_block,
+            temp_both_del,
+        } => execute_delete_friend(store, bridge, user_id, temp_block, temp_both_del).await,
         AccountAction::SetFriendRemark { user_id, remark } => {
             execute_set_remark(store, bridge, user_id, remark).await
         }
@@ -297,6 +313,9 @@ async fn execute_self_account_action(
             .await
         }
         AccountAction::CleanCache => execute_clean_cache(media_cfg),
+        AccountAction::SetLongNick { long_nick } => {
+            svc_ack(bridge, "profile", "setLongNick", vec![json!(long_nick)]).await
+        }
         _ => err(ErrorCode::Internal, "account action already handled"),
     }
 }
@@ -358,6 +377,8 @@ async fn execute_delete_friend(
     store: &EngineStore,
     bridge: &BridgeHandle,
     user_id: u64,
+    temp_block: bool,
+    temp_both_del: bool,
 ) -> ControlReply {
     let Some(uid) = resolve_uin_to_uid(store, bridge, user_id).await else {
         return err(ErrorCode::NotFound, "user uid unresolved");
@@ -368,8 +389,8 @@ async fn execute_delete_friend(
         "delBuddy",
         vec![json!({
             "friendUid": uid,
-            "tempBlock": false,
-            "tempBothDel": true,
+            "tempBlock": temp_block,
+            "tempBothDel": temp_both_del,
         })],
     )
     .await
@@ -563,7 +584,17 @@ async fn execute_group_essence_and_notice(
             group_id,
             content,
             image,
-        } => execute_send_notice(bridge, media_cfg, group_id, content, image).await,
+            pinned,
+            confirm_required,
+        } => {
+            let draft = NoticeDraft {
+                content,
+                image,
+                pinned,
+                confirm_required,
+            };
+            execute_send_notice(bridge, media_cfg, group_id, draft).await
+        }
         GroupExtAction::DeleteNotice {
             group_id,
             notice_id,
@@ -575,14 +606,20 @@ async fn execute_group_essence_and_notice(
     }
 }
 
+struct NoticeDraft {
+    content: String,
+    image: Option<String>,
+    pinned: bool,
+    confirm_required: bool,
+}
+
 async fn execute_send_notice(
     bridge: &BridgeHandle,
     media_cfg: &MediaConfig,
     group_id: u64,
-    content: String,
-    image: Option<String>,
+    draft: NoticeDraft,
 ) -> ControlReply {
-    let staged = match image.as_deref().filter(|s| !s.is_empty()) {
+    let staged = match draft.image.as_deref().filter(|s| !s.is_empty()) {
         Some(src) => match stage_single_file(src, media_cfg).await {
             Ok(s) => Some(s),
             Err(e) => return err(ErrorCode::InvalidArgument, e.to_string()),
@@ -596,13 +633,14 @@ async fn execute_send_notice(
         },
         None => Value::Null,
     };
-    svc_ack(
-        bridge,
-        "helper",
-        "publishGroupBulletin",
-        vec![json!(group_id.to_string()), json!(content), img_arg],
-    )
-    .await
+    let args = vec![
+        json!(group_id.to_string()),
+        json!(draft.content),
+        img_arg,
+        json!(u8::from(draft.pinned)),
+        json!(u8::from(draft.confirm_required)),
+    ];
+    svc_ack(bridge, "helper", "publishGroupBulletin", args).await
 }
 
 pub async fn execute_file_action(bridge: &BridgeHandle, action: FileAction) -> ControlReply {
@@ -620,24 +658,8 @@ pub async fn execute_file_action(bridge: &BridgeHandle, action: FileAction) -> C
         FileAction::GetFiles {
             group_id,
             folder_id,
-        } => {
-            let req = json!({
-                "sortType": 1,
-                "fileCount": 50,
-                "startIndex": 0,
-                "sortOrder": 2,
-                "showOnlinedocFolder": 0,
-                "folderId": folder_id.unwrap_or_default(),
-            });
-            svc_map(
-                bridge,
-                "helper",
-                "getGroupFileList",
-                vec![json!(group_id.to_string()), req],
-                |v| normalize_group_files(group_id, &v),
-            )
-            .await
-        }
+            limit,
+        } => execute_get_files(bridge, group_id, &folder_id.unwrap_or_default(), limit).await,
         FileAction::CreateFolder { group_id, name } => {
             let args = vec![json!(group_id.to_string()), json!(name)];
             svc_checked(bridge, "rich_media", "createGroupFolder", args, |v| {
@@ -647,6 +669,77 @@ pub async fn execute_file_action(bridge: &BridgeHandle, action: FileAction) -> C
             .await
         }
         other => execute_file_mutations(bridge, other).await,
+    }
+}
+
+async fn execute_get_files(
+    bridge: &BridgeHandle,
+    group_id: u64,
+    folder_id: &str,
+    limit: Option<u32>,
+) -> ControlReply {
+    let limit = limit.map_or(usize::MAX, |n| n as usize);
+    let deadline = Instant::now() + FILE_LIST_BUDGET;
+    let mut items = Vec::new();
+    let mut start = 0;
+    for _ in 0..MAX_FILE_PAGES {
+        let page = match fetch_file_page(bridge, group_id, folder_id, start, deadline).await {
+            Ok(page) => page,
+            Err(failure) => return failure,
+        };
+        items.extend_from_slice(group_file_items(&page));
+        match next_file_page(&page, start) {
+            Some(next) if items.len() < limit => start = next,
+            _ => {
+                items.truncate(limit);
+                let value = normalize_group_files(group_id, &json!({ "item": items }));
+                return ControlReply::Ok(ControlData::Json { value });
+            }
+        }
+    }
+    err(
+        ErrorCode::LimitExceeded,
+        format!("group file list exceeds {MAX_FILE_PAGES} pages"),
+    )
+}
+
+async fn fetch_file_page(
+    bridge: &BridgeHandle,
+    group_id: u64,
+    folder_id: &str,
+    start: u64,
+    deadline: Instant,
+) -> Result<Value, ControlReply> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(err(
+            ErrorCode::LimitExceeded,
+            "group file list paging ran out of time",
+        ));
+    }
+    let form = json!({
+        "sortType": 1,
+        "fileCount": FILE_PAGE_SIZE,
+        "startIndex": start,
+        "sortOrder": 2,
+        "showOnlinedocFolder": 0,
+        "folderId": folder_id,
+    });
+    let call = RpcCall::ServiceCall {
+        service: "helper".into(),
+        fn_name: "getGroupFileList".into(),
+        args: vec![json!(group_id.to_string()), form],
+    };
+    let page = bridge
+        .call(call, remaining.min(EXT_RPC_TIMEOUT))
+        .await
+        .map_err(|e| bridge_err(&e))?;
+    let ret_code = page.get("retCode").and_then(Value::as_i64).unwrap_or(0);
+    let rejection = host_rejection(&page)
+        .or_else(|| (ret_code != 0).then(|| format!("getGroupFileList retCode={ret_code}")));
+    match rejection {
+        Some(reason) => Err(err(ErrorCode::HostRejected, reason)),
+        None => Ok(page),
     }
 }
 
@@ -730,6 +823,28 @@ fn encode_file_item_mutation(action: FileAction) -> Option<(&'static str, Vec<Va
     }
 }
 
+/// Classifies a reaction id: ids longer than three digits are Unicode emoji (type 2), the rest QQ faces.
+fn emoji_type(emoji_id: &str) -> &'static str {
+    if emoji_id.len() > 3 { "2" } else { "1" }
+}
+
+async fn emoji_target(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    onebot_id: i32,
+) -> Result<(Value, String), ControlReply> {
+    let Ok(Some(msg)) = store.messages().get_by_onebot_id(onebot_id) else {
+        return Err(err(ErrorCode::NotFound, "message not found"));
+    };
+    let Some(seq) = msg.msg_seq else {
+        return Err(err(ErrorCode::NotFound, "message has no seq"));
+    };
+    let Some(peer) = to_nt_peer(store, bridge, msg.conversation).await else {
+        return Err(err(ErrorCode::NotReady, "peer uid unresolved"));
+    };
+    Ok((peer, seq.to_string()))
+}
+
 async fn execute_emoji_like(
     store: &EngineStore,
     bridge: &BridgeHandle,
@@ -737,20 +852,13 @@ async fn execute_emoji_like(
     emoji_id: &str,
     set: bool,
 ) -> ControlReply {
-    let Ok(Some(msg)) = store.messages().get_by_onebot_id(onebot_id) else {
-        return err(ErrorCode::NotFound, "message not found");
+    let (peer, seq) = match emoji_target(store, bridge, onebot_id).await {
+        Ok(target) => target,
+        Err(failure) => return failure,
     };
-    let Some(peer) = to_nt_peer(store, bridge, msg.conversation).await else {
-        return err(ErrorCode::NotReady, "peer uid unresolved");
-    };
-    let seq = msg.msg_seq.unwrap_or(0).to_string();
-    svc_ack(
-        bridge,
-        "msg",
-        "setMsgEmojiLikes",
-        vec![peer, json!(seq), json!(emoji_id), json!("1"), json!(set)],
-    )
-    .await
+    let kind = emoji_type(emoji_id);
+    let args = vec![peer, json!(seq), json!(emoji_id), json!(kind), json!(set)];
+    svc_ack(bridge, "msg", "setMsgEmojiLikes", args).await
 }
 
 async fn execute_fetch_emoji_like(
@@ -758,29 +866,23 @@ async fn execute_fetch_emoji_like(
     bridge: &BridgeHandle,
     onebot_id: i32,
     emoji_id: &str,
+    kind: Option<String>,
 ) -> ControlReply {
-    let Ok(Some(msg)) = store.messages().get_by_onebot_id(onebot_id) else {
-        return err(ErrorCode::NotFound, "message not found");
+    let (peer, seq) = match emoji_target(store, bridge, onebot_id).await {
+        Ok(target) => target,
+        Err(failure) => return failure,
     };
-    let Some(peer) = to_nt_peer(store, bridge, msg.conversation).await else {
-        return err(ErrorCode::NotReady, "peer uid unresolved");
-    };
-    let seq = msg.msg_seq.unwrap_or(0).to_string();
-    svc_call(
-        bridge,
-        "msg",
-        "getMsgEmojiLikesList",
-        vec![
-            peer,
-            json!(seq),
-            json!(emoji_id),
-            json!("1"),
-            json!(""),
-            json!(true),
-            json!(50),
-        ],
-    )
-    .await
+    let kind = kind.unwrap_or_else(|| emoji_type(emoji_id).to_owned());
+    let args = vec![
+        peer,
+        json!(seq),
+        json!(emoji_id),
+        json!(kind),
+        json!(""),
+        json!(true),
+        json!(50),
+    ];
+    svc_call(bridge, "msg", "getMsgEmojiLikesList", args).await
 }
 
 async fn execute_forward_single(
@@ -979,8 +1081,230 @@ mod tests {
     use bridge::RpcReply;
     use tokio::task::JoinHandle;
 
+    use control::MessageSegment;
+
     use super::*;
-    use crate::media::tests::{RemoteFiles, ReplyScript, remote_bridge, reply_bridge, split_dirs};
+    use crate::media::tests::{
+        RemoteFiles, ReplyScript, remote_bridge, reply_bridge, scripted_bridge, split_dirs,
+    };
+    use crate::store::NewMessage;
+
+    fn file_page(start: u64) -> Value {
+        let count = if start == 0 { 50 } else { 10 };
+        let items: Vec<Value> = (start..start + count)
+            .map(|i| json!({ "type": 1, "fileInfo": { "fileId": format!("/f{i}"), "fileName": "n" } }))
+            .collect();
+        json!({
+            "retCode": 0, "isEnd": start != 0, "nextIndex": start + count,
+            "allFileCount": 60, "item": items
+        })
+    }
+
+    fn history_msg(id: &str, seq: &str, element: Value) -> Value {
+        json!({
+            "msgId": id, "msgSeq": seq, "chatType": 2, "peerUid": "900", "senderUid": "u1",
+            "senderUin": "11", "msgTime": "1700000000", "elements": [element]
+        })
+    }
+
+    fn action_host(fn_name: &str, args: &[Value]) -> Value {
+        match fn_name {
+            "getGroupFileList" => file_page(args[1]["startIndex"].as_u64().unwrap_or(0)),
+            "getAioFirstViewLatestMsgs" => json!({ "result": 0, "msgList": [
+                history_msg("2", "11", json!({ "elementType": 7, "replyElement": { "replayMsgId": "1" } })),
+                history_msg("1", "10", json!({ "elementType": 1, "textElement": { "content": "a" } })),
+            ] }),
+            _ => json!({ "result": 0 }),
+        }
+    }
+
+    fn rejecting_host(fn_name: &str, _args: &[Value]) -> Value {
+        match fn_name {
+            "getGroupFileList" => json!({ "retCode": -1, "retMsg": "x" }),
+            _ => json!({ "result": 1, "errMsg": "x" }),
+        }
+    }
+
+    fn group_msg(native_msg_id: u64, msg_seq: Option<u64>) -> NewMessage {
+        NewMessage {
+            native_msg_id,
+            conversation: ConversationId::Group { group_id: 900 },
+            peer_uid: "900".into(),
+            sender_uin: Some(11),
+            sender_uid: "u1".into(),
+            sender_name: "a".into(),
+            sender_card: None,
+            sender_role: None,
+            msg_seq,
+            temp_group_id: None,
+            msg_time_ms: 0,
+            segments: vec![],
+        }
+    }
+
+    fn logged(log: &crate::media::tests::CallLog) -> Vec<(String, Vec<Value>)> {
+        log.lock().expect("log").clone()
+    }
+
+    #[tokio::test]
+    async fn long_nick_friend_deletion_and_notice_flags_reach_the_host() {
+        let (base, cfg) = split_dirs("ext_flags");
+        let store = EngineStore::open(&base.join("engine.redb")).expect("open");
+        store.identities().put(&[("u_x".into(), 5)]).expect("put");
+        let (bridge, log, tasks) = scripted_bridge("ext_flags", action_host).await;
+        let long_nick = AccountAction::SetLongNick {
+            long_nick: "新签名".into(),
+        };
+        let delete = AccountAction::DeleteFriend {
+            user_id: 5,
+            temp_block: true,
+            temp_both_del: false,
+        };
+        for action in [long_nick, delete] {
+            let reply = execute_account_action(&store, &bridge, &cfg, action).await;
+            assert!(
+                matches!(reply, ControlReply::Ok(ControlData::Ack)),
+                "{reply:?}"
+            );
+        }
+        let notice = GroupExtAction::SendNotice {
+            group_id: 1,
+            content: "c".into(),
+            image: None,
+            pinned: true,
+            confirm_required: false,
+        };
+        let reply = execute_group_ext(&store, &bridge, &cfg, notice).await;
+        assert!(
+            matches!(reply, ControlReply::Ok(ControlData::Ack)),
+            "{reply:?}"
+        );
+        let expected = [
+            ("setLongNick", vec![json!("新签名")]),
+            (
+                "delBuddy",
+                vec![json!({ "friendUid": "u_x", "tempBlock": true, "tempBothDel": false })],
+            ),
+            (
+                "publishGroupBulletin",
+                vec![json!("1"), json!("c"), Value::Null, json!(1), json!(0)],
+            ),
+        ];
+        let calls = logged(&log);
+        for (call, (name, args)) in calls.iter().zip(expected) {
+            assert_eq!((call.0.as_str(), &call.1), (name, &args));
+        }
+        assert_eq!(calls.len(), 3);
+        tasks.iter().for_each(JoinHandle::abort);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rejected_long_nick_and_file_page_are_errors() {
+        let (base, cfg) = split_dirs("ext_rejects");
+        let store = EngineStore::open(&base.join("engine.redb")).expect("open");
+        let (bridge, _log, tasks) = scripted_bridge("ext_rejects", rejecting_host).await;
+        let long_nick = AccountAction::SetLongNick {
+            long_nick: "x".into(),
+        };
+        let reply = execute_account_action(&store, &bridge, &cfg, long_nick).await;
+        assert_eq!(failure_code(&reply), Some(ErrorCode::HostRejected));
+        let list = FileAction::GetFiles {
+            group_id: 1,
+            folder_id: None,
+            limit: None,
+        };
+        let reply = execute_file_action(&bridge, list).await;
+        assert_eq!(failure_code(&reply), Some(ErrorCode::HostRejected));
+        tasks.iter().for_each(JoinHandle::abort);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn group_files_page_until_the_host_reports_the_end() {
+        let (bridge, log, tasks) = scripted_bridge("ext_files", action_host).await;
+        let list = |limit| FileAction::GetFiles {
+            group_id: 1,
+            folder_id: None,
+            limit,
+        };
+        let all = json_of(execute_file_action(&bridge, list(None)).await);
+        assert_eq!(all["files"].as_array().map(Vec::len), Some(60));
+        let starts: Vec<Value> = logged(&log)
+            .iter()
+            .map(|(_, args)| args[1]["startIndex"].clone())
+            .collect();
+        assert_eq!(starts, vec![json!(0), json!(50)]);
+        let capped = json_of(execute_file_action(&bridge, list(Some(30))).await);
+        assert_eq!(capped["files"].as_array().map(Vec::len), Some(30));
+        assert_eq!(logged(&log).len(), 3);
+        tasks.iter().for_each(JoinHandle::abort);
+    }
+
+    #[tokio::test]
+    async fn emoji_reactions_pick_the_type_from_the_id_and_need_a_seq() {
+        assert_eq!(emoji_type("76"), "1");
+        assert_eq!(emoji_type("128512"), "2");
+        let (base, _cfg) = split_dirs("ext_emoji");
+        let store = EngineStore::open(&base.join("engine.redb")).expect("open");
+        let (bridge, log, tasks) = scripted_bridge("ext_emoji", action_host).await;
+        let (with_seq, _) = store
+            .messages()
+            .save_if_new(&group_msg(1, Some(77)))
+            .expect("save");
+        let (no_seq, _) = store
+            .messages()
+            .save_if_new(&group_msg(2, None))
+            .expect("save");
+
+        let missing = execute_emoji_like(&store, &bridge, no_seq.onebot_id, "76", true).await;
+        assert_eq!(failure_code(&missing), Some(ErrorCode::NotFound));
+        assert!(logged(&log).is_empty());
+
+        let set = execute_emoji_like(&store, &bridge, with_seq.onebot_id, "128512", true).await;
+        assert!(matches!(set, ControlReply::Ok(ControlData::Ack)), "{set:?}");
+        let id = with_seq.onebot_id;
+        let fetched =
+            execute_fetch_emoji_like(&store, &bridge, id, "128512", Some("1".into())).await;
+        assert!(matches!(fetched, ControlReply::Ok(_)), "{fetched:?}");
+        let calls = logged(&log);
+        assert_eq!(calls[0].0, "setMsgEmojiLikes");
+        assert_eq!(
+            (&calls[0].1[1], &calls[0].1[3]),
+            (&json!("77"), &json!("2"))
+        );
+        assert_eq!(
+            (calls[1].0.as_str(), &calls[1].1[3]),
+            ("getMsgEmojiLikesList", &json!("1"))
+        );
+        tasks.iter().for_each(JoinHandle::abort);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn history_replies_resolve_to_targets_in_the_same_batch() {
+        let (base, _cfg) = split_dirs("ext_history");
+        let store = EngineStore::open(&base.join("engine.redb")).expect("open");
+        let (bridge, _log, tasks) = scripted_bridge("ext_history", action_host).await;
+        let group = ConversationId::Group { group_id: 900 };
+        let reply = execute_get_history(&store, &bridge, group, None, 20, false).await;
+        let ControlReply::Ok(ControlData::Messages { messages }) = reply else {
+            panic!("history failed: {reply:?}");
+        };
+        let natives: Vec<u64> = messages.iter().map(|m| m.native_msg_id).collect();
+        assert_eq!(natives, vec![2, 1]);
+        let target = messages[1].onebot_id;
+        assert!(
+            matches!(
+                messages[0].segments.as_slice(),
+                [MessageSegment::Reply { onebot_id: Some(id), .. }] if *id == target
+            ),
+            "{:?}",
+            messages[0].segments
+        );
+        tasks.iter().for_each(JoinHandle::abort);
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn computes_standard_djb_bkn_csrf_token() {
@@ -1153,7 +1477,13 @@ mod tests {
         };
         assert_eq!(value["args"][0], "/device/up/0.png");
 
-        let notice = execute_send_notice(&bridge, &cfg, 1, "hi".into(), Some(local)).await;
+        let draft = NoticeDraft {
+            content: "hi".into(),
+            image: Some(local),
+            pinned: false,
+            confirm_required: true,
+        };
+        let notice = execute_send_notice(&bridge, &cfg, 1, draft).await;
         assert!(
             matches!(notice, ControlReply::Ok(ControlData::Ack)),
             "send_notice failed: {notice:?}"

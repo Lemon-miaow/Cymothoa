@@ -152,6 +152,8 @@ fn parse_ext_mutation(action: &str, group_id: u64, params: &Value) -> Option<Gro
             group_id,
             content: param_str(params, "content")?,
             image: param_str(params, "image"),
+            pinned: param_bool(params, "pinned", false),
+            confirm_required: param_bool(params, "confirm_required", true),
         }),
         "_del_group_notice" => Some(GroupExtAction::DeleteNotice {
             group_id,
@@ -433,6 +435,30 @@ mod tests {
             group_id: 1,
             no_cache,
         }
+    }
+
+    fn notice(pinned: bool, confirm_required: bool) -> Option<GroupExtAction> {
+        Some(GroupExtAction::SendNotice {
+            group_id: 1,
+            content: "c".into(),
+            image: None,
+            pinned,
+            confirm_required,
+        })
+    }
+
+    #[test]
+    fn group_notice_defaults_to_unpinned_with_confirmation() {
+        let parse = |params: Value| parse_ext_mutation("_send_group_notice", 1, &params);
+        assert_eq!(parse(json!({ "content": "c" })), notice(false, true));
+        assert_eq!(
+            parse(json!({ "content": "c", "pinned": 1, "confirm_required": "0" })),
+            notice(true, false)
+        );
+        assert_eq!(
+            parse(json!({ "content": "c", "pinned": "true", "confirm_required": false })),
+            notice(true, false)
+        );
     }
 
     #[test]

@@ -48,7 +48,8 @@ final class HelperRpc {
             case "getPskey": return tickets.pskeys(Trees.list(arg(args, 0)));
             case "getSkey": return tickets.skey();
             case "getGroupBulletins": return groupBulletins(text(args, 0));
-            case "publishGroupBulletin": return publishBulletin(text(args, 0), text(args, 1), text(args, 2));
+            case "publishGroupBulletin":
+                return publishBulletin(text(args, 0), text(args, 1), text(args, 2), intArg(args, 3, 0));
             case "deleteGroupBulletin": return deleteBulletin(text(args, 0), text(args, 1));
             case "ocrImage": return services.callTree("rich_media", "getScreenOCR", text(args, 0));
             case "sendPoke":
@@ -86,12 +87,13 @@ final class HelperRpc {
         }
     }
 
-    private Object publishBulletin(String groupCode, String text, String imagePath) throws Exception {
+    // The watch publish request has no confirmRequired field, so args[4] is ignored here.
+    private Object publishBulletin(String groupCode, String text, String imagePath, int pinned) throws Exception {
         String pskey = tickets.pskey(Tickets.DEFAULT_DOMAIN);
         Map<String, Object> req = new LinkedHashMap<>();
         req.put("text", text);
         req.put("oldFeedsId", "");
-        req.put("pinned", 0);
+        req.put("pinned", pinned);
         if (!imagePath.isEmpty()) {
             Object[] uploaded = services.callArgs("group", "uploadGroupBulletinPic", groupCode, pskey, imagePath);
             failIfRejected(uploaded, "uploadGroupBulletinPic");
@@ -292,5 +294,10 @@ final class HelperRpc {
     private static String text(List<Object> args, int i) {
         Object v = arg(args, i);
         return v == null ? "" : String.valueOf(v);
+    }
+
+    private static int intArg(List<Object> args, int i, int fallback) {
+        Object v = arg(args, i);
+        return v instanceof Number ? ((Number) v).intValue() : fallback;
     }
 }

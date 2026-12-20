@@ -33,12 +33,10 @@ pub async fn dispatch(
             })
             .await
         }
-        "delete_friend" => {
-            run_user_op(client, params, |user_id| AccountAction::DeleteFriend {
-                user_id,
-            })
-            .await
-        }
+        "delete_friend" => match parse_delete_friend(params) {
+            Some(act) => unwrap_json_reply(client.request(ControlCommand::Account(act)).await),
+            None => OneBotResponse::err(1400, "missing user_id"),
+        },
         "set_friend_remark" => {
             let remark = param_str(params, "remark").unwrap_or_default();
             run_user_op(client, params, |user_id| AccountAction::SetFriendRemark {
@@ -83,6 +81,15 @@ async fn run_user_op(
     )
 }
 
+fn parse_delete_friend(params: &Value) -> Option<AccountAction> {
+    let user_id = param_u64(params, "user_id").or_else(|| param_u64(params, "friend_id"))?;
+    Some(AccountAction::DeleteFriend {
+        user_id,
+        temp_block: param_bool(params, "temp_block", false),
+        temp_both_del: param_bool(params, "temp_both_del", false),
+    })
+}
+
 async fn handle_friend_req(client: &ControlClient, params: &Value) -> OneBotResponse {
     let Some(flag) = param_str(params, "flag") else {
         return OneBotResponse::err(1400, "missing flag");
@@ -95,5 +102,33 @@ async fn handle_friend_req(client: &ControlClient, params: &Value) -> OneBotResp
     match client.request(ControlCommand::GroupAdmin(act)).await {
         Ok(_) => OneBotResponse::ok(Value::Null),
         Err(e) => map_ctrl_err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn delete(user_id: u64, temp_block: bool, temp_both_del: bool) -> Option<AccountAction> {
+        Some(AccountAction::DeleteFriend {
+            user_id,
+            temp_block,
+            temp_both_del,
+        })
+    }
+
+    #[test]
+    fn delete_friend_flags_default_off_and_accept_napcat_forms() {
+        assert_eq!(
+            parse_delete_friend(&json!({ "user_id": 7 })),
+            delete(7, false, false)
+        );
+        assert_eq!(
+            parse_delete_friend(
+                &json!({ "friend_id": "8", "temp_block": "1", "temp_both_del": 1 })
+            ),
+            delete(8, true, true)
+        );
+        assert_eq!(parse_delete_friend(&json!({ "temp_block": true })), None);
     }
 }

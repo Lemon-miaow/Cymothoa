@@ -239,6 +239,7 @@ impl TreeWalk<'_> {
                 MessageSegment::Reply {
                     native_msg_id,
                     onebot_id,
+                    ..
                 } if onebot_id.is_none() => {
                     *onebot_id = self
                         .store

@@ -334,7 +334,7 @@ pub fn parse_out_segments_mode(
             EscapeMode::PlainText => vec![OutSegment::Text {
                 text: text.to_string(),
             }],
-            EscapeMode::ParseCq => crate::cq::parse_cq_string(text),
+            EscapeMode::ParseCq => crate::cq::parse_cq_string(text)?,
         });
     }
     if raw.is_object() {
@@ -618,6 +618,7 @@ mod tests {
             MessageSegment::Reply {
                 native_msg_id: 99,
                 onebot_id: None,
+                seq: None,
             },
             MessageSegment::Text { text: "ok".into() },
         ];

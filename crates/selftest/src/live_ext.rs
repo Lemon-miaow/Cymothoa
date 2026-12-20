@@ -94,6 +94,7 @@ async fn verify_group_ext_and_fs(
         ControlCommand::File(FileAction::GetFiles {
             group_id,
             folder_id: None,
+            limit: None,
         }),
     ] {
         match client.request(cmd).await? {

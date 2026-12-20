@@ -310,14 +310,16 @@ async fn handle_emoji_like(
     params: &Value,
     op: EmojiLikeOp,
 ) -> OneBotResponse {
-    let (Some(onebot_id), Some(emoji_id)) = (
-        param_i64(params, "message_id").map(|v| v as i32),
-        param_str(params, "emoji_id")
-            .or_else(|| param_u64(params, "emoji_id").map(|n| n.to_string())),
-    ) else {
+    let Some(act) = parse_emoji_like(params, op) else {
         return OneBotResponse::err(1400, "missing message_id or emoji_id");
     };
-    let act = match op {
+    unwrap_json_reply(client.request(ControlCommand::MessageExt(act)).await)
+}
+
+fn parse_emoji_like(params: &Value, op: EmojiLikeOp) -> Option<MessageAction> {
+    let onebot_id = param_i64(params, "message_id")? as i32;
+    let emoji_id = param_text(params, "emoji_id").or_else(|| param_text(params, "emojiId"))?;
+    Some(match op {
         EmojiLikeOp::Set => MessageAction::SetEmojiLike {
             onebot_id,
             emoji_id,
@@ -326,9 +328,14 @@ async fn handle_emoji_like(
         EmojiLikeOp::Fetch => MessageAction::FetchEmojiLike {
             onebot_id,
             emoji_id,
+            emoji_type: param_text(params, "emojiType")
+                .or_else(|| param_text(params, "emoji_type")),
         },
-    };
-    unwrap_json_reply(client.request(ControlCommand::MessageExt(act)).await)
+    })
+}
+
+fn param_text(params: &Value, key: &str) -> Option<String> {
+    param_str(params, key).or_else(|| param_u64(params, key).map(|n| n.to_string()))
 }
 
 async fn handle_forward_single(
@@ -386,4 +393,46 @@ async fn handle_ocr(client: &ControlClient, params: &Value) -> OneBotResponse {
             }))
             .await,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unknown_cq_codes_are_rejected_before_the_engine() {
+        let client = ControlClient::new("/tmp/nonexistent_cym_cq.sock");
+        let params = json!({ "group_id": 1, "message": "roll [CQ:dice]" });
+        let resp = dispatch(&client, "send_msg", &params, None)
+            .await
+            .expect("routed");
+        assert_eq!(resp.retcode, 1400);
+        assert_eq!(resp.message, "unsupported segment type: dice");
+    }
+
+    #[test]
+    fn emoji_like_accepts_napcat_names_and_an_explicit_type() {
+        let params = json!({ "message_id": 3, "emojiId": 128_512, "emojiType": "1" });
+        assert_eq!(
+            parse_emoji_like(&params, EmojiLikeOp::Fetch),
+            Some(MessageAction::FetchEmojiLike {
+                onebot_id: 3,
+                emoji_id: "128512".into(),
+                emoji_type: Some("1".into()),
+            })
+        );
+        let set = json!({ "message_id": 3, "emoji_id": "76", "set": 0 });
+        assert_eq!(
+            parse_emoji_like(&set, EmojiLikeOp::Set),
+            Some(MessageAction::SetEmojiLike {
+                onebot_id: 3,
+                emoji_id: "76".into(),
+                set: false,
+            })
+        );
+        assert_eq!(
+            parse_emoji_like(&json!({ "message_id": 3 }), EmojiLikeOp::Set),
+            None
+        );
+    }
 }

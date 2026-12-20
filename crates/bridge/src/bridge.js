@@ -1131,7 +1131,7 @@
     }
   }
 
-  async function helperPublishGroupBulletin(groupCode, content, imagePath) {
+  async function helperPublishGroupBulletin(groupCode, content, imagePath, pinned, confirmRequired) {
     const code = String(groupCode);
     const grp = getGroupService();
     const pskey = await fetchPskeyValue('qun.qq.com');
@@ -1144,8 +1144,8 @@
       text: String(content ?? ''),
       picInfo,
       oldFeedsId: '',
-      pinned: 0,
-      confirmRequired: 1,
+      pinned: Number(pinned ?? 0),
+      confirmRequired: Number(confirmRequired ?? 1),
     });
   }
 
@@ -1160,11 +1160,8 @@
     const code = String(groupCode);
     const rm = requireSession().getRichMediaService();
     const space = await rm.getGroupSpace(code);
-    let fileCount = 0;
-    try {
-      const cnt = await rm.batchGetGroupFileCount([code]);
-      fileCount = Number(cnt?.groupFileCounts?.[0] ?? 0);
-    } catch {}
+    const cnt = await rm.batchGetGroupFileCount([code]);
+    const fileCount = Number(cnt?.groupFileCounts?.[0] ?? 0);
     return { space, fileCount };
   }
 

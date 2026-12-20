@@ -419,21 +419,32 @@ pub fn normalize_fs_info(raw: &Value) -> Value {
     let used_space = parse_u64(sp.get("usedSpace")).unwrap_or(0);
     json!({
         "file_count": file_count,
-        "limit_count": 1000,
         "used_space": used_space,
         "total_space": total_space,
     })
 }
 
-/// Normalizes `onGroupFileInfoUpdate` items into OneBot `{ files, folders }`.
-pub fn normalize_group_files(group_id: u64, raw: &Value) -> Value {
-    let items = raw
-        .get("item")
+/// Returns the entries of one `getGroupFileList` page.
+pub fn group_file_items(raw: &Value) -> &[Value] {
+    raw.get("item")
         .or_else(|| raw.get("items"))
         .or_else(|| raw.get("fileList"))
         .and_then(Value::as_array)
         .map(Vec::as_slice)
-        .unwrap_or(&[]);
+        .unwrap_or(&[])
+}
+
+/// Returns the next page's start index, or `None` once the host reports the end or stops advancing.
+pub fn next_file_page(raw: &Value, start: u64) -> Option<u64> {
+    if raw.get("isEnd").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    parse_u64(raw.get("nextIndex")).filter(|&next| next > start)
+}
+
+/// Normalizes `onGroupFileInfoUpdate` items into OneBot `{ files, folders }`.
+pub fn normalize_group_files(group_id: u64, raw: &Value) -> Value {
+    let items = group_file_items(raw);
     let mut files = Vec::new();
     let mut folders = Vec::new();
     for item in items {
@@ -565,6 +576,34 @@ mod tests {
             "uploadTime": upload_time, "uploadedSize": uploaded_size, "modifyTime": 1_794_459_011_u64,
         }}]});
         normalize_group_files(1, &raw)["files"][0].clone()
+    }
+
+    #[test]
+    fn file_pages_advance_only_while_the_host_says_more_remain() {
+        let next = |raw: Value, start| next_file_page(&raw, start);
+        assert_eq!(
+            next(json!({ "isEnd": false, "nextIndex": 50 }), 0),
+            Some(50)
+        );
+        assert_eq!(next(json!({ "isEnd": true, "nextIndex": 100 }), 50), None);
+        assert_eq!(next(json!({ "nextIndex": 50 }), 0), None);
+        assert_eq!(next(json!({ "isEnd": false, "nextIndex": 0 }), 50), None);
+        assert_eq!(
+            next(json!({ "isEnd": false, "nextIndex": "100" }), 50),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn fs_info_omits_the_limit_count_no_host_reports() {
+        let raw = json!({
+            "space": { "groupSpaceResult": { "totalSpace": "100", "usedSpace": 40 } },
+            "fileCount": 7
+        });
+        assert_eq!(
+            normalize_fs_info(&raw),
+            json!({ "file_count": 7, "used_space": 40, "total_space": 100 })
+        );
     }
 
     #[test]

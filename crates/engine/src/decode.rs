@@ -2,11 +2,12 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use bridge::ChatType;
-use control::{ForwardNodeView, MessageSegment, NoticeKind, OutSegment};
+use control::{ConversationId, ForwardNodeView, MessageSegment, NoticeKind, OutSegment};
 use serde_json::{Value, json};
 
 use crate::error::EngineError;
 use crate::media::ImageMeta;
+use crate::store::NewMessage;
 use crate::transcode::VideoMeta;
 
 // Fallback sticker summary when the caller gives none.
@@ -49,6 +50,25 @@ pub struct DecodedMessage {
     pub temp_group_id: Option<u64>,
     pub msg_time_ms: i64,
     pub segments: Vec<MessageSegment>,
+}
+
+impl DecodedMessage {
+    pub fn into_new_message(self, conversation: ConversationId) -> NewMessage {
+        NewMessage {
+            native_msg_id: self.native_msg_id,
+            conversation,
+            peer_uid: self.peer_uid,
+            sender_uin: self.sender_uin,
+            sender_uid: self.sender_uid,
+            sender_name: self.sender_name,
+            sender_card: self.sender_card,
+            sender_role: self.sender_role,
+            msg_seq: self.msg_seq,
+            temp_group_id: self.temp_group_id,
+            msg_time_ms: self.msg_time_ms,
+            segments: self.segments,
+        }
+    }
 }
 
 /// Decodes a raw N-API message object without synthesizing uncertain fields.
@@ -414,11 +434,16 @@ fn decode_ptt(ptt: &Value, element_id: String) -> Option<MessageSegment> {
 }
 
 fn decode_reply(reply: &Value) -> Option<MessageSegment> {
-    let native_msg_id = parse_u64_field(reply, "replayMsgId")
-        .or_else(|| parse_u64_field(reply, "sourceMsgIdInRecords"))?;
+    let nonzero = |key| parse_u64_field(reply, key).filter(|&v| v != 0);
+    let native = nonzero("replayMsgId").or_else(|| nonzero("sourceMsgIdInRecords"));
+    let seq = nonzero("replayMsgSeq");
+    if native.is_none() && seq.is_none() {
+        return None;
+    }
     Some(MessageSegment::Reply {
-        native_msg_id,
+        native_msg_id: native.unwrap_or(0),
         onebot_id: None,
+        seq,
     })
 }
 
@@ -547,6 +572,30 @@ fn first_non_empty(obj: &Value, keys: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_treats_zero_ids_as_missing_and_keeps_the_seq() {
+        let reply = |v: Value| decode_reply(&v);
+        let seg = |native_msg_id, seq| {
+            Some(MessageSegment::Reply {
+                native_msg_id,
+                onebot_id: None,
+                seq,
+            })
+        };
+        assert_eq!(
+            reply(json!({ "replayMsgId": "0", "sourceMsgIdInRecords": "77" })),
+            seg(77, None)
+        );
+        assert_eq!(
+            reply(json!({ "replayMsgId": "0", "sourceMsgIdInRecords": "0", "replayMsgSeq": "55" })),
+            seg(0, Some(55))
+        );
+        assert_eq!(
+            reply(json!({ "replayMsgId": "0", "sourceMsgIdInRecords": "0", "replayMsgSeq": "0" })),
+            None
+        );
+    }
 
     #[test]
     fn skips_gray_tips_and_failed_sends_as_chat_records() {

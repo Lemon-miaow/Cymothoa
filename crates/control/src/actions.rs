@@ -23,6 +23,8 @@ pub enum MessageAction {
     FetchEmojiLike {
         onebot_id: i32,
         emoji_id: String,
+        #[serde(default)]
+        emoji_type: Option<String>,
     },
     ForwardSingle {
         onebot_id: i32,
@@ -54,6 +56,10 @@ pub enum AccountAction {
     },
     DeleteFriend {
         user_id: u64,
+        #[serde(default)]
+        temp_block: bool,
+        #[serde(default)]
+        temp_both_del: bool,
     },
     SetFriendRemark {
         user_id: u64,
@@ -78,6 +84,9 @@ pub enum AccountAction {
     },
     GetOnlineClients,
     CleanCache,
+    SetLongNick {
+        long_nick: String,
+    },
 }
 
 /// Extended group information, essence, bulletin, and admin commands.
@@ -131,11 +140,19 @@ pub enum GroupExtAction {
         group_id: u64,
         content: String,
         image: Option<String>,
+        #[serde(default)]
+        pinned: bool,
+        #[serde(default = "confirm_required_default")]
+        confirm_required: bool,
     },
     DeleteNotice {
         group_id: u64,
         notice_id: String,
     },
+}
+
+fn confirm_required_default() -> bool {
+    true
 }
 
 /// Group file system management commands backed by RichMediaService.
@@ -148,6 +165,8 @@ pub enum FileAction {
     GetFiles {
         group_id: u64,
         folder_id: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
     },
     CreateFolder {
         group_id: u64,
@@ -183,4 +202,25 @@ pub enum FileAction {
         group_id: u64,
         file_id: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_notice_frames_default_to_unpinned_with_confirmation() {
+        let old = r#"{"op":"send_notice","group_id":1,"content":"hi","image":null}"#;
+        let parsed: GroupExtAction = serde_json::from_str(old).expect("old frame");
+        assert_eq!(
+            parsed,
+            GroupExtAction::SendNotice {
+                group_id: 1,
+                content: "hi".into(),
+                image: None,
+                pinned: false,
+                confirm_required: true,
+            }
+        );
+    }
 }

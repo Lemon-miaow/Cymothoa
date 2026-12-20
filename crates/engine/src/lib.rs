@@ -12,6 +12,7 @@ pub mod identity;
 pub mod media;
 pub mod notice;
 pub mod outbox;
+mod refs;
 pub mod run;
 pub mod silk;
 pub mod store;

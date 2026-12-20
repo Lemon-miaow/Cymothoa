@@ -2,8 +2,10 @@ use std::collections::HashMap;
 
 use control::OutSegment;
 
-/// Parses a OneBot v11 CQ-code string into typed outbound segments without panicking.
-pub fn parse_cq_string(input: &str) -> Vec<OutSegment> {
+use crate::segment::SegmentError;
+
+/// Parses a OneBot v11 CQ-code string; unknown kinds and bad parameters are rejected, unparsable tags stay text.
+pub fn parse_cq_string(input: &str) -> Result<Vec<OutSegment>, SegmentError> {
     let mut out = Vec::new();
     let mut rest = input;
 
@@ -14,11 +16,10 @@ pub fn parse_cq_string(input: &str) -> Vec<OutSegment> {
         let after_start = &rest[start..];
         let Some(end) = after_start.find(']') else {
             push_text(&mut out, after_start);
-            return out;
+            return Ok(out);
         };
-        let tag = &after_start[4..end];
-        match parse_cq_tag(tag) {
-            Some(seg) => out.push(seg),
+        match split_cq_tag(&after_start[4..end]) {
+            Some((kind, params)) => out.push(parse_cq_tag(kind, &params)?),
             None => push_text(&mut out, &after_start[..=end]),
         }
         rest = &after_start[end + 1..];
@@ -27,7 +28,7 @@ pub fn parse_cq_string(input: &str) -> Vec<OutSegment> {
     if !rest.is_empty() {
         push_text(&mut out, rest);
     }
-    out
+    Ok(out)
 }
 
 /// Unescapes standard CQ-code entities (`&#91;`, `&#93;`, `&#44;`, `&amp;`).
@@ -51,10 +52,20 @@ fn push_text(out: &mut Vec<OutSegment>, raw: &str) {
     }
 }
 
-fn parse_cq_tag(tag: &str) -> Option<OutSegment> {
-    let (kind, params) = split_cq_tag(tag)?;
+const CQ_KINDS: [&str; 9] = [
+    "at", "reply", "face", "image", "file", "record", "video", "json", "mface",
+];
+
+fn parse_cq_tag(kind: &str, params: &HashMap<&str, String>) -> Result<OutSegment, SegmentError> {
+    if !CQ_KINDS.contains(&kind) {
+        return Err(SegmentError::Unsupported(kind.to_owned()));
+    }
+    decode_cq_params(kind, params).ok_or_else(|| SegmentError::Malformed(kind.to_owned()))
+}
+
+fn decode_cq_params(kind: &str, params: &HashMap<&str, String>) -> Option<OutSegment> {
     match kind {
-        "at" => parse_at_cq(&params),
+        "at" => parse_at_cq(params),
         "reply" => {
             let id = params.get("id")?.parse::<i32>().ok()?;
             Some(OutSegment::Reply { message_id: id })
@@ -132,7 +143,7 @@ mod tests {
     #[test]
     fn parses_valid_cq_codes_and_unescapes_entities() {
         let input = "hi [CQ:at,qq=12345] [CQ:reply,id=9] a&#44;b&amp;&#91;ok&#93;";
-        let segs = parse_cq_string(input);
+        let segs = parse_cq_string(input).expect("valid codes");
         assert_eq!(
             segs,
             vec![
@@ -151,13 +162,27 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_plain_text_on_malformed_cq_tags() {
-        let segs = parse_cq_string("bad [CQ:at,qq=notnum] [CQ:unclosed");
+    fn rejects_unknown_kinds_and_bad_params_but_keeps_unparsable_tags_as_text() {
         assert_eq!(
-            segs,
-            vec![OutSegment::Text {
-                text: "bad [CQ:at,qq=notnum] [CQ:unclosed".into()
-            }]
+            parse_cq_string("bad [CQ:unclosed"),
+            Ok(vec![OutSegment::Text {
+                text: "bad [CQ:unclosed".into()
+            }])
+        );
+        assert_eq!(
+            parse_cq_string("x [CQ:at,qq=notnum]"),
+            Err(SegmentError::Malformed("at".into()))
+        );
+        assert_eq!(
+            parse_cq_string("[CQ:dice]"),
+            Err(SegmentError::Unsupported("dice".into()))
+        );
+        assert_eq!(
+            parse_cq_string("hi [CQ:face,id=1]"),
+            Ok(vec![
+                OutSegment::Text { text: "hi ".into() },
+                OutSegment::Face { id: 1 }
+            ])
         );
     }
 }
