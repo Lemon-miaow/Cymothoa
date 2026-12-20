@@ -4,6 +4,8 @@ use control::{CymothoaConfig, HostKind};
 use tokio::process::Command;
 
 const SCREEN_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_TYPED_CHARS: usize = 256;
+const MAX_ADB_TEXT_CHARS: usize = 64;
 
 /// Where host screen capture and takeover input are routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +19,13 @@ pub enum ScreenTarget<'a> {
 pub enum ScreenInput<'a> {
     Click { x: u32, y: u32 },
     Key(&'a str),
+    Text(&'a str),
+}
+
+/// One encoded still image of the host screen.
+pub struct Frame {
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
 }
 
 pub fn screen_target(cfg: &CymothoaConfig) -> ScreenTarget<'_> {
@@ -32,18 +41,41 @@ pub fn screen_target(cfg: &CymothoaConfig) -> ScreenTarget<'_> {
 
 /// Captures one PNG frame of the host screen.
 pub async fn capture_png(target: ScreenTarget<'_>) -> Option<Vec<u8>> {
-    let mut cmd = match target {
-        ScreenTarget::X11 { display } => {
-            let mut c = Command::new("import");
-            c.args(["-window", "root", "png:-"]).env("DISPLAY", display);
-            c
-        }
-        ScreenTarget::Adb { serial } => {
-            let mut c = Command::new("adb");
-            c.args(["-s", serial, "exec-out", "screencap", "-p"]);
-            c
-        }
+    let cmd = match target {
+        ScreenTarget::X11 { display } => import_cmd(display, &["png:-"]),
+        ScreenTarget::Adb { serial } => screencap_cmd(serial),
     };
+    run_capture(cmd).await
+}
+
+/// Captures one frame in the cheapest still format the host offers.
+pub async fn capture_frame(target: ScreenTarget<'_>) -> Option<Frame> {
+    let (cmd, mime) = match target {
+        ScreenTarget::X11 { display } => (
+            import_cmd(display, &["-quality", "70", "jpeg:-"]),
+            "image/jpeg",
+        ),
+        ScreenTarget::Adb { serial } => (screencap_cmd(serial), "image/png"),
+    };
+    let bytes = run_capture(cmd).await?;
+    Some(Frame { mime, bytes })
+}
+
+fn import_cmd(display: &str, output: &[&str]) -> Command {
+    let mut c = Command::new("import");
+    c.args(["-window", "root"])
+        .args(output)
+        .env("DISPLAY", display);
+    c
+}
+
+fn screencap_cmd(serial: &str) -> Command {
+    let mut c = Command::new("adb");
+    c.args(["-s", serial, "exec-out", "screencap", "-p"]);
+    c
+}
+
+async fn run_capture(mut cmd: Command) -> Option<Vec<u8>> {
     cmd.kill_on_drop(true);
     let out = tokio::time::timeout(SCREEN_CMD_TIMEOUT, cmd.output())
         .await
@@ -52,32 +84,46 @@ pub async fn capture_png(target: ScreenTarget<'_>) -> Option<Vec<u8>> {
     (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
 }
 
-/// Returns the device command arguments for one input, or `None` for an unsupported key.
+/// Returns the device command arguments for one input, or `None` when the input is rejected.
 pub fn input_args(target: ScreenTarget<'_>, input: ScreenInput<'_>) -> Option<Vec<String>> {
-    let args: Vec<String> = match (target, input) {
-        (ScreenTarget::X11 { .. }, ScreenInput::Click { x, y }) => {
-            vec![
-                "mousemove".into(),
-                x.to_string(),
-                y.to_string(),
-                "click".into(),
-                "1".into(),
-            ]
+    match target {
+        ScreenTarget::X11 { .. } => x11_input_args(input),
+        ScreenTarget::Adb { serial } => {
+            let mut args = adb_input_prefix(serial);
+            args.extend(adb_input_args(input)?);
+            Some(args)
         }
-        (ScreenTarget::X11 { .. }, ScreenInput::Key(key)) => {
+    }
+}
+
+fn x11_input_args(input: ScreenInput<'_>) -> Option<Vec<String>> {
+    let args = match input {
+        ScreenInput::Click { x, y } => vec![
+            "mousemove".into(),
+            x.to_string(),
+            y.to_string(),
+            "click".into(),
+            "1".into(),
+        ],
+        ScreenInput::Key(key) => {
             is_safe_keysym(key).then_some(())?;
             vec!["key".into(), "--".into(), key.into()]
         }
-        (ScreenTarget::Adb { serial }, ScreenInput::Click { x, y }) => {
-            let mut v = adb_input_prefix(serial);
-            v.extend(["tap".into(), x.to_string(), y.to_string()]);
-            v
+        ScreenInput::Text(text) => {
+            is_typable_text(text).then_some(())?;
+            ["type", "--delay", "20", "--", text]
+                .map(String::from)
+                .to_vec()
         }
-        (ScreenTarget::Adb { serial }, ScreenInput::Key(key)) => {
-            let mut v = adb_input_prefix(serial);
-            v.extend(["keyevent".into(), android_keycode(key)?.into()]);
-            v
-        }
+    };
+    Some(args)
+}
+
+fn adb_input_args(input: ScreenInput<'_>) -> Option<Vec<String>> {
+    let args = match input {
+        ScreenInput::Click { x, y } => vec!["tap".into(), x.to_string(), y.to_string()],
+        ScreenInput::Key(key) => vec!["keyevent".into(), android_keycode(key)?.into()],
+        ScreenInput::Text(text) => vec!["text".into(), adb_text_arg(text)?],
     };
     Some(args)
 }
@@ -98,7 +144,7 @@ pub async fn send_input(target: ScreenTarget<'_>, args: &[String]) -> bool {
         .is_ok_and(|s| s.is_ok_and(|s| s.success()))
 }
 
-fn adb_input_prefix(serial: &str) -> Vec<String> {
+pub(crate) fn adb_input_prefix(serial: &str) -> Vec<String> {
     ["-s", serial, "shell", "input"].map(String::from).to_vec()
 }
 
@@ -109,6 +155,22 @@ fn is_safe_keysym(raw: &str) -> bool {
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
+}
+
+fn is_typable_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().count() <= MAX_TYPED_CHARS
+        && !text.chars().any(char::is_control)
+}
+
+/// Encodes text for `input text`; the device shell re-splits it, so only shell-inert ASCII passes.
+pub fn adb_text_arg(text: &str) -> Option<String> {
+    let inert = |c: char| c.is_ascii_alphanumeric() || " @+,./:=_-".contains(c);
+    let ok = !text.is_empty()
+        && !text.starts_with('-')
+        && text.chars().count() <= MAX_ADB_TEXT_CHARS
+        && text.chars().all(inert);
+    ok.then(|| text.replace(' ', "%s"))
 }
 
 /// Maps console key names to Android key codes; Escape acts as Back on the device.
@@ -156,5 +218,23 @@ mod tests {
         assert_eq!(back.last().map(String::as_str), Some("KEYCODE_BACK"));
         assert_eq!(input_args(adb, ScreenInput::Key("F13")), None);
         assert_eq!(input_args(adb, ScreenInput::Key("KEYCODE_POWER")), None);
+    }
+
+    #[test]
+    fn typed_text_stays_an_argument_on_both_hosts() {
+        let mut cfg = CymothoaConfig::default();
+        let x11 = screen_target(&cfg);
+        let typed = input_args(x11, ScreenInput::Text("-你好 world")).expect("type");
+        assert_eq!(typed[typed.len() - 2..], ["--", "-你好 world"]);
+        assert_eq!(input_args(x11, ScreenInput::Text("a\nb")), None);
+        assert_eq!(input_args(x11, ScreenInput::Text(&"x".repeat(257))), None);
+
+        cfg.host.kind = HostKind::Watch;
+        let adb = screen_target(&cfg);
+        let typed = input_args(adb, ScreenInput::Text("me@a.b 1")).expect("text");
+        assert_eq!(typed[typed.len() - 2..], ["text", "me@a.b%s1"]);
+        for hostile in ["a;reboot", "$(id)", "a`b`", "-e", "x*", "~", "50%s", "中文"] {
+            assert_eq!(adb_text_arg(hostile), None, "{hostile}");
+        }
     }
 }

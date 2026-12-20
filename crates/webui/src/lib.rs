@@ -8,6 +8,8 @@ pub mod pages;
 pub mod pages_network;
 pub mod pages_ops;
 pub mod screen;
+pub mod screen_live;
+pub mod screen_ws;
 pub mod view;
 pub mod widgets;
 
@@ -63,6 +65,7 @@ pub struct WebUiState {
     pub network: Arc<dyn NetworkAdmin>,
     pub actions: Arc<dyn ActionRunner>,
     pub takeover: Arc<AtomicBool>,
+    pub live_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl WebUiState {
@@ -93,6 +96,7 @@ impl WebUiState {
             network,
             actions: Arc::new(UnwiredActionRunner),
             takeover: Arc::new(AtomicBool::new(false)),
+            live_slots: Arc::new(tokio::sync::Semaphore::new(screen_live::MAX_LIVE_VIEWERS)),
         }
     }
 
@@ -166,6 +170,8 @@ fn protected_routes() -> Router<WebUiState> {
             post(handlers_ext::screen_takeover_handler),
         )
         .route("/screen/input", post(handlers_ext::screen_input_handler))
+        .route("/screen/live", get(handlers_ext::screen_live_handler))
+        .route("/screen/ws", get(handlers_ext::screen_ws_handler))
         .route("/system", get(system_handler))
         .route("/screen.png", get(screen_png_handler))
         .route("/events/stream", get(sse_handler))
@@ -844,6 +850,63 @@ mod tests {
         );
     }
 
+    fn screen_req(uri: &str, auth: bool, origin: Option<&str>) -> HttpRequest<Body> {
+        let mut builder = HttpRequest::get(uri)
+            .header("host", "127.0.0.1:3000")
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+        if auth {
+            builder = builder.header("authorization", "Bearer secret");
+        }
+        if let Some(origin) = origin {
+            builder = builder.header("origin", origin);
+        }
+        let mut req = builder.body(Body::empty()).expect("req");
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            1234,
+        )));
+        req
+    }
+
+    async fn status_of(app: &Router, req: HttpRequest<Body>) -> StatusCode {
+        app.clone().oneshot(req).await.expect("resp").status()
+    }
+
+    #[tokio::test]
+    async fn live_view_needs_a_session_and_input_socket_needs_origin_and_takeover() {
+        let app = test_app("secret");
+        let same = Some("http://127.0.0.1:3000");
+        let ws = "/screen/ws";
+        let unauth_live = screen_req("/screen/live", false, None);
+        assert_eq!(status_of(&app, unauth_live).await, StatusCode::UNAUTHORIZED);
+        let unauth_ws = screen_req(ws, false, same);
+        assert_eq!(status_of(&app, unauth_ws).await, StatusCode::UNAUTHORIZED);
+        let readonly = screen_req(ws, true, same);
+        assert_eq!(status_of(&app, readonly).await, StatusCode::FORBIDDEN);
+
+        let mut enable = HttpRequest::post("/screen/takeover")
+            .header("authorization", "Bearer secret")
+            .header("host", "127.0.0.1:3000")
+            .header("origin", "http://127.0.0.1:3000")
+            .body(Body::empty())
+            .expect("req");
+        enable.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            1234,
+        )));
+        assert_eq!(status_of(&app, enable).await, StatusCode::SEE_OTHER);
+
+        let cross_site = screen_req(ws, true, Some("http://evil.example"));
+        assert_eq!(status_of(&app, cross_site).await, StatusCode::FORBIDDEN);
+        let no_origin = screen_req(ws, true, None);
+        assert_eq!(status_of(&app, no_origin).await, StatusCode::FORBIDDEN);
+        let allowed = screen_req(ws, true, same);
+        assert_eq!(status_of(&app, allowed).await, StatusCode::UPGRADE_REQUIRED);
+    }
+
     #[tokio::test]
     async fn rejects_dash_prefixed_keysym_and_rate_limits_login() {
         let app = test_app("secret");
@@ -868,6 +931,19 @@ mod tests {
         bad_key.extensions_mut().insert(ConnectInfo(local));
         assert_eq!(
             app.clone().oneshot(bad_key).await.expect("resp").status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut bad_text = HttpRequest::post("/screen/input")
+            .header("authorization", "Bearer secret")
+            .header("host", "127.0.0.1:3000")
+            .header("origin", "http://127.0.0.1:3000")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("kind=text&text=a%0Ab"))
+            .expect("req");
+        bad_text.extensions_mut().insert(ConnectInfo(local));
+        assert_eq!(
+            app.clone().oneshot(bad_text).await.expect("resp").status(),
             StatusCode::BAD_REQUEST
         );
 

@@ -1,8 +1,10 @@
 use std::sync::atomic::Ordering;
 
 use axum::body::Body;
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Form, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use control::{
     AdapterConfig, AdapterKind, ControlCommand, ControlData, ControlError, ErrorCode,
@@ -12,8 +14,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::io::ReaderStream;
 
+use crate::access::is_valid_origin;
 use crate::screen::{ScreenInput, input_args, screen_target, send_input};
-use crate::{WebUiState, pages_network, pages_ops};
+use crate::{WebUiState, pages_network, pages_ops, screen_live, screen_ws};
 
 #[derive(Deserialize, Default)]
 pub struct NetworkQuery {
@@ -322,6 +325,8 @@ pub struct ScreenInputForm {
     pub y: Option<u32>,
     #[serde(default)]
     pub key: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 pub async fn screen_input_handler(
@@ -331,9 +336,16 @@ pub async fn screen_input_handler(
     if !state.takeover.load(Ordering::SeqCst) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let input = match (form.kind.as_str(), form.x, form.y, form.key.as_deref()) {
-        ("click", Some(x), Some(y), _) => ScreenInput::Click { x, y },
-        ("key", _, _, Some(key)) => ScreenInput::Key(key),
+    let fields = (
+        form.kind.as_str(),
+        form.x.zip(form.y),
+        form.key.as_deref(),
+        form.text.as_deref(),
+    );
+    let input = match fields {
+        ("click", Some((x, y)), _, _) => ScreenInput::Click { x, y },
+        ("key", _, Some(key), _) => ScreenInput::Key(key),
+        ("text", _, _, Some(text)) => ScreenInput::Text(text),
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     let target = screen_target(&state.full_config);
@@ -346,4 +358,27 @@ pub async fn screen_input_handler(
         "failed"
     };
     Redirect::to(&format!("/screen?msg={status}")).into_response()
+}
+
+pub async fn screen_live_handler(State(state): State<WebUiState>) -> Response {
+    screen_live::live_response(state.full_config.clone(), &state.live_slots).await
+}
+
+/// Browsers send cookies on cross-site WebSocket handshakes, so Origin and takeover are checked here.
+pub async fn screen_ws_handler(
+    State(state): State<WebUiState>,
+    headers: HeaderMap,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    if !is_valid_origin(&headers) || !state.takeover.load(Ordering::SeqCst) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match upgrade {
+        Ok(ws) => ws
+            .max_message_size(screen_ws::MAX_WS_MESSAGE)
+            .max_frame_size(screen_ws::MAX_WS_MESSAGE)
+            .on_upgrade(move |socket| screen_ws::run_session(socket, state))
+            .into_response(),
+        Err(rejection) => rejection.into_response(),
+    }
 }

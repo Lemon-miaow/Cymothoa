@@ -149,7 +149,7 @@ fn render_action_debugger_card(
 
 pub fn render_screen(takeover_enabled: bool, flash_msg: Option<&str>) -> Markup {
     let status_text = if takeover_enabled {
-        "人工接管中（点击画面填入坐标，完成后结束接管）"
+        "人工接管中（可在画面上直接点击、拖动、滚动与键入，完成后结束接管）"
     } else {
         "只读模式（零输入干扰）"
     };
@@ -162,7 +162,7 @@ pub fn render_screen(takeover_enabled: bool, flash_msg: Option<&str>) -> Markup 
         a href="/screen" class="btn secondary" { "刷新画面" }
     };
     let img_cls = if takeover_enabled {
-        "screen-img clickable"
+        "screen-img interactive"
     } else {
         "screen-img"
     };
@@ -179,8 +179,11 @@ pub fn render_screen(takeover_enabled: bool, flash_msg: Option<&str>) -> Markup 
                     p class="alert-ok" { "状态提示：" code { (msg) } }
                 }
                 div class="screen-frame" {
-                    img id="live-screen-img" class=(img_cls) src="/screen.png" alt="当前环境不可抓取屏幕";
+                    img id="live-screen-img" class=(img_cls) src="/screen/live"
+                        data-still="/screen.png" data-takeover=(u8::from(takeover_enabled))
+                        tabindex="0" draggable="false" alt="当前环境不可抓取屏幕";
                 }
+                p id="screen-status" class="muted" { "实时画面" }
             },
         ))
         @if takeover_enabled {
@@ -197,10 +200,28 @@ pub fn render_screen(takeover_enabled: bool, flash_msg: Option<&str>) -> Markup 
     )
 }
 
+const QUICK_KEYS: [(&str, &str); 3] = [
+    ("Return", "回车"),
+    ("BackSpace", "退格"),
+    ("Escape", "返回 / Esc"),
+];
+
 fn render_takeover_controls() -> Markup {
     card(
-        "紧急输入转发（支持点击画面自动定位坐标）",
+        "输入转发",
         html! {
+            p class="muted" { "中文等需要输入法的文本请通过文本框发送；手表宿主仅支持 ASCII 字母、数字与常用符号。" }
+            form method="post" action="/screen/input" class="toolbar" data-screen-keys {
+                input type="hidden" name="kind" value="key";
+                @for (key, label) in QUICK_KEYS {
+                    button type="submit" name="key" value=(key) class="secondary" { (label) }
+                }
+            }
+            form method="post" action="/screen/input" class="toolbar" data-screen-text {
+                input type="hidden" name="kind" value="text";
+                input name="text" type="text" maxlength="256" placeholder="待输入文本" required;
+                button type="submit" { "发送文本" }
+            }
             form method="post" action="/screen/input" class="toolbar" {
                 input type="hidden" name="kind" value="click";
                 input id="takeover-x" name="x" type="number" min="0" placeholder="X 坐标" required;
