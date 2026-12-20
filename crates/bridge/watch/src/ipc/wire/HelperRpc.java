@@ -145,15 +145,17 @@ final class HelperRpc {
         failIfRejected(services.callArgs("profile", "modifySelfProfile", own), "modifySelfProfile");
     }
 
+    // A stranger without a known uid still gets core.baseInfo through the uid the detail reply carries.
     private Object userDetail(String uid, String uin) throws Exception {
-        Object core = contacts.coreAndBaseInfo(Collections.singletonList(uid)).get(uid);
         Object detail = profileDetail(uin);
+        String resolved = uid.isEmpty() ? Trees.string(Trees.object(detail), "uid") : uid;
+        Object core = resolved.isEmpty() ? null : contacts.coreAndBaseInfo(Collections.singletonList(resolved)).get(resolved);
         if (core == null && detail == null) {
             throw new HostException("profile of " + uin + " not available from the host");
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("uin", uin);
-        out.put("uid", uid);
+        out.put("uid", resolved);
         out.put("core", core);
         out.put("detail", detail);
         return out;

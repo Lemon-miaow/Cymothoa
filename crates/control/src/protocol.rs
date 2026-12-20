@@ -139,6 +139,8 @@ pub enum ControlCommand {
     GetGroups,
     GetGroupMembers {
         group_id: u64,
+        #[serde(default)]
+        no_cache: bool,
     },
     GroupAdmin(GroupAdminAction),
     MessageExt(MessageAction),
@@ -284,5 +286,25 @@ mod tests {
             let decoded: ControlFrame = serde_json::from_str(&encoded).expect("decode json reply");
             assert_eq!(decoded, frame);
         }
+    }
+
+    #[test]
+    fn member_requests_and_records_from_older_peers_still_decode() {
+        let cmd: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"get_group_members","group_id":1}"#).expect("command");
+        assert_eq!(
+            cmd,
+            ControlCommand::GetGroupMembers {
+                group_id: 1,
+                no_cache: false
+            }
+        );
+        let old = r#"{"group_id":1,"uin":2,"uid":"u","nickname":"n","card":"c","role":"admin"}"#;
+        let member: GroupMemberInfo = serde_json::from_str(old).expect("member");
+        assert_eq!((member.uin, member.role.as_str()), (2, "admin"));
+        assert_eq!(
+            (member.level, member.join_time, member.is_robot),
+            (0, 0, false)
+        );
     }
 }

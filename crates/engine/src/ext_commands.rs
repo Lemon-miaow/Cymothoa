@@ -1,5 +1,5 @@
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bridge::{BridgeError, BridgeHandle, ChatType, RpcCall};
 use control::{
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::decode::{decode_raw_message, is_chat_record};
 use crate::ext_normalize::{
-    normalize_at_all_remain, normalize_essence_list, normalize_friends_with_category,
+    civil_year, normalize_at_all_remain, normalize_essence_list, normalize_friends_with_category,
     normalize_fs_info, normalize_group_bulletins, normalize_group_files, normalize_group_info,
     normalize_online_clients, normalize_shut_list, normalize_stranger_info, normalize_system_msg,
 };
@@ -306,17 +306,29 @@ async fn execute_stranger_info(
     bridge: &BridgeHandle,
     user_id: u64,
 ) -> ControlReply {
-    let Some(uid) = resolve_uin_to_uid(store, bridge, user_id).await else {
-        return err(ErrorCode::NotFound, "user uid unresolved");
-    };
-    svc_map(
+    let uid = resolve_uin_to_uid(store, bridge, user_id)
+        .await
+        .unwrap_or_default();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now_year = civil_year(now.map_or(0, |d| d.as_secs()));
+    let reply = svc_map(
         bridge,
         "helper",
         "getUserDetail",
         vec![json!(uid), json!(user_id.to_string())],
-        |v| normalize_stranger_info(user_id, &uid, &v),
+        |v| normalize_stranger_info(user_id, &uid, &v, now_year),
     )
-    .await
+    .await;
+    match reply {
+        ControlReply::Err {
+            code: ErrorCode::BridgeFailed,
+            message,
+        } if uid.is_empty() => err(
+            ErrorCode::NotFound,
+            format!("user {user_id} not found: {message}"),
+        ),
+        other => other,
+    }
 }
 
 async fn execute_send_like(
@@ -372,6 +384,14 @@ async fn execute_set_remark(
     let Some(uid) = resolve_uin_to_uid(store, bridge, user_id).await else {
         return err(ErrorCode::NotFound, "user uid unresolved");
     };
+    set_buddy_remark(bridge, &uid, &remark).await
+}
+
+pub(crate) async fn set_buddy_remark(
+    bridge: &BridgeHandle,
+    uid: &str,
+    remark: &str,
+) -> ControlReply {
     svc_ack(
         bridge,
         "buddy",

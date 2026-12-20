@@ -80,7 +80,8 @@
 
 | 动作 | 状态 | 说明 |
 | :--- | :--- | :--- |
-| `get_group_list` / `get_group_member_list` / `get_group_member_info` | 已实机验证 | 身份缓存 + 实时刷新 |
+| `get_group_list` | 已实机验证 | 身份缓存 + 实时刷新 |
+| `get_group_member_list` / `get_group_member_info` | 官方 N-API 支持 | 成员含 go-cqhttp 全字段（`join_time` / `last_sent_time` / `level` / `title` / `title_expire_time` / `shut_up_timestamp`）；`no_cache` 透传宿主 `getAllMemberList` forceFetch；宿主返回非零 `errCode` 时报错；`get_group_member_info` 缓存未命中时强制刷新重试一次，并合并陌生人资料的 `sex` / `age` / `area`；成员记录本身无性别/年龄/地区 |
 | `set_group_ban` / `set_group_kick` / `set_group_card` / `set_group_name` / `set_group_add_request` | 已实机验证 | 基础群管与加群审批 |
 | `get_group_info` / `get_group_info_ex` | 已实机验证 | 合并 `getGroupDetailInfo` 与群列表摘要并规范化输出 |
 | `set_group_whole_ban` / `set_group_admin` / `set_group_leave` / `set_group_remark` | 官方 N-API 支持 | 扩展群权限与备注管理 |
@@ -95,8 +96,9 @@
 | 动作 | 状态 | 说明 |
 | :--- | :--- | :--- |
 | `get_login_info` / `get_status` / `get_version_info` / `can_send_image` / `can_send_record` | 已实机验证 | 基础元信息 |
-| `get_friend_list` / `get_friends_with_category` / `get_stranger_info` | 已实机验证 | 好友列表、分组与陌生人资料规范化输出 |
-| `set_friend_add_request` / `send_like` / `delete_friend` / `set_friend_remark` | 官方 N-API 支持 | 好友申请审批、点赞与维护 |
+| `get_friend_list` / `get_friends_with_category` | 已实机验证 | 好友列表与分组规范化输出 |
+| `get_stranger_info` | 官方 N-API 支持 | 陌生人无 uid 时按 uin 走 `getUserDetailInfoByUin`；`level` 按 crown*64+sun*16+moon*4+star 计算；附 `remark` / `long_nick` / `reg_time` / `area`；宿主无年龄时按出生年估算（忽略月日）；`login_days` 无宿主来源，固定为 0 |
+| `set_friend_add_request` / `send_like` / `delete_friend` / `set_friend_remark` | 官方 N-API 支持 | 好友申请审批、点赞与维护；`set_friend_add_request` 的 `remark` 在同意后调 `setBuddyRemark` 生效，备注失败时报错并注明申请已同意 |
 | `get_cookies` / `get_csrf_token` / `get_credentials` / `get_online_clients` / `set_restart` | 已实机验证 | `tip_off.getPskey` + DJB `bkn`、`msg.getOnLineDev` 与 `engine` 优雅重启（宿主 PID 不变） |
 | `clean_cache` / `set_qq_profile` / `set_qq_avatar` | 官方 N-API 支持 | 媒体缓存清理、资料修改与受限头像上传 |
 

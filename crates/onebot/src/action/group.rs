@@ -1,6 +1,6 @@
 use control::{
-    ControlClient, ControlCommand, ControlData, GroupAdminAction, GroupExtAction, GroupInfo,
-    GroupMemberInfo,
+    AccountAction, ControlClient, ControlCommand, ControlData, GroupAdminAction, GroupExtAction,
+    GroupInfo, GroupMemberInfo,
 };
 use serde_json::{Value, json};
 
@@ -261,16 +261,10 @@ async fn handle_group_members(client: &ControlClient, params: &Value) -> OneBotR
     let Some(group_id) = param_u64(params, "group_id") else {
         return OneBotResponse::err(1400, "missing group_id");
     };
-    match client
-        .request(ControlCommand::GetGroupMembers { group_id })
-        .await
-    {
-        Ok(ControlData::GroupMembers { members }) => {
-            let out: Vec<Value> = members.iter().map(encode_member).collect();
-            OneBotResponse::ok(Value::Array(out))
-        }
-        Ok(_) => OneBotResponse::err(1500, "unexpected reply"),
-        Err(e) => map_ctrl_err(e),
+    let no_cache = param_bool(params, "no_cache", false);
+    match fetch_members(client, group_id, no_cache).await {
+        Ok(members) => OneBotResponse::ok(members.iter().map(encode_member).collect()),
+        Err(resp) => resp,
     }
 }
 
@@ -280,18 +274,55 @@ async fn handle_group_member_info(client: &ControlClient, params: &Value) -> One
     else {
         return OneBotResponse::err(1400, "missing group_id or user_id");
     };
-    match client
-        .request(ControlCommand::GetGroupMembers { group_id })
-        .await
-    {
-        Ok(ControlData::GroupMembers { members }) => {
-            match members.iter().find(|m| m.uin == user_id) {
-                Some(m) => OneBotResponse::ok(encode_member(m)),
-                None => OneBotResponse::err(1404, "member not found"),
-            }
+    let no_cache = param_bool(params, "no_cache", false);
+    let member = match find_member(client, group_id, user_id, no_cache).await {
+        Ok(Some(member)) => member,
+        Ok(None) => return OneBotResponse::err(1404, "member not found"),
+        Err(resp) => return resp,
+    };
+    let mut out = encode_member(&member);
+    merge_profile(client, user_id, &mut out).await;
+    OneBotResponse::ok(out)
+}
+
+// A stale host cache misses recent joiners, so a cached miss retries once from the server.
+async fn find_member(
+    client: &ControlClient,
+    group_id: u64,
+    user_id: u64,
+    no_cache: bool,
+) -> Result<Option<GroupMemberInfo>, OneBotResponse> {
+    let pick = |members: Vec<GroupMemberInfo>| members.into_iter().find(|m| m.uin == user_id);
+    let found = pick(fetch_members(client, group_id, no_cache).await?);
+    if found.is_some() || no_cache {
+        return Ok(found);
+    }
+    Ok(pick(fetch_members(client, group_id, true).await?))
+}
+
+async fn fetch_members(
+    client: &ControlClient,
+    group_id: u64,
+    no_cache: bool,
+) -> Result<Vec<GroupMemberInfo>, OneBotResponse> {
+    let cmd = ControlCommand::GetGroupMembers { group_id, no_cache };
+    match client.request(cmd).await {
+        Ok(ControlData::GroupMembers { members }) => Ok(members),
+        Ok(_) => Err(OneBotResponse::err(1500, "unexpected reply")),
+        Err(e) => Err(map_ctrl_err(e)),
+    }
+}
+
+// The member record has no sex, age or area, so they come from the profile when it answers.
+async fn merge_profile(client: &ControlClient, user_id: u64, out: &mut Value) {
+    let cmd = ControlCommand::Account(AccountAction::GetStrangerInfo { user_id });
+    let Ok(ControlData::Json { value }) = client.request(cmd).await else {
+        return;
+    };
+    for key in ["sex", "age", "area"] {
+        if let Some(v) = value.get(key) {
+            out[key] = v.clone();
         }
-        Ok(_) => OneBotResponse::err(1500, "unexpected reply"),
-        Err(e) => map_ctrl_err(e),
     }
 }
 
@@ -301,6 +332,181 @@ fn encode_member(m: &GroupMemberInfo) -> Value {
         "user_id": m.uin,
         "nickname": m.nickname,
         "card": m.card,
+        "sex": "unknown",
+        "age": 0,
+        "area": "",
+        "join_time": m.join_time,
+        "last_sent_time": m.last_sent_time,
+        "level": m.level.to_string(),
         "role": m.role,
+        "unfriendly": false,
+        "title": m.title,
+        "title_expire_time": m.title_expire_time,
+        "card_changeable": false,
+        "shut_up_timestamp": m.shut_up_timestamp,
+        "is_robot": m.is_robot,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use control::{ControlFrame, ControlReply, ControlRequest, ErrorCode};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    use super::*;
+
+    type Recorded = Arc<Mutex<Vec<ControlCommand>>>;
+
+    fn member_42() -> GroupMemberInfo {
+        GroupMemberInfo {
+            group_id: 1,
+            uin: 42,
+            role: "member".into(),
+            join_time: 5,
+            level: 45,
+            title: "t".into(),
+            ..GroupMemberInfo::default()
+        }
+    }
+
+    fn answer(cmd: &ControlCommand, profile: ControlReply) -> ControlReply {
+        let members = match cmd {
+            ControlCommand::GetGroupMembers { no_cache: true, .. } => vec![member_42()],
+            ControlCommand::GetGroupMembers { .. } => vec![],
+            _ => return profile,
+        };
+        ControlReply::Ok(ControlData::GroupMembers { members })
+    }
+
+    fn with_profile(cmd: &ControlCommand) -> ControlReply {
+        let value = json!({ "sex": "female", "age": 20, "area": "中国 广东" });
+        answer(cmd, ControlReply::Ok(ControlData::Json { value }))
+    }
+
+    fn without_profile(cmd: &ControlCommand) -> ControlReply {
+        let message = "profile timed out".into();
+        answer(
+            cmd,
+            ControlReply::Err {
+                code: ErrorCode::BridgeFailed,
+                message,
+            },
+        )
+    }
+
+    fn spawn_control(
+        label: &str,
+        reply: fn(&ControlCommand) -> ControlReply,
+    ) -> (ControlClient, Recorded) {
+        let sock =
+            std::env::temp_dir().join(format!("cym_ob_member_{label}_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let recorded = Recorded::default();
+        let log = Arc::clone(&recorded);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read)
+                    .read_line(&mut line)
+                    .await
+                    .expect("read");
+                let req: ControlRequest = serde_json::from_str(line.trim()).expect("request");
+                let frame = ControlFrame::Reply {
+                    id: req.id,
+                    reply: reply(&req.command),
+                };
+                log.lock().expect("lock").push(req.command);
+                let out = format!("{}\n", serde_json::to_string(&frame).expect("json"));
+                write.write_all(out.as_bytes()).await.expect("write");
+            }
+        });
+        (ControlClient::new(&sock), recorded)
+    }
+
+    fn members_cmd(no_cache: bool) -> ControlCommand {
+        ControlCommand::GetGroupMembers {
+            group_id: 1,
+            no_cache,
+        }
+    }
+
+    #[test]
+    fn encode_member_emits_every_go_cqhttp_key() {
+        let out = encode_member(&member_42());
+        for key in [
+            "group_id",
+            "user_id",
+            "nickname",
+            "card",
+            "join_time",
+            "last_sent_time",
+            "role",
+            "title",
+            "title_expire_time",
+            "shut_up_timestamp",
+            "is_robot",
+        ] {
+            assert!(out.get(key).is_some(), "missing {key}");
+        }
+        assert_eq!(
+            (out["level"].as_str(), out["sex"].as_str()),
+            (Some("45"), Some("unknown"))
+        );
+        assert_eq!(
+            (out["age"].as_u64(), out["area"].as_str()),
+            (Some(0), Some(""))
+        );
+        assert_eq!(
+            (
+                out["unfriendly"].as_bool(),
+                out["card_changeable"].as_bool()
+            ),
+            (Some(false), Some(false))
+        );
+    }
+
+    #[tokio::test]
+    async fn member_info_retries_from_server_and_merges_profile() {
+        let (client, recorded) = spawn_control("retry", with_profile);
+        let resp =
+            handle_group_member_info(&client, &json!({ "group_id": 1, "user_id": 42 })).await;
+        assert_eq!(resp.retcode, 0);
+        assert_eq!(
+            (resp.data["level"].as_str(), resp.data["join_time"].as_u64()),
+            (Some("45"), Some(5))
+        );
+        assert_eq!(
+            (resp.data["sex"].as_str(), resp.data["area"].as_str()),
+            (Some("female"), Some("中国 广东"))
+        );
+        assert_eq!(resp.data["card_changeable"], false);
+        let profile = ControlCommand::Account(AccountAction::GetStrangerInfo { user_id: 42 });
+        assert_eq!(
+            *recorded.lock().expect("lock"),
+            vec![members_cmd(false), members_cmd(true), profile]
+        );
+        let _ = std::fs::remove_file(client.sock_path());
+    }
+
+    #[tokio::test]
+    async fn member_info_survives_profile_failure_and_no_cache_misses_once() {
+        let (client, recorded) = spawn_control("noprof", without_profile);
+        let resp =
+            handle_group_member_info(&client, &json!({ "group_id": 1, "user_id": 42 })).await;
+        assert_eq!(
+            (resp.retcode, resp.data["sex"].as_str()),
+            (0, Some("unknown"))
+        );
+        recorded.lock().expect("lock").clear();
+        let params = json!({ "group_id": 1, "user_id": 43, "no_cache": true });
+        let miss = handle_group_member_info(&client, &params).await;
+        assert_eq!(miss.retcode, 1404);
+        assert_eq!(*recorded.lock().expect("lock"), vec![members_cmd(true)]);
+        let _ = std::fs::remove_file(client.sock_path());
+    }
 }

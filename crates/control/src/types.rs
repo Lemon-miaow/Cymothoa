@@ -274,7 +274,7 @@ pub struct GroupInfo {
     pub max_member_count: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupMemberInfo {
     pub group_id: u64,
     pub uin: u64,
@@ -282,6 +282,20 @@ pub struct GroupMemberInfo {
     pub nickname: String,
     pub card: String,
     pub role: String,
+    #[serde(default)]
+    pub join_time: u64,
+    #[serde(default)]
+    pub last_sent_time: u64,
+    #[serde(default)]
+    pub level: u32,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub title_expire_time: u64,
+    #[serde(default)]
+    pub shut_up_timestamp: u64,
+    #[serde(default)]
+    pub is_robot: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

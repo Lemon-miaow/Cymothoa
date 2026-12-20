@@ -173,6 +173,8 @@ pub enum RpcCall {
     GetGroups,
     GetGroupMembers {
         group_code: String,
+        #[serde(default)]
+        force: bool,
     },
     GroupAdmin {
         action: String,
@@ -283,6 +285,29 @@ mod tests {
         assert_eq!(
             write,
             serde_json::json!({"method": "write_file", "path": "", "ext": "png", "offset": 0, "data": "AA=="})
+        );
+    }
+
+    #[test]
+    fn group_member_force_defaults_off() {
+        let call: RpcCall =
+            serde_json::from_str(r#"{"method":"get_group_members","group_code":"1"}"#)
+                .expect("deserialize call");
+        assert_eq!(
+            call,
+            RpcCall::GetGroupMembers {
+                group_code: "1".into(),
+                force: false
+            }
+        );
+        let forced = serde_json::to_value(RpcCall::GetGroupMembers {
+            group_code: "1".into(),
+            force: true,
+        })
+        .expect("serialize call");
+        assert_eq!(
+            forced,
+            serde_json::json!({"method": "get_group_members", "group_code": "1", "force": true})
         );
     }
 

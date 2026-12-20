@@ -174,7 +174,10 @@ async fn verify_live_directory(client: &ControlClient, group_id: u64) -> Result<
         return fail("live_directory", format!("group {group_id} not found"));
     }
     let ControlData::GroupMembers { members } = client
-        .request(ControlCommand::GetGroupMembers { group_id })
+        .request(ControlCommand::GetGroupMembers {
+            group_id,
+            no_cache: false,
+        })
         .await?
     else {
         return fail("live_directory", "unexpected GetGroupMembers reply");

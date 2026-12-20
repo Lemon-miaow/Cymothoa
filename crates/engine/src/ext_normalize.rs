@@ -1,55 +1,119 @@
+use control::GroupMemberInfo;
 use serde_json::{Value, json};
 
+struct ProfileParts<'a> {
+    flat: Option<&'a Value>,
+    ext: Option<&'a Value>,
+    core: Option<&'a Value>,
+    core_info: Option<&'a Value>,
+    base_info: Option<&'a Value>,
+}
+
+impl<'a> ProfileParts<'a> {
+    /// Desktop's newer detail nests simpleInfo/commonExt, while watch and older desktop details are flat.
+    fn new(raw: &'a Value) -> Self {
+        let flat = raw.get("detail").filter(|v| v.is_object());
+        let core = raw
+            .get("core")
+            .filter(|v| v.is_object())
+            .or_else(|| at(flat, "simpleInfo"));
+        Self {
+            flat,
+            ext: at(flat, "commonExt"),
+            core,
+            core_info: at(core, "coreInfo"),
+            base_info: at(core, "baseInfo"),
+        }
+    }
+}
+
 /// Normalizes host profile core/detail response to OneBot v11 `get_stranger_info` shape.
-pub fn normalize_stranger_info(user_id: u64, uid: &str, raw: &Value) -> Value {
-    let core = raw.get("core");
-    let detail = raw.get("detail");
-    let core_info = core.and_then(|c| c.get("coreInfo"));
-    let base_info = core.and_then(|c| c.get("baseInfo"));
-    let nickname = first_str(&[
-        detail.and_then(|d| d.get("nick")),
-        core_info.and_then(|c| c.get("nick")),
-        core.and_then(|c| c.get("nick")),
-    ]);
-    let qid = first_str(&[
-        detail.and_then(|d| d.get("qid")),
-        core_info.and_then(|c| c.get("qid")),
-    ]);
-    let sign = first_str(&[
-        detail.and_then(|d| d.get("longNick")),
-        base_info.and_then(|b| b.get("longNick")),
-    ]);
-    let sex_code = detail
-        .and_then(|d| d.get("sex"))
-        .or_else(|| base_info.and_then(|b| b.get("sex")))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let sex = match sex_code {
-        1 => "male",
-        2 => "female",
-        _ => "unknown",
+pub fn normalize_stranger_info(user_id: u64, uid: &str, raw: &Value, now_year: u64) -> Value {
+    let p = ProfileParts::new(raw);
+    let uid = match uid {
+        "" => str_field(raw, "uid"),
+        known => known.to_string(),
     };
-    let age = detail
-        .and_then(|d| d.get("age"))
-        .or_else(|| base_info.and_then(|b| b.get("age")))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let level = detail
-        .and_then(|d| d.get("qqLevel"))
-        .and_then(|l| l.get("level"))
-        .or_else(|| detail.and_then(|d| d.get("qqLevel")))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let sign = first_str(&[at(p.flat, "longNick"), at(p.base_info, "longNick")]);
     json!({
         "user_id": user_id,
         "uid": uid,
-        "nickname": nickname,
-        "sex": sex,
-        "age": age,
-        "qid": qid,
-        "level": level,
+        "nickname": first_str(&[at(p.flat, "nick"), at(p.core_info, "nick"), at(p.core, "nick")]),
+        "remark": first_str(&[at(p.core_info, "remark"), at(p.flat, "remark")]),
+        "sex": sex_name(first_nonzero(&[at(p.flat, "sex"), at(p.base_info, "sex")])),
+        "age": profile_age(&p, now_year),
+        "qid": first_str(&[at(p.flat, "qid"), at(p.base_info, "qid"), at(p.core_info, "qid")]),
+        "level": qq_level(at(p.flat, "qqLevel").or_else(|| at(p.ext, "qqLevel"))),
         "sign": sign,
+        "long_nick": sign,
+        "area": profile_area(&p),
+        "reg_time": first_u64(&[at(p.flat, "regTime"), at(p.ext, "regTime")]),
+        "login_days": 0,
     })
+}
+
+fn at<'a>(parent: Option<&'a Value>, key: &str) -> Option<&'a Value> {
+    parent.and_then(|v| v.get(key))
+}
+
+fn sex_name(code: u64) -> &'static str {
+    match code {
+        1 => "male",
+        2 => "female",
+        _ => "unknown",
+    }
+}
+
+fn qq_level(level: Option<&Value>) -> u64 {
+    let Some(level) = level else {
+        return 0;
+    };
+    [
+        ("crownNum", 64),
+        ("sunNum", 16),
+        ("moonNum", 4),
+        ("starNum", 1),
+    ]
+    .iter()
+    .map(|(key, weight)| first_u64(&[level.get(*key)]).saturating_mul(*weight))
+    .fold(0, u64::saturating_add)
+}
+
+fn profile_age(p: &ProfileParts<'_>, now_year: u64) -> u64 {
+    let age = first_nonzero(&[at(p.flat, "age"), at(p.base_info, "age")]);
+    if age != 0 {
+        return age;
+    }
+    let born = first_nonzero(&[
+        at(p.flat, "birthdayYear"),
+        at(p.flat, "birthday_year"),
+        at(p.base_info, "birthdayYear"),
+        at(p.base_info, "birthday_year"),
+    ]);
+    if born == 0 {
+        0
+    } else {
+        now_year.saturating_sub(born)
+    }
+}
+
+fn profile_area(p: &ProfileParts<'_>) -> String {
+    let parts: Vec<String> = ["country", "province", "city"]
+        .iter()
+        .map(|key| first_str(&[at(p.flat, key), at(p.ext, key)]))
+        .filter(|part| !part.is_empty())
+        .collect();
+    parts.join(" ")
+}
+
+/// Returns the UTC calendar year containing `unix_secs`.
+pub fn civil_year(unix_secs: u64) -> u64 {
+    let days = unix_secs / 86_400 + 719_468;
+    let era = days / 146_097;
+    let doe = days % 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    era * 400 + yoe + u64::from((5 * doy + 2) / 153 >= 10)
 }
 
 /// Normalizes host `getBuddyListV2` categories into the `get_friends_with_category` shape.
@@ -156,6 +220,52 @@ pub fn normalize_shut_list(raw: &Value) -> Value {
         })
         .collect();
     Value::Array(out)
+}
+
+/// Parses host `getAllMemberList` infos into member records, skipping entries without a uin.
+pub fn parse_group_members(val: &Value, group_id: u64) -> Vec<GroupMemberInfo> {
+    let infos = val
+        .get("result")
+        .and_then(|r| r.get("infos"))
+        .unwrap_or(val);
+    let Some(map) = infos.as_object() else {
+        return Vec::new();
+    };
+    map.values()
+        .filter_map(|m| member_from_host(m, group_id))
+        .collect()
+}
+
+fn member_from_host(m: &Value, group_id: u64) -> Option<GroupMemberInfo> {
+    let uin = parse_u64(m.get("uin")).filter(|&u| u > 0)?;
+    Some(GroupMemberInfo {
+        group_id,
+        uin,
+        uid: str_field(m, "uid"),
+        nickname: str_field(m, "nick"),
+        card: str_field(m, "cardName"),
+        role: member_role(m).into(),
+        join_time: first_u64(&[m.get("joinTime")]),
+        last_sent_time: first_u64(&[m.get("lastSpeakTime")]),
+        level: member_level(m),
+        title: str_field(m, "memberSpecialTitle"),
+        title_expire_time: first_u64(&[m.get("specialTitleExpireTime")]),
+        shut_up_timestamp: first_u64(&[m.get("shutUpTime")]),
+        is_robot: m.get("isRobot").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+fn member_role(m: &Value) -> &'static str {
+    match m.get("role").and_then(Value::as_u64) {
+        Some(4) => "owner",
+        Some(3) => "admin",
+        _ => "member",
+    }
+}
+
+fn member_level(m: &Value) -> u32 {
+    let level = first_nonzero(&[m.get("memberRealLevel"), m.get("memberLevel")]);
+    u32::try_from(level).unwrap_or(0)
 }
 
 /// Normalizes `getSingleScreenNotifies` into OneBot `get_group_system_msg`.
@@ -387,6 +497,13 @@ fn first_u64(vals: &[Option<&Value>]) -> u64 {
     0
 }
 
+fn first_nonzero(vals: &[Option<&Value>]) -> u64 {
+    vals.iter()
+        .filter_map(|v| parse_u64(*v))
+        .find(|&n| n > 0)
+        .unwrap_or(0)
+}
+
 fn parse_u64(val: Option<&Value>) -> Option<u64> {
     let v = val?;
     v.as_u64()
@@ -438,6 +555,106 @@ mod tests {
         assert_eq!(out["group_memo"], "memo");
         assert_eq!(out["group_create_time"], 1_700_000_000_u64);
         assert_eq!(out["member_count"], 3);
+    }
+
+    #[test]
+    fn group_members_carry_go_cqhttp_fields_from_both_hosts() {
+        let raw = json!({ "errCode": 0, "errMsg": "", "result": { "finish": true, "infos": {
+            "u_w": { "uid": "u_w", "uin": "10001", "nick": "w", "cardName": "c", "role": 4,
+                "joinTime": 1_600_000_000, "lastSpeakTime": 1_700_000_000, "memberLevel": 3,
+                "memberRealLevel": 45, "shutUpTime": 1_800_000_000,
+                "specialTitleExpireTime": "1900000000", "memberSpecialTitle": "t", "isRobot": false },
+            "u_d": { "uid": "u_d", "uin": 10002, "nick": "d", "role": 2, "joinTime": "1600000001",
+                "memberLevel": 7, "memberRealLevel": 0 },
+            "u_bad": { "uid": "u_bad", "uin": "0" },
+        }}});
+        let mut members = parse_group_members(&raw, 7);
+        members.sort_by_key(|m| m.uin);
+        assert_eq!(members.len(), 2);
+        let (w, d) = (&members[0], &members[1]);
+        assert_eq!(
+            (w.group_id, w.uin, w.role.as_str(), w.level),
+            (7, 10001, "owner", 45)
+        );
+        assert_eq!(
+            (w.join_time, w.last_sent_time),
+            (1_600_000_000, 1_700_000_000)
+        );
+        assert_eq!(
+            (w.title.as_str(), w.title_expire_time),
+            ("t", 1_900_000_000)
+        );
+        assert_eq!((w.shut_up_timestamp, w.card.as_str()), (1_800_000_000, "c"));
+        assert_eq!(
+            (d.role.as_str(), d.level, d.join_time),
+            ("member", 7, 1_600_000_001)
+        );
+        assert_eq!(d.title_expire_time, 0);
+    }
+
+    #[test]
+    fn stranger_info_reads_watch_flat_detail() {
+        let raw = json!({ "uin": "10001", "uid": "u_x",
+            "core": { "coreInfo": { "nick": "core", "remark": "r" },
+                "baseInfo": { "age": 0, "sex": 0, "qid": "q", "longNick": "" } },
+            "detail": { "uid": "u_x", "nick": "detail", "sex": 2, "longNick": "sig",
+                "qqLevel": { "crownNum": 1, "sunNum": 2, "moonNum": 3, "starNum": 1 },
+                "birthdayYear": 2000, "country": "中国", "province": "广东", "city": "深圳",
+                "regTime": 1_300_000_000 } });
+        let out = normalize_stranger_info(10001, "u_x", &raw, 2026);
+        assert_eq!(
+            (out["nickname"].as_str(), out["sex"].as_str()),
+            (Some("detail"), Some("female"))
+        );
+        assert_eq!(
+            (out["level"].as_u64(), out["age"].as_u64()),
+            (Some(109), Some(26))
+        );
+        assert_eq!(
+            (out["qid"].as_str(), out["sign"].as_str()),
+            (Some("q"), Some("sig"))
+        );
+        assert_eq!(out["area"], "中国 广东 深圳");
+        assert_eq!(
+            (out["reg_time"].as_u64(), out["remark"].as_str()),
+            (Some(1_300_000_000), Some("r"))
+        );
+    }
+
+    #[test]
+    fn stranger_info_reads_desktop_nested_detail() {
+        let raw = json!({ "uin": "10002", "uid": "u_y", "core": null, "detail": { "uid": "u_y",
+            "simpleInfo": { "coreInfo": { "nick": "n" }, "baseInfo": { "age": 30, "sex": 1, "longNick": "s" } },
+            "commonExt": { "qqLevel": { "crownNum": 0, "sunNum": 1, "moonNum": 0, "starNum": 2 },
+                "regTime": 1_200_000_000 } } });
+        let out = normalize_stranger_info(10002, "u_y", &raw, 2026);
+        assert_eq!(
+            (out["nickname"].as_str(), out["sex"].as_str()),
+            (Some("n"), Some("male"))
+        );
+        assert_eq!(
+            (out["age"].as_u64(), out["level"].as_u64()),
+            (Some(30), Some(18))
+        );
+        assert_eq!(
+            (out["sign"].as_str(), out["area"].as_str()),
+            (Some("s"), Some(""))
+        );
+        assert_eq!(out["reg_time"], 1_200_000_000_u64);
+    }
+
+    #[test]
+    fn stranger_uid_falls_back_to_host_reply() {
+        let raw = json!({ "uid": "u_z", "detail": {} });
+        assert_eq!(normalize_stranger_info(10003, "", &raw, 2026)["uid"], "u_z");
+    }
+
+    #[test]
+    fn civil_year_handles_boundaries() {
+        assert_eq!(civil_year(0), 1970);
+        assert_eq!(civil_year(951_782_400), 2000);
+        assert_eq!(civil_year(1_767_225_599), 2025);
+        assert_eq!(civil_year(1_767_225_600), 2026);
     }
 
     #[test]

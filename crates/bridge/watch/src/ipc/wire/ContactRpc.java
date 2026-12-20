@@ -150,7 +150,7 @@ final class ContactRpc {
     }
 
     Object groupMembers(Map<String, Object> call) throws Exception {
-        return services.callTree("group", "getAllMemberList", Trees.string(call, "group_code"), false);
+        return services.callTree("group", "getAllMemberList", Trees.string(call, "group_code"), Trees.flag(call, "force"));
     }
 
     Object groupAdmin(String action, Map<String, Object> p) throws Exception {

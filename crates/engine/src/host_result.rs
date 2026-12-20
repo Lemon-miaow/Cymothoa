@@ -149,6 +149,14 @@ mod tests {
     }
 
     #[test]
+    fn member_list_error_code_is_a_rejection() {
+        let refused = json!({ "errCode": 3, "errMsg": "not in group", "result": { "infos": {} } });
+        assert_eq!(host_rejection(&refused).as_deref(), Some("not in group"));
+        let listed = json!({ "errCode": 0, "errMsg": "", "result": { "infos": {} } });
+        assert_eq!(host_rejection(&listed), None);
+    }
+
+    #[test]
     fn accepts_observed_success_replies() {
         let replies = [
             json!({ "errMsg": "success", "result": 0 }),

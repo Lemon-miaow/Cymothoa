@@ -955,7 +955,25 @@
     }));
   }
 
+  async function profileByUin(uin) {
+    const prof = profileService || requireSession().getProfileService();
+    if (!uin || typeof prof.getUserDetailInfoByUin !== 'function') return null;
+    try {
+      const ret = await prof.getUserDetailInfoByUin(String(uin));
+      return Number(ret?.result ?? 0) === 0 && ret?.detail ? ret.detail : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function userDetailByUin(uin) {
+    const detail = await profileByUin(uin);
+    if (!detail) throw new Error(`profile of ${uin} not available from the host`);
+    return { uin: String(uin), uid: String(detail.uid ?? ''), core: detail.simpleInfo ?? null, detail };
+  }
+
   async function helperGetUserDetail(uid, uin) {
+    if (!uid) return await userDetailByUin(uin);
     const prof = profileService || requireSession().getProfileService();
     let core = null;
     try {
@@ -966,6 +984,10 @@
     try {
       const ret = await prof.getUserDetailInfo(String(uid));
       const detail = ret && ret.uid ? ret : await promise;
+      if (!detail && uin) {
+        const byUin = await profileByUin(uin);
+        if (byUin) return { uin: String(uin), uid: String(uid), core: core ?? byUin.simpleInfo ?? null, detail: byUin };
+      }
       return { uin: String(uin ?? ''), uid: String(uid), core, detail };
     } finally {
       removeWaiter(userDetailWaiters, entry);
@@ -1227,7 +1249,7 @@
       case 'get_groups':
         return await rpcGetGroups();
       case 'get_group_members':
-        return await getGroupService().getAllMemberList(String(call.group_code ?? ''), false);
+        return await getGroupService().getAllMemberList(String(call.group_code ?? ''), Boolean(call.force));
       case 'group_admin': {
         const grp = getGroupService();
         const buddy = requireSession().getBuddyService();

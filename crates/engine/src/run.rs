@@ -11,8 +11,8 @@ use bridge::{
 use control::{
     AlertSeverity, ControlCommand, ControlData, ControlEvent, ControlReply, ConversationId,
     EngineStatusView, ErrorCode, ForwardNode, FriendInfo, GroupAdminAction, GroupInfo,
-    GroupMemberInfo, LoginAccount, LoginStateView, MediaConfig, MessageSegment, MessageView,
-    OutSegment, OutboxConfig,
+    LoginAccount, LoginStateView, MediaConfig, MessageSegment, MessageView, OutSegment,
+    OutboxConfig,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use crate::control_server::{ControlServer, IncomingCommand};
 use crate::decode::{DecodedMessage, decode_raw_message, encode_out_elements, is_chat_record};
 use crate::error::EngineError;
+use crate::ext_normalize::parse_group_members;
 use crate::forward::{
     CardRef, ForwardSource, MAX_CUSTOM_FORWARD_NODES, expand_forward_tree, expand_inline_forwards,
     find_forward_node, forward_cards, send_custom_forward,
@@ -609,8 +610,8 @@ async fn execute_async_command(ctx: &AsyncCtx, cmd: ControlCommand) -> ControlRe
         } => execute_send_forward(ctx, conversation, &nodes).await,
         ControlCommand::GetFriends => fetch_friends(&ctx.bridge).await,
         ControlCommand::GetGroups => fetch_groups(&ctx.bridge).await,
-        ControlCommand::GetGroupMembers { group_id } => {
-            fetch_group_members(&ctx.bridge, group_id).await
+        ControlCommand::GetGroupMembers { group_id, no_cache } => {
+            fetch_group_members(&ctx.bridge, group_id, no_cache).await
         }
         ControlCommand::GroupAdmin(action) => {
             execute_group_admin(&ctx.store, &ctx.bridge, action).await
@@ -1059,18 +1060,25 @@ async fn execute_group_admin(
     bridge: &BridgeHandle,
     action: GroupAdminAction,
 ) -> ControlReply {
+    let remark = approved_friend_remark(&action);
     let (name, params) = match encode_admin_rpc(store, bridge, action).await {
         Ok(pair) => pair,
         Err(reply) => return reply,
     };
-    call_bridge_ack(
+    let reply = call_bridge_ack(
         bridge,
         RpcCall::GroupAdmin {
             action: name.into(),
             params,
         },
     )
-    .await
+    .await;
+    match (reply, remark) {
+        (ControlReply::Ok(_), Some((uid, remark))) => {
+            apply_friend_remark(bridge, &uid, &remark).await
+        }
+        (reply, _) => reply,
+    }
 }
 
 async fn encode_admin_rpc(
@@ -1130,6 +1138,29 @@ fn friend_approval_payload(flag: &str, approve: bool) -> Option<(&'static str, V
         "approve_friend_add",
         serde_json::json!({ "friend_uid": uid, "req_time": req_time, "approve": approve }),
     ))
+}
+
+fn approved_friend_remark(action: &GroupAdminAction) -> Option<(String, String)> {
+    let GroupAdminAction::ApproveFriendAdd {
+        flag,
+        approve: true,
+        remark,
+    } = action
+    else {
+        return None;
+    };
+    let (uid, _) = flag.split_once(FRIEND_FLAG_SEP)?;
+    (!uid.is_empty() && !remark.is_empty()).then(|| (uid.to_string(), remark.clone()))
+}
+
+async fn apply_friend_remark(bridge: &BridgeHandle, uid: &str, remark: &str) -> ControlReply {
+    match crate::ext_commands::set_buddy_remark(bridge, uid, remark).await {
+        ControlReply::Err { code, message } => err_reply(
+            code,
+            format!("friend request approved but remark not set: {message}"),
+        ),
+        ok => ok,
+    }
 }
 
 fn try_encode_stateless_admin(action: &GroupAdminAction) -> Option<(&'static str, Value)> {
@@ -1299,56 +1330,21 @@ async fn fetch_groups(bridge: &BridgeHandle) -> ControlReply {
     }
 }
 
-async fn fetch_group_members(bridge: &BridgeHandle, group_id: u64) -> ControlReply {
+async fn fetch_group_members(bridge: &BridgeHandle, group_id: u64, no_cache: bool) -> ControlReply {
     let call = RpcCall::GetGroupMembers {
         group_code: group_id.to_string(),
+        force: no_cache,
     };
-    match bridge.call(call, RPC_TIMEOUT).await {
-        Ok(val) => {
-            let members = parse_group_members(&val, group_id);
-            ControlReply::Ok(ControlData::GroupMembers { members })
-        }
-        Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
+    let val = match bridge.call(call, RPC_TIMEOUT).await {
+        Ok(val) => val,
+        Err(e) => return err_reply(bridge_error_code(&e), e.to_string()),
+    };
+    if let Some(reason) = host_rejection(&val) {
+        return err_reply(ErrorCode::HostRejected, reason);
     }
-}
-
-fn parse_group_members(val: &Value, group_id: u64) -> Vec<GroupMemberInfo> {
-    let obj = val
-        .get("result")
-        .and_then(|r| r.get("infos"))
-        .unwrap_or(val);
-    let Some(map) = obj.as_object() else {
-        return Vec::new();
-    };
-    map.values()
-        .filter_map(|v| {
-            let uin = parse_json_u64(v.get("uin")?)?;
-            Some(GroupMemberInfo {
-                group_id,
-                uin,
-                uid: v
-                    .get("uid")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .into(),
-                nickname: v
-                    .get("nick")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .into(),
-                card: v
-                    .get("cardName")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .into(),
-                role: match v.get("role").and_then(Value::as_u64).unwrap_or(2) {
-                    4 => "owner".into(),
-                    3 => "admin".into(),
-                    _ => "member".into(),
-                },
-            })
-        })
-        .collect()
+    ControlReply::Ok(ControlData::GroupMembers {
+        members: parse_group_members(&val, group_id),
+    })
 }
 
 fn parse_json_u64(val: &Value) -> Option<u64> {
@@ -1607,6 +1603,8 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
     use bridge::{BridgeFrame, RpcReply};
     use control::ControlClient;
     use serde_json::json;
@@ -1737,6 +1735,115 @@ mod tests {
         assert_eq!(params["req_time"], "1700000000");
         assert!(friend_approval_payload("u_abc", true).is_none());
         assert!(friend_approval_payload("|1700000000", true).is_none());
+    }
+
+    fn approve_friend(flag: &str, approve: bool, remark: &str) -> GroupAdminAction {
+        GroupAdminAction::ApproveFriendAdd {
+            flag: flag.into(),
+            approve,
+            remark: remark.into(),
+        }
+    }
+
+    #[test]
+    fn approved_friend_remark_needs_approval_remark_and_uid() {
+        let flag = "u_abc|1700000000";
+        assert_eq!(
+            approved_friend_remark(&approve_friend(flag, true, "mate")),
+            Some(("u_abc".to_string(), "mate".to_string()))
+        );
+        assert_eq!(
+            approved_friend_remark(&approve_friend(flag, false, "mate")),
+            None
+        );
+        assert_eq!(
+            approved_friend_remark(&approve_friend(flag, true, "")),
+            None
+        );
+        assert_eq!(
+            approved_friend_remark(&approve_friend("u_abc", true, "mate")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn friend_approval_applies_remark_then_reports_remark_failure() {
+        let base = std::env::temp_dir().join(format!("cym_run_remark_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let store = EngineStore::open(&base.join("engine.redb")).expect("open");
+        let (server, bridge, mut events) = BridgeServer::bind(base.join("b.sock")).expect("bind");
+        let srv = tokio::spawn(server.run());
+        let (r, mut w) = UnixStream::connect(base.join("b.sock"))
+            .await
+            .expect("connect")
+            .into_split();
+        let hello = BridgeFrame::Event(BridgeEvent::Hello { protocol: 1 });
+        write_frame(&mut w, &hello).await;
+        let _ = events.recv().await;
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let remark_code = Arc::new(AtomicI64::new(0));
+        let host = tokio::spawn(serve_friend_admin_host(
+            r,
+            w,
+            Arc::clone(&calls),
+            Arc::clone(&remark_code),
+        ));
+        let flag = "u_abc|1700000000";
+
+        let ok = execute_group_admin(&store, &bridge, approve_friend(flag, true, "mate")).await;
+        assert_eq!(ok, ControlReply::Ok(ControlData::Ack));
+        let remark_call = RpcCall::ServiceCall {
+            service: "buddy".into(),
+            fn_name: "setBuddyRemark".into(),
+            args: vec![json!({ "uid": "u_abc", "remark": "mate" })],
+        };
+        assert_eq!(calls.lock().expect("lock").get(1), Some(&remark_call));
+
+        remark_code.store(1, Ordering::Relaxed);
+        let failed = execute_group_admin(&store, &bridge, approve_friend(flag, true, "mate")).await;
+        assert!(matches!(
+            failed,
+            ControlReply::Err { code: ErrorCode::HostRejected, ref message }
+                if message.contains("friend request approved")
+        ));
+
+        calls.lock().expect("lock").clear();
+        let bare = execute_group_admin(&store, &bridge, approve_friend(flag, true, "")).await;
+        assert_eq!(bare, ControlReply::Ok(ControlData::Ack));
+        assert_eq!(calls.lock().expect("lock").len(), 1);
+        host.abort();
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    async fn serve_friend_admin_host(
+        r: tokio::net::unix::OwnedReadHalf,
+        mut w: tokio::net::unix::OwnedWriteHalf,
+        calls: Arc<StdMutex<Vec<RpcCall>>>,
+        remark_code: Arc<AtomicI64>,
+    ) {
+        let mut reader = BufReader::new(r);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let frame: BridgeFrame = serde_json::from_str(line.trim()).expect("frame");
+            line.clear();
+            let BridgeFrame::Call { id, call } = frame else {
+                continue;
+            };
+            let code = match call {
+                RpcCall::ServiceCall { .. } => remark_code.load(Ordering::Relaxed),
+                _ => 0,
+            };
+            calls.lock().expect("lock").push(call);
+            let data =
+                json!({ "result": code, "errMsg": if code == 0 { "" } else { "not friend" } });
+            let reply = BridgeFrame::Reply {
+                id,
+                reply: RpcReply::Ok { data },
+            };
+            write_frame(&mut w, &reply).await;
+        }
     }
 
     #[test]
