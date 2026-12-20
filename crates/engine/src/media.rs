@@ -1548,9 +1548,47 @@ pub(crate) mod tests {
 
     async fn serve_scripted(
         r: tokio::net::unix::OwnedReadHalf,
-        mut w: tokio::net::unix::OwnedWriteHalf,
+        w: tokio::net::unix::OwnedWriteHalf,
         log: CallLog,
         answer: HostScript,
+    ) {
+        serve_calls(r, w, move |call| match call {
+            RpcCall::ServiceCall { fn_name, args, .. } => {
+                let data = answer(&fn_name, &args);
+                log.lock().expect("log").push((fn_name, args));
+                RpcReply::Ok { data }
+            }
+            other => RpcReply::Err {
+                message: format!("unscripted call {other:?}"),
+            },
+        })
+        .await;
+    }
+
+    pub(crate) type RpcLog = Arc<Mutex<Vec<RpcCall>>>;
+
+    pub(crate) type RpcScript = fn(&RpcCall) -> Value;
+
+    /// Fake host answering every bridge RPC from `answer` and logging each call.
+    pub(crate) async fn rpc_bridge(
+        label: &str,
+        answer: RpcScript,
+    ) -> (BridgeHandle, RpcLog, Vec<JoinHandle<()>>) {
+        let (handle, server_task, (r, w)) = connect_fake_host(label).await;
+        let log = RpcLog::default();
+        let calls = Arc::clone(&log);
+        let host_task = tokio::spawn(serve_calls(r, w, move |call| {
+            let data = answer(&call);
+            calls.lock().expect("log").push(call);
+            RpcReply::Ok { data }
+        }));
+        (handle, log, vec![server_task, host_task])
+    }
+
+    async fn serve_calls(
+        r: tokio::net::unix::OwnedReadHalf,
+        mut w: tokio::net::unix::OwnedWriteHalf,
+        mut reply_to: impl FnMut(RpcCall) -> RpcReply,
     ) {
         let mut reader = tokio::io::BufReader::new(r);
         let mut line = String::new();
@@ -1560,16 +1598,7 @@ pub(crate) mod tests {
             let BridgeFrame::Call { id, call } = frame else {
                 continue;
             };
-            let reply = match call {
-                RpcCall::ServiceCall { fn_name, args, .. } => {
-                    let data = answer(&fn_name, &args);
-                    log.lock().expect("log").push((fn_name, args));
-                    RpcReply::Ok { data }
-                }
-                other => RpcReply::Err {
-                    message: format!("unscripted call {other:?}"),
-                },
-            };
+            let reply = reply_to(call);
             let out = serde_json::to_string(&BridgeFrame::Reply { id, reply }).expect("json");
             w.write_all(format!("{out}\n").as_bytes())
                 .await

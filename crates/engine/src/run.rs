@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,14 +27,15 @@ use crate::forward::{
     find_forward_node, forward_cards, send_custom_forward,
 };
 use crate::host_result::{bridge_error_code, host_rejection};
-use crate::identity::{resolve_uid_to_uin, resolve_uin_to_uid};
+use crate::identity::{resolve_group_member_uin, resolve_uid_to_uin, resolve_uin_to_uid};
 use crate::media::{
     BRIDGE_REPLY_MARGIN, PreparedOutbound, duration_ms, fetch_media, prepare_outbound_segments,
     relay_outbound_files,
 };
 use crate::notice::{
     FRIEND_FLAG_SEP, NoticeDedup, spawn_buddy_req, spawn_group_file_upload,
-    spawn_group_member_change, spawn_group_notify, spawn_message_notices, spawn_recall_notice,
+    spawn_group_member_change, spawn_group_notify, spawn_input_status_notice,
+    spawn_message_notices, spawn_recall_notice,
 };
 use crate::outbox::{OutboxScheduler, QueuedSend};
 use crate::store::{AlertFilter, EngineStore, NewMessage};
@@ -76,7 +78,7 @@ struct EngineRuntime {
     outbox: OutboxScheduler,
     media_config: MediaConfig,
     login: LoginStateView,
-    dropped_unresolved: u64,
+    dropped_unresolved: Arc<AtomicU64>,
     restart_requested: bool,
 }
 
@@ -170,7 +172,7 @@ impl EngineRuntime {
             outbox,
             media_config,
             login: LoginStateView::default(),
-            dropped_unresolved: 0,
+            dropped_unresolved: Arc::new(AtomicU64::new(0)),
             restart_requested: false,
         }
     }
@@ -260,6 +262,9 @@ fn handle_bridge_message_or_notice(rt: &mut EngineRuntime, event: BridgeEvent) {
         BridgeEvent::GroupFileUpload { raw } => {
             spawn_group_file_upload(&rt.store, &rt.bridge, &rt.event_tx, &rt.notice_dedup, raw);
         }
+        BridgeEvent::InputStatus { raw } => {
+            spawn_input_status_notice(&rt.store, &rt.bridge, &rt.event_tx, raw);
+        }
         _ => {}
     }
 }
@@ -331,12 +336,27 @@ fn spawn_inbound_message(rt: &EngineRuntime, raw: Value) {
     let bridge = rt.bridge.clone();
     let event_tx = rt.event_tx.clone();
     let sem = Arc::clone(&rt.inbound_sem);
+    let dropped = Arc::clone(&rt.dropped_unresolved);
     tokio::spawn(async move {
         let Ok(_permit) = sem.acquire_owned().await else {
             return;
         };
-        let _ = persist_raw_message(&store, &bridge, &event_tx, &raw, None).await;
+        persist_inbound(&store, &bridge, &event_tx, &raw, &dropped).await;
     });
+}
+
+// Counts stored messages whose sender uin stays unresolved, since OneBot never reports them.
+async fn persist_inbound(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    event_tx: &broadcast::Sender<ControlEvent>,
+    raw: &Value,
+    dropped: &AtomicU64,
+) {
+    let view = persist_raw_message(store, bridge, event_tx, raw, None).await;
+    if view.is_some_and(|v| v.sender_uin.is_none()) {
+        dropped.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 async fn persist_raw_message(
@@ -350,11 +370,6 @@ async fn persist_raw_message(
         return None;
     }
     let mut decoded = decode_raw_message(raw).ok()?;
-    if decoded.sender_uin.is_none() {
-        decoded.sender_uin = resolve_uid_to_uin(store, bridge, &decoded.sender_uid)
-            .await
-            .or(fallback_sender_uin);
-    }
     let conversation = resolve_conversation(
         store,
         bridge,
@@ -363,6 +378,11 @@ async fn persist_raw_message(
         decoded.peer_uin,
     )
     .await?;
+    if decoded.sender_uin.is_none() {
+        decoded.sender_uin = resolve_sender_uin(store, bridge, conversation, &decoded.sender_uid)
+            .await
+            .or(fallback_sender_uin);
+    }
     resolve_segment_refs(store, bridge, &mut decoded.segments).await;
     expand_cards_of_new_message(store, bridge, conversation, &mut decoded).await;
     let new_msg = NewMessage {
@@ -416,6 +436,20 @@ async fn expand_cards_of_new_message(
         &mut decoded.segments,
     )
     .await;
+}
+
+async fn resolve_sender_uin(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    conversation: ConversationId,
+    uid: &str,
+) -> Option<u64> {
+    match conversation {
+        ConversationId::Group { group_id } => {
+            resolve_group_member_uin(store, bridge, group_id, uid).await
+        }
+        ConversationId::Private { .. } => resolve_uid_to_uin(store, bridge, uid).await,
+    }
 }
 
 async fn resolve_conversation(
@@ -1570,7 +1604,7 @@ fn build_status(rt: &EngineRuntime) -> EngineStatusView {
             .list(AlertFilter::ActiveOnly)
             .map(|a| a.len())
             .unwrap_or(0),
-        dropped_unresolved: rt.dropped_unresolved,
+        dropped_unresolved: rt.dropped_unresolved.load(Ordering::Relaxed),
     }
 }
 
@@ -1603,7 +1637,7 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::atomic::AtomicI64;
 
     use bridge::{BridgeFrame, RpcReply};
     use control::ControlClient;
@@ -1612,6 +1646,8 @@ mod tests {
     use tokio::net::UnixStream;
 
     use super::*;
+    use crate::identity::tests::member_list_host;
+    use crate::media::tests::rpc_bridge;
 
     fn forward_store(label: &str) -> (EngineStore, PathBuf) {
         let db = std::env::temp_dir().join(format!("cym_run_{label}_{}.redb", std::process::id()));
@@ -1725,6 +1761,31 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn group_senders_resolve_through_member_list_and_misses_are_counted() {
+        let db = std::env::temp_dir().join(format!("cym_run_sender_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let store = EngineStore::open(&db).expect("open");
+        let (bridge, _log, tasks) = rpc_bridge("run_sender", member_list_host).await;
+        let (event_tx, _events) = broadcast::channel(8);
+        let msg = |id: &str, uid: &str| {
+            json!({ "msgId": id, "chatType": 2, "peerUid": "900", "senderUid": uid,
+                "msgTime": "1700000000",
+                "elements": [{ "elementType": 1, "textElement": { "content": "hi" } }] })
+        };
+        let view = persist_raw_message(&store, &bridge, &event_tx, &msg("880", "u_a"), None)
+            .await
+            .expect("stored");
+        assert_eq!(view.sender_uin, Some(1001));
+        let dropped = AtomicU64::new(0);
+        persist_inbound(&store, &bridge, &event_tx, &msg("881", "u_b"), &dropped).await;
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        persist_inbound(&store, &bridge, &event_tx, &msg("882", "u_gone"), &dropped).await;
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_file(&db);
     }
 
     #[test]

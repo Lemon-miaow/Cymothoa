@@ -82,7 +82,7 @@ fn attach_conversation_fields(payload: &mut Value, msg: &MessageView, post_type:
     }
 }
 
-/// Encodes all 12 OneBot v11 notice event variants.
+/// Encodes all 13 OneBot v11 notice event variants.
 pub fn encode_notice_event(notice: &NoticeEvent, self_id: u64, now_sec: i64) -> Value {
     let mut base = json!({
         "time": now_sec,
@@ -215,6 +215,27 @@ fn encode_notice_body_notify(notice: &NoticeEvent) -> Value {
         }),
         NoticeEvent::FriendAdd { user_id } => {
             json!({ "notice_type": "friend_add", "user_id": user_id })
+        }
+        other => encode_notice_body_misc(other),
+    }
+}
+
+fn encode_notice_body_misc(notice: &NoticeEvent) -> Value {
+    match notice {
+        NoticeEvent::InputStatus {
+            user_id,
+            group_id,
+            status_text,
+            event_type,
+        } => {
+            let mut v = json!({
+                "notice_type": "notify", "sub_type": "input_status", "user_id": user_id,
+                "status_text": status_text, "event_type": event_type,
+            });
+            if let (Some(gid), Some(obj)) = (group_id, v.as_object_mut()) {
+                obj.insert("group_id".into(), json!(gid));
+            }
+            v
         }
         _ => json!({}),
     }
@@ -395,5 +416,40 @@ mod tests {
             10,
         );
         assert_eq!(req["request_type"], "group");
+    }
+
+    #[test]
+    fn encodes_input_status_without_group_and_whole_group_ban_duration() {
+        let typing = encode_notice_event(
+            &NoticeEvent::InputStatus {
+                user_id: 1001,
+                group_id: None,
+                status_text: "对方正在输入...".into(),
+                event_type: 1,
+            },
+            100,
+            10,
+        );
+        assert_eq!(
+            (&typing["notice_type"], &typing["sub_type"]),
+            (&json!("notify"), &json!("input_status"))
+        );
+        assert_eq!(
+            (&typing["status_text"], &typing["event_type"]),
+            (&json!("对方正在输入..."), &json!(1))
+        );
+        assert!(typing.get("group_id").is_none());
+        let ban = encode_notice_event(
+            &NoticeEvent::GroupBan {
+                group_id: 1,
+                user_id: 0,
+                operator_id: 2,
+                duration: -1,
+                sub_type: "ban".into(),
+            },
+            100,
+            10,
+        );
+        assert_eq!((&ban["user_id"], &ban["duration"]), (&json!(0), &json!(-1)));
     }
 }

@@ -41,11 +41,12 @@ pub enum NoticeEvent {
         operator_id: u64,
         sub_type: String,
     },
+    /// `user_id` 0 with `duration` -1 marks a whole-group mute.
     GroupBan {
         group_id: u64,
         user_id: u64,
         operator_id: u64,
-        duration: u32,
+        duration: i64,
         sub_type: String,
     },
     GroupAdmin {
@@ -87,6 +88,12 @@ pub enum NoticeEvent {
     },
     FriendAdd {
         user_id: u64,
+    },
+    InputStatus {
+        user_id: u64,
+        group_id: Option<u64>,
+        status_text: String,
+        event_type: i32,
     },
 }
 

@@ -31,6 +31,7 @@ final class KernelEvents extends ProxyHandler {
             case "onGroupFileInfoUpdate": bridge.fileLists.publish(Trees.object(Marshal.toTree(args[0]))); break;
             case "onLineDev": bridge.devices.publish(Trees.list(Marshal.toTree(args[0]))); break;
             case "onKickedOffLine": bridge.onKicked(kickTips(args[0])); break;
+            case "onInputStatusPush": bridge.emitRaw("input_status", args[0]); break;
             case "onGroupListUpdate": groupList(args[0], args[1]); break;
             case "onGroupNotifiesUpdated": groupNotify(args[0], null, args[1]); break;
             case "onGroupNotifiesUpdatedV2": groupNotify(args[0], null, args[2]); break;

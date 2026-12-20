@@ -116,6 +116,9 @@ pub enum BridgeEvent {
     SysMsg {
         raw: Value,
     },
+    InputStatus {
+        raw: Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -240,6 +243,16 @@ mod tests {
         let frame: BridgeFrame = serde_json::from_str(line).expect("qr_image frame");
         let expected = BridgeFrame::Event(BridgeEvent::QrImage {
             png: "iVBORw0".into(),
+        });
+        assert_eq!(frame, expected);
+    }
+
+    #[test]
+    fn input_status_event_carries_raw_payload() {
+        let line = r#"{"kind":"event","event":"input_status","raw":{"fromUin":"u_a"}}"#;
+        let frame: BridgeFrame = serde_json::from_str(line).expect("input_status frame");
+        let expected = BridgeFrame::Event(BridgeEvent::InputStatus {
+            raw: serde_json::json!({ "fromUin": "u_a" }),
         });
         assert_eq!(frame, expected);
     }

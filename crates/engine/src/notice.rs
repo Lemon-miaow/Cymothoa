@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bridge::{BridgeHandle, RpcCall};
 use control::{
@@ -9,18 +9,27 @@ use control::{
 use serde_json::Value;
 use tokio::sync::broadcast;
 
+use crate::decode::is_chat_record;
 use crate::essence::{self, EssenceLink};
 use crate::ext_commands::persist_history_item;
-use crate::identity::resolve_uid_to_uin;
+use crate::identity::{resolve_group_member_uin, resolve_uid_to_uin};
 use crate::store::EngineStore;
 
 const MAX_DEDUP_KEYS: usize = 2048;
 const REQ_ME_WAIT_PEER: u64 = 13;
 const BUDDY_CLEAR_TIMEOUT: Duration = Duration::from_secs(5);
+// Gives the gray-tip recall, which names the operator, time to claim the recall first.
+const RECALL_FALLBACK_DELAY: Duration = Duration::from_millis(1500);
 const BUSI_FRIEND_ADD: u64 = 19324;
 const BUSI_ESSENCE: u64 = 2401;
+const BUSI_POKE: u64 = 1061;
+const TEMPL_EMOJI_REPLY: u64 = 10382;
 const ESSENCE_ADD: &str = "add";
 const ESSENCE_DELETE: &str = "delete";
+const CHAT_TYPE_GROUP: u64 = 2;
+const SEND_TYPE_RECV: u64 = 0;
+// Ordinal of the kernel MemberAddShowType KYOUALREADYMEMBER.
+const SHOW_TYPE_ALREADY_MEMBER: u64 = 8;
 // Ordinals of the kernel GroupNotifyMsgType enum.
 const NOTIFY_INVITED_BY_MEMBER: u64 = 1;
 const NOTIFY_INVITE_NEEDS_ADMIN: u64 = 5;
@@ -127,7 +136,7 @@ pub fn spawn_group_notify(
     });
 }
 
-/// Decodes group member card changes into NoticeEvent::GroupCard.
+/// Compares member snapshots with stored cards and emits NoticeEvent::GroupCard for real changes.
 pub fn spawn_group_member_change(
     store: &Arc<EngineStore>,
     bridge: &BridgeHandle,
@@ -138,18 +147,67 @@ pub fn spawn_group_member_change(
     let bridge = bridge.clone();
     let tx = event_tx.clone();
     tokio::spawn(async move {
-        let Some(group_id) = parse_u64_field(&raw, "groupCode") else {
-            return;
-        };
-        let Some(members) = raw.get("members").and_then(Value::as_object) else {
-            return;
-        };
-        for m in members.values() {
-            if let Some(ev) = decode_member_card(&store, &bridge, group_id, m).await {
-                let _ = tx.send(ev);
-            }
+        for ev in card_events(&store, &bridge, &raw).await {
+            let _ = tx.send(ev);
         }
     });
+}
+
+async fn card_events(store: &EngineStore, bridge: &BridgeHandle, raw: &Value) -> Vec<ControlEvent> {
+    let Some(group_id) = parse_u64_field(raw, "groupCode") else {
+        return Vec::new();
+    };
+    let Some(members) = raw.get("members").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut cards = Vec::with_capacity(members.len());
+    for m in members.values() {
+        if let Some(entry) = member_card_entry(store, bridge, group_id, m).await {
+            cards.push(entry);
+        }
+    }
+    observe_card_changes(store, group_id, now_ms(), &cards)
+}
+
+async fn member_card_entry(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    group_id: u64,
+    member: &Value,
+) -> Option<(u64, String)> {
+    if member.get("isDelete").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let card = member.get("cardName").and_then(Value::as_str)?.to_string();
+    let uid = member
+        .get("uid")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let uin = resolve_member(store, bridge, group_id, parse_u64_field(member, "uin"), uid).await?;
+    Some((uin, card))
+}
+
+fn observe_card_changes(
+    store: &EngineStore,
+    group_id: u64,
+    at_ms: i64,
+    cards: &[(u64, String)],
+) -> Vec<ControlEvent> {
+    let changes = store
+        .members()
+        .observe_cards(group_id, at_ms, cards)
+        .unwrap_or_default();
+    changes
+        .into_iter()
+        .map(|(user_id, card_old, card_new)| {
+            ControlEvent::Notice(NoticeEvent::GroupCard {
+                group_id,
+                user_id,
+                card_new,
+                card_old,
+            })
+        })
+        .collect()
 }
 
 /// Decodes host group file items into NoticeEvent::GroupUpload, sharing dedup with file messages.
@@ -187,13 +245,60 @@ pub fn spawn_recall_notice(
     let bridge = bridge.clone();
     let tx = event_tx.clone();
     tokio::spawn(async move {
+        if raw.get("operatorUid").is_none() {
+            tokio::time::sleep(RECALL_FALLBACK_DELAY).await;
+        }
         if let Some(ev) = decode_recall_event(&store, &bridge, &raw).await {
             let _ = tx.send(ev);
         }
     });
 }
 
-/// Extracts gray-tip notices (recall, join, ban, poke, essence) and emoji likes from raw messages.
+/// Emits a typing-status notify for the peer named in a host input status push.
+pub fn spawn_input_status_notice(
+    store: &Arc<EngineStore>,
+    bridge: &BridgeHandle,
+    event_tx: &broadcast::Sender<ControlEvent>,
+    raw: Value,
+) {
+    let store = Arc::clone(store);
+    let bridge = bridge.clone();
+    let tx = event_tx.clone();
+    tokio::spawn(async move {
+        if let Some(ev) = decode_input_status(&store, &bridge, &raw).await {
+            let _ = tx.send(ev);
+        }
+    });
+}
+
+// Hosts fill `fromUin` with either a numeric uin or a `u_` uid.
+async fn decode_input_status(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    raw: &Value,
+) -> Option<ControlEvent> {
+    let from = raw
+        .get("fromUin")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let user_id = resolve_user(store, bridge, parse_u64_field(raw, "fromUin"), from).await?;
+    let event_type = parse_param_i64(raw.get("eventType"))
+        .and_then(|t| i32::try_from(t).ok())
+        .unwrap_or(0);
+    let status_text = raw
+        .get("statusText")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Some(ControlEvent::Notice(NoticeEvent::InputStatus {
+        user_id,
+        group_id: None,
+        status_text,
+        event_type,
+    }))
+}
+
+/// Extracts gray-tip notices (recall, join, ban, poke, essence, emoji reply) and card changes from raw messages.
 pub fn spawn_message_notices(
     store: &Arc<EngineStore>,
     bridge: &BridgeHandle,
@@ -208,8 +313,40 @@ pub fn spawn_message_notices(
     tokio::spawn(async move {
         emit_gray_tip_notices(&store, &bridge, &tx, &dedup, &raw).await;
         emit_file_upload_notice(&store, &bridge, &tx, &dedup, &raw).await;
-        emit_emoji_like_notice(&store, &tx, &dedup, &raw);
+        for ev in message_card_events(&store, &bridge, &raw).await {
+            let _ = tx.send(ev);
+        }
     });
+}
+
+// A received group message carries the sender's current card in `sendMemberName`.
+async fn message_card_events(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    raw: &Value,
+) -> Vec<ControlEvent> {
+    let received_group = raw.get("chatType").and_then(Value::as_u64) == Some(CHAT_TYPE_GROUP)
+        && raw.get("sendType").and_then(Value::as_u64) == Some(SEND_TYPE_RECV);
+    let card = raw.get("sendMemberName").and_then(Value::as_str);
+    let (Some(card), Some(group_id)) = (card, parse_u64_field(raw, "peerUid")) else {
+        return Vec::new();
+    };
+    if !received_group || !is_chat_record(raw) {
+        return Vec::new();
+    }
+    let sender_uid = raw
+        .get("senderUid")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let sender_uin = parse_u64_field(raw, "senderUin");
+    let Some(user_id) = resolve_member(store, bridge, group_id, sender_uin, sender_uid).await
+    else {
+        return Vec::new();
+    };
+    let at_ms = parse_param_i64(raw.get("msgTime"))
+        .unwrap_or(0)
+        .saturating_mul(1000);
+    observe_card_changes(store, group_id, at_ms, &[(user_id, card.to_string())])
 }
 
 async fn emit_gray_tip_notices(
@@ -258,7 +395,7 @@ async fn decode_gray_tip_event(
         1 => decode_revoke_gray_tip(store, bridge, raw, group_id, gray.get("revokeElement")?).await,
         4 => decode_group_gray_tip(store, bridge, group_id?, gray.get("groupElement")?).await,
         7 => decode_essence_element(store, bridge, group_id?, gray.get("essenceElement")?).await,
-        12 => decode_xml_gray_tip(group_id, gray.get("xmlElement")?),
+        12 => decode_xml_gray_tip(store, group_id, gray.get("xmlElement")?),
         17 => {
             decode_json_tip_event(
                 store,
@@ -342,82 +479,178 @@ async fn decode_group_gray_tip(
     group_id: u64,
     grp: &Value,
 ) -> Option<ControlEvent> {
-    let gtype = grp.get("type").and_then(Value::as_u64).unwrap_or(0);
-    if gtype == 1 {
-        let uid = grp
-            .get("memberUid")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let op_uid = grp
-            .get("adminUid")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let user_id = resolve_user(store, bridge, parse_u64_field(grp, "memberUin"), uid).await?;
-        let operator_id = resolve_user(store, bridge, parse_u64_field(grp, "adminUin"), op_uid)
-            .await
-            .unwrap_or(user_id);
-        return Some(ControlEvent::Notice(NoticeEvent::GroupIncrease {
-            group_id,
-            user_id,
-            operator_id,
-            sub_type: "approve".into(),
-        }));
+    match grp.get("type").and_then(Value::as_u64).unwrap_or(0) {
+        1 => decode_member_add_gray_tip(store, bridge, group_id, grp).await,
+        8 => decode_group_ban_gray_tip(store, bridge, group_id, grp.get("shutUp")?).await,
+        _ => None,
     }
-    if gtype == 8 {
-        return decode_group_ban_gray_tip(store, bridge, group_id, grp.get("shutUp")?).await;
-    }
-    None
 }
 
+async fn decode_member_add_gray_tip(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    group_id: u64,
+    grp: &Value,
+) -> Option<ControlEvent> {
+    let show = grp
+        .pointer("/memberAdd/showType")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if show == SHOW_TYPE_ALREADY_MEMBER {
+        return None;
+    }
+    let paths = member_add_invite_paths(show);
+    let (joiner_path, inviter_path) = paths.unwrap_or(("", ""));
+    let at = |path: &str| {
+        grp.pointer(path)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    let member_uid = match at("/memberUid") {
+        "" => at(joiner_path),
+        uid => uid,
+    };
+    let op_uid = match at(inviter_path) {
+        "" => at("/adminUid"),
+        uid => uid,
+    };
+    let member_uin = parse_u64_field(grp, "memberUin");
+    let user_id = resolve_member(store, bridge, group_id, member_uin, member_uid).await?;
+    let admin_uin = parse_u64_field(grp, "adminUin");
+    let operator_id = resolve_member(store, bridge, group_id, admin_uin, op_uid)
+        .await
+        .unwrap_or(user_id);
+    let sub_type = if paths.is_some() { "invite" } else { "approve" };
+    Some(ControlEvent::Notice(NoticeEvent::GroupIncrease {
+        group_id,
+        user_id,
+        operator_id,
+        sub_type: sub_type.into(),
+    }))
+}
+
+/// JSON pointers to the joiner and inviter uids for invite-style MemberAddShowType ordinals.
+fn member_add_invite_paths(show_type: u64) -> Option<(&'static str, &'static str)> {
+    match show_type {
+        2 => Some((
+            "/memberAdd/otherAddByOtherQRCode/invited/uid",
+            "/memberAdd/otherAddByOtherQRCode/inviter/uid",
+        )),
+        3 => Some(("/memberAdd/otherAddByYourQRCode/uid", "")),
+        4 => Some(("", "/memberAdd/youAddByOtherQRCode/uid")),
+        5 => Some((
+            "/memberAdd/otherInviteOther/invited/uid",
+            "/memberAdd/otherInviteOther/inviter/uid",
+        )),
+        6 => Some(("", "/memberAdd/otherInviteYou/uid")),
+        7 => Some(("/memberAdd/youInviteOther/uid", "")),
+        _ => None,
+    }
+}
+
+// An empty member uid without a uin marks a whole-group mute.
 async fn decode_group_ban_gray_tip(
     store: &EngineStore,
     bridge: &BridgeHandle,
     group_id: u64,
     shut: &Value,
 ) -> Option<ControlEvent> {
-    let duration = parse_u64_field(shut, "duration").unwrap_or(0);
-    let member = shut.get("member")?;
-    let admin = shut.get("admin");
-    let uid = member
-        .get("uid")
+    let raw_duration = parse_u64_field(shut, "duration").unwrap_or(0);
+    let member_uin = shut.get("member").and_then(|m| parse_u64_field(m, "uin"));
+    let uid = shut
+        .pointer("/member/uid")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let user_id = resolve_user(store, bridge, parse_u64_field(member, "uin"), uid).await?;
-    let op_uid = admin
-        .and_then(|a| a.get("uid"))
+    let whole_group = uid.is_empty() && member_uin.is_none();
+    let user_id = if whole_group {
+        0
+    } else {
+        resolve_member(store, bridge, group_id, member_uin, uid).await?
+    };
+    let op_uid = shut
+        .pointer("/admin/uid")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let op_uin = admin.and_then(|a| parse_u64_field(a, "uin"));
-    let operator_id = resolve_user(store, bridge, op_uin, op_uid)
+    let op_uin = shut.get("admin").and_then(|a| parse_u64_field(a, "uin"));
+    let operator_id = resolve_member(store, bridge, group_id, op_uin, op_uid)
         .await
         .unwrap_or(user_id);
-    let sub_type = if duration > 0 { "ban" } else { "lift_ban" }.to_string();
+    let duration = match (whole_group, raw_duration) {
+        (_, 0) => 0,
+        (true, _) => -1,
+        (false, d) => i64::try_from(d).unwrap_or(i64::MAX),
+    };
+    let sub_type = if raw_duration > 0 { "ban" } else { "lift_ban" };
     Some(ControlEvent::Notice(NoticeEvent::GroupBan {
         group_id,
         user_id,
         operator_id,
-        duration: duration.min(u64::from(u32::MAX)) as u32,
-        sub_type,
+        duration,
+        sub_type: sub_type.into(),
     }))
 }
 
-fn decode_xml_gray_tip(group_id: Option<u64>, xml: &Value) -> Option<ControlEvent> {
-    let busi_id = parse_u64_field(xml, "busiId").unwrap_or(0);
-    let params = xml.get("templParam").and_then(Value::as_object)?;
-    if busi_id == 1061 {
-        let user_id = parse_param_u64(params.get("uin_str1"))?;
-        let target_id = parse_param_u64(params.get("uin_str2"))?;
-        return Some(ControlEvent::Notice(NoticeEvent::Poke {
-            group_id,
-            user_id,
-            target_id,
-        }));
+fn decode_xml_gray_tip(
+    store: &EngineStore,
+    group_id: Option<u64>,
+    xml: &Value,
+) -> Option<ControlEvent> {
+    if parse_u64_field(xml, "templId") == Some(TEMPL_EMOJI_REPLY) {
+        return decode_emoji_reply_tip(store, group_id?, xml.get("content")?.as_str()?);
     }
-    None
+    let params = xml.get("templParam").and_then(Value::as_object)?;
+    if parse_u64_field(xml, "busiId") != Some(BUSI_POKE) {
+        return None;
+    }
+    let user_id = parse_param_u64(params.get("uin_str1"))?;
+    let target_id = parse_param_u64(params.get("uin_str2"))?;
+    Some(ControlEvent::Notice(NoticeEvent::Poke {
+        group_id,
+        user_id,
+        target_id,
+    }))
+}
+
+// Only reactions to our own messages arrive this way; `<qq jp>` holds the operator uin.
+fn decode_emoji_reply_tip(
+    store: &EngineStore,
+    group_id: u64,
+    content: &str,
+) -> Option<ControlEvent> {
+    let user_id = first_attr_u64(content, "<qq ", "jp").filter(|&u| u > 0)?;
+    let seq = first_attr_u64(content, "<url ", "msgseq")?;
+    let emoji_id = xml_attrs(content, "<face ", "id").next()?.to_string();
+    let message_id = store
+        .messages()
+        .onebot_id_for_seq(ConversationId::Group { group_id }, seq)
+        .ok()
+        .flatten()?;
+    Some(ControlEvent::Notice(NoticeEvent::GroupEmojiLike {
+        group_id,
+        user_id,
+        message_id,
+        likes: vec![EmojiLikeItem { emoji_id, count: 1 }],
+    }))
+}
+
+/// Yields the double-quoted `name` attribute of every `tag` occurrence in a gray-tip XML string.
+fn xml_attrs<'a>(xml: &'a str, tag: &'a str, name: &str) -> impl Iterator<Item = &'a str> + 'a {
+    let needle = format!(" {name}=\"");
+    xml.match_indices(tag).filter_map(move |(pos, _)| {
+        let rest = &xml[pos..];
+        let head = &rest[..rest.find('>').unwrap_or(rest.len())];
+        let start = head.find(needle.as_str())? + needle.len();
+        let len = head[start..].find('"')?;
+        Some(&head[start..start + len])
+    })
+}
+
+fn first_attr_u64(xml: &str, tag: &str, name: &str) -> Option<u64> {
+    xml_attrs(xml, tag, name).next()?.parse().ok()
 }
 
 fn decode_json_gray_tip(group_id: Option<u64>, jtip: &Value) -> Option<ControlEvent> {
-    if parse_u64_field(jtip, "busiId") != Some(1061) {
+    if parse_u64_field(jtip, "busiId") != Some(BUSI_POKE) {
         return None;
     }
     let p = jtip
@@ -496,63 +729,6 @@ async fn essence_operator_id(
         return essence::essence_operator(bridge, group_id, link.seq).await;
     }
     None
-}
-
-fn emit_emoji_like_notice(
-    store: &EngineStore,
-    tx: &broadcast::Sender<ControlEvent>,
-    dedup: &Arc<StdMutex<NoticeDedup>>,
-    raw: &Value,
-) {
-    if raw.get("chatType").and_then(Value::as_u64) != Some(2) {
-        return;
-    }
-    let Some(group_id) = parse_u64_field(raw, "peerUid") else {
-        return;
-    };
-    let Some(native_id) = parse_u64_field(raw, "msgId") else {
-        return;
-    };
-    let Some(list) = raw.get("emojiLikesList").and_then(Value::as_array) else {
-        return;
-    };
-    if list.is_empty() {
-        return;
-    }
-    let Some(onebot_id) = store
-        .messages()
-        .onebot_id_for_native(native_id)
-        .ok()
-        .flatten()
-    else {
-        return;
-    };
-    let likes: Vec<EmojiLikeItem> = list
-        .iter()
-        .filter_map(|item| {
-            let emoji_id = item.get("emojiId").and_then(Value::as_str)?.to_string();
-            let count = parse_u64_field(item, "likesCnt").unwrap_or(1) as u32;
-            Some(EmojiLikeItem { emoji_id, count })
-        })
-        .collect();
-    if likes.is_empty() {
-        return;
-    }
-    let sig: String = likes
-        .iter()
-        .map(|l| format!("{}={}", l.emoji_id, l.count))
-        .collect::<Vec<_>>()
-        .join(",");
-    if !mark_dedup(dedup, format!("elike:{native_id}:{sig}")) {
-        return;
-    }
-    let user_id = parse_u64_field(raw, "senderUin").unwrap_or(0);
-    let _ = tx.send(ControlEvent::Notice(NoticeEvent::GroupEmojiLike {
-        group_id,
-        user_id,
-        message_id: onebot_id,
-        likes,
-    }));
 }
 
 async fn decode_recall_event(
@@ -710,30 +886,6 @@ fn build_group_request(item: &Value, group_id: u64, user_id: u64, is_invite: boo
     })
 }
 
-async fn decode_member_card(
-    store: &EngineStore,
-    bridge: &BridgeHandle,
-    group_id: u64,
-    member: &Value,
-) -> Option<ControlEvent> {
-    let card_new = member
-        .get("cardName")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let uid = member
-        .get("uid")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let user_id = resolve_user(store, bridge, parse_u64_field(member, "uin"), uid).await?;
-    Some(ControlEvent::Notice(NoticeEvent::GroupCard {
-        group_id,
-        user_id,
-        card_new,
-        card_old: String::new(),
-    }))
-}
-
 async fn decode_group_upload(
     store: &EngineStore,
     bridge: &BridgeHandle,
@@ -863,6 +1015,27 @@ pub async fn resolve_user(
     resolve_uid_to_uin(store, bridge, uid).await
 }
 
+/// Like `resolve_user`, but may fall back to the group's member list for non-friends.
+async fn resolve_member(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    group_id: u64,
+    raw_uin: Option<u64>,
+    uid: &str,
+) -> Option<u64> {
+    if let Some(u) = raw_uin.filter(|&u| u > 0) {
+        return Some(u);
+    }
+    resolve_group_member_uin(store, bridge, group_id, uid).await
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 fn parse_param_u64(val: Option<&Value>) -> Option<u64> {
     let v = val?;
     v.as_u64()
@@ -887,9 +1060,12 @@ mod tests {
 
     use bridge::BridgeServer;
     use serde_json::json;
+    use tokio::task::JoinHandle;
 
     use super::*;
-    use crate::media::tests::{CallLog, scripted_bridge};
+    use crate::identity::tests::member_list_host;
+    use crate::media::tests::{CallLog, RpcLog, rpc_bridge, scripted_bridge};
+    use crate::store::NewMessage;
 
     static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1034,11 +1210,13 @@ mod tests {
         assert!(dedup.record_new("grp:100:seq1:1:7".into()));
         assert!(!dedup.record_new("grp:100:seq1:1:7".into()));
 
+        let db = tmp("poke", "redb");
+        let store = EngineStore::open(&db).expect("open");
         let xml = json!({
             "busiId": "1061",
             "templParam": { "uin_str1": "10001", "uin_str2": "20002" }
         });
-        let ev = decode_xml_gray_tip(Some(999), &xml).expect("poke notice");
+        let ev = decode_xml_gray_tip(&store, Some(999), &xml).expect("poke notice");
         assert!(matches!(
             ev,
             ControlEvent::Notice(NoticeEvent::Poke {
@@ -1047,6 +1225,252 @@ mod tests {
                 target_id: 20002,
             })
         ));
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// Store plus a fake host that knows no uid directly and lists `u_a`/`u_b` as members.
+    struct Fixture {
+        store: EngineStore,
+        bridge: BridgeHandle,
+        log: RpcLog,
+        tasks: Vec<JoinHandle<()>>,
+        db: PathBuf,
+    }
+
+    impl Fixture {
+        async fn new(label: &str, pairs: &[(&str, u64)]) -> Self {
+            let db = tmp(label, "redb");
+            let store = EngineStore::open(&db).expect("open");
+            let pairs: Vec<(String, u64)> =
+                pairs.iter().map(|(u, n)| (u.to_string(), *n)).collect();
+            store.identities().put(&pairs).expect("put");
+            let (bridge, log, tasks) = rpc_bridge(label, member_list_host).await;
+            Self {
+                store,
+                bridge,
+                log,
+                tasks,
+                db,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.tasks.iter().for_each(JoinHandle::abort);
+            let _ = std::fs::remove_file(&self.db);
+        }
+    }
+
+    fn group_text(native_msg_id: u64, sender_uin: Option<u64>, msg_seq: Option<u64>) -> NewMessage {
+        NewMessage {
+            native_msg_id,
+            conversation: ConversationId::Group { group_id: 555 },
+            peer_uid: "555".into(),
+            sender_uin,
+            sender_uid: "u_s".into(),
+            sender_name: "s".into(),
+            sender_card: None,
+            sender_role: None,
+            msg_seq,
+            temp_group_id: None,
+            msg_time_ms: 1_700_000_000_000,
+            segments: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn decodes_input_status_by_uid_and_uin() {
+        let fx = Fixture::new("typing", &[("u_peer", 1001)]).await;
+        let typing = |from: &str| {
+            json!({ "chatType": 1, "eventType": 1, "fromUin": from, "statusText": "对方正在输入...",
+                "timestamp": "1700000000", "toUin": "u_self" })
+        };
+        let expected = |user_id| {
+            Some(ControlEvent::Notice(NoticeEvent::InputStatus {
+                user_id,
+                group_id: None,
+                status_text: "对方正在输入...".into(),
+                event_type: 1,
+            }))
+        };
+        let (store, bridge) = (&fx.store, &fx.bridge);
+        let decode = |raw: Value| async move { decode_input_status(store, bridge, &raw).await };
+        assert_eq!(decode(typing("u_peer")).await, expected(1001));
+        assert_eq!(decode(typing("20002")).await, expected(20002));
+        assert!(fx.log.lock().expect("log").is_empty());
+        assert_eq!(decode(typing("u_missing")).await, None);
+    }
+
+    async fn ban(fx: &Fixture, shut: Value) -> Option<(u64, u64, i64, String)> {
+        match decode_group_ban_gray_tip(&fx.store, &fx.bridge, 555, &shut).await {
+            Some(ControlEvent::Notice(NoticeEvent::GroupBan {
+                user_id,
+                operator_id,
+                duration,
+                sub_type,
+                ..
+            })) => Some((user_id, operator_id, duration, sub_type)),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn decodes_member_whole_group_and_lift_bans() {
+        let fx = Fixture::new("bans", &[("u_m", 4004), ("u_adm", 3003)]).await;
+        let shut = |duration: &str, member: Value| json!({ "duration": duration, "member": member, "admin": { "uid": "u_adm" } });
+        let row = |user, duration, sub_type: &str| Some((user, 3003, duration, sub_type.into()));
+        let member = json!({ "uid": "u_m" });
+        assert_eq!(
+            ban(&fx, shut("600", member.clone())).await,
+            row(4004, 600, "ban")
+        );
+        assert_eq!(ban(&fx, shut("0", member)).await, row(4004, 0, "lift_ban"));
+        let everyone = json!({ "uid": "" });
+        assert_eq!(
+            ban(&fx, shut("268435455", everyone)).await,
+            row(0, -1, "ban")
+        );
+        assert_eq!(
+            ban(&fx, shut("0", Value::Null)).await,
+            row(0, 0, "lift_ban")
+        );
+        let non_friend = json!({ "uid": "u_b" });
+        assert_eq!(ban(&fx, shut("60", non_friend)).await, row(2002, 60, "ban"));
+    }
+
+    async fn increase(fx: &Fixture, grp: Value) -> Option<(String, u64, u64)> {
+        match decode_group_gray_tip(&fx.store, &fx.bridge, 555, &grp).await {
+            Some(ControlEvent::Notice(NoticeEvent::GroupIncrease {
+                sub_type,
+                user_id,
+                operator_id,
+                ..
+            })) => Some((sub_type, user_id, operator_id)),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn maps_member_add_show_type_to_sub_type() {
+        let ids = [("u_j", 4004), ("u_i", 5005), ("u_adm", 3003)];
+        let fx = Fixture::new("member_add", &ids).await;
+        let add = |member_uid: &str, member_add: Value| json!({ "type": 1, "memberUid": member_uid, "adminUid": "u_adm", "memberAdd": member_add });
+        let row = |sub_type: &str, user, op| Some((sub_type.into(), user, op));
+        let direct = add("u_j", json!({ "showType": 0 }));
+        assert_eq!(increase(&fx, direct).await, row("approve", 4004, 3003));
+        let invited = json!({ "showType": 5,
+            "otherInviteOther": { "invited": { "uid": "u_j" }, "inviter": { "uid": "u_i" } } });
+        assert_eq!(
+            increase(&fx, add("u_j", invited)).await,
+            row("invite", 4004, 5005)
+        );
+        let scanned = json!({ "showType": 2,
+            "otherAddByOtherQRCode": { "invited": { "uid": "u_j" }, "inviter": { "uid": "u_i" } } });
+        assert_eq!(
+            increase(&fx, add("", scanned)).await,
+            row("invite", 4004, 5005)
+        );
+        let invited_me = json!({ "showType": 6, "otherInviteYou": { "uid": "u_i" } });
+        assert_eq!(
+            increase(&fx, add("u_j", invited_me)).await,
+            row("invite", 4004, 5005)
+        );
+        let already = add("u_j", json!({ "showType": 8 }));
+        assert_eq!(increase(&fx, already).await, None);
+        let legacy = json!({ "type": 1, "memberUid": "u_j", "adminUid": "u_adm" });
+        assert_eq!(increase(&fx, legacy).await, row("approve", 4004, 3003));
+    }
+
+    const EMOJI_TIP: &str = "<gtip align=\"center\"><qq uin=\"u_op\" col=\"3\" jp=\"3794\"/><nor txt=\"回应了你的\"/><url jp= \"\" msgseq=\"74711\" col=\"3\" txt=\"消息:\"/><face type=\"1\" id=\"76\">  </face></gtip>";
+
+    #[tokio::test]
+    async fn decodes_emoji_reply_gray_tip() {
+        let fx = Fixture::new("emoji_reply", &[]).await;
+        let saved = fx
+            .store
+            .messages()
+            .save(&group_text(9001, Some(10001), Some(74711)))
+            .expect("save");
+        let xml = |templ: Value, content: &str| json!({ "busiId": "1", "templId": templ, "content": content });
+        let expected = Some(ControlEvent::Notice(NoticeEvent::GroupEmojiLike {
+            group_id: 555,
+            user_id: 3794,
+            message_id: saved.onebot_id,
+            likes: vec![EmojiLikeItem {
+                emoji_id: "76".into(),
+                count: 1,
+            }],
+        }));
+        let decode = |xml: Value| decode_xml_gray_tip(&fx.store, Some(555), &xml);
+        assert_eq!(decode(xml(json!("10382"), EMOJI_TIP)), expected);
+        assert_eq!(decode(xml(json!(10382), EMOJI_TIP)), expected);
+        let unknown_seq = EMOJI_TIP.replace("74711", "74712");
+        assert_eq!(decode(xml(json!(10382), &unknown_seq)), None);
+    }
+
+    #[test]
+    fn xml_attrs_reads_every_tag_occurrence() {
+        let xml =
+            "<gtip><qq uin=\"u_a\" jp=\"1\"/><nor txt=\"x\"/><qq uin=\"u_b\" jp=\"2\"/></gtip>";
+        assert_eq!(xml_attrs(xml, "<qq ", "jp").collect::<Vec<_>>(), ["1", "2"]);
+        assert_eq!(xml_attrs(xml, "<nor ", "jp").next(), None);
+    }
+
+    #[tokio::test]
+    async fn reports_card_changes_against_stored_cards() {
+        let fx = Fixture::new("cards", &[]).await;
+        let change = |card: &str, deleted: bool| {
+            json!({ "groupCode": "555", "changeType": 1, "members": {
+                "u_a": { "uid": "u_a", "uin": "1001", "cardName": card, "isDelete": deleted } } })
+        };
+        let card = |old: &str, new: &str| {
+            vec![ControlEvent::Notice(NoticeEvent::GroupCard {
+                group_id: 555,
+                user_id: 1001,
+                card_new: new.into(),
+                card_old: old.into(),
+            })]
+        };
+        let (store, bridge) = (&fx.store, &fx.bridge);
+        let members = |raw: Value| async move { card_events(store, bridge, &raw).await };
+        assert!(members(change("A", false)).await.is_empty());
+        assert_eq!(members(change("B", false)).await, card("A", "B"));
+        assert!(members(change("C", true)).await.is_empty());
+        let msg = |send_type: u64, name: &str| {
+            json!({ "chatType": 2, "peerUid": "555", "sendType": send_type, "senderUin": "1001",
+                "senderUid": "u_a", "sendMemberName": name, "msgTime": "4000000000",
+                "elements": [{ "elementType": 1, "textElement": { "content": "x" } }] })
+        };
+        let sent = |raw: Value| async move { message_card_events(store, bridge, &raw).await };
+        assert!(sent(msg(1, "C")).await.is_empty());
+        assert_eq!(sent(msg(0, "C")).await, card("B", "C"));
+    }
+
+    #[tokio::test]
+    async fn recall_reported_once_across_paths() {
+        let fx = Fixture::new("recall_once", &[("u_op", 2002)]).await;
+        fx.store
+            .messages()
+            .save(&group_text(777, Some(1001), None))
+            .expect("save");
+        let raw = json!({ "msgId": "777" });
+        let rev = json!({ "origMsgSenderUid": "u_s", "operatorUid": "u_op" });
+        let gray = decode_revoke_gray_tip(&fx.store, &fx.bridge, &raw, Some(555), &rev).await;
+        let Some(ControlEvent::Notice(NoticeEvent::GroupRecall {
+            user_id,
+            operator_id,
+            ..
+        })) = gray
+        else {
+            panic!("gray recall, got {gray:?}");
+        };
+        assert_eq!((user_id, operator_id), (1001, 2002));
+        let fallback = json!({ "chatType": 2, "peerUid": "555", "msgId": "777" });
+        assert_eq!(
+            decode_recall_event(&fx.store, &fx.bridge, &fallback).await,
+            None
+        );
     }
 
     fn notify(ntype: u64, status: u64) -> Value {

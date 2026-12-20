@@ -1,6 +1,9 @@
+use std::collections::HashMap;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use control::{
     AlertSeverity, AlertView, ConversationId, ConversationRecord, ForwardNodeView, MediaView,
@@ -27,10 +30,12 @@ const MEDIA: TableDefinition<&str, &[u8]> = TableDefinition::new("media");
 const MEDIA_BY_NAME: TableDefinition<&str, &[u8]> = TableDefinition::new("media_by_name");
 const ALERTS: TableDefinition<u64, &[u8]> = TableDefinition::new("alerts");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+const MEMBER_CARDS: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("member_cards");
 
 const META_NEXT_ONEBOT_ID: &str = "next_onebot_id";
 const META_NEXT_JOB_ID: &str = "next_job_id";
 const META_NEXT_ALERT_ID: &str = "next_alert_id";
+const SEQ_SCAN_LIMIT: usize = 500;
 
 #[derive(Debug, Clone)]
 pub struct NewMessage {
@@ -70,9 +75,22 @@ struct StoredOutbox {
     temp_group_id: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MemberCard {
+    #[serde(default)]
+    card: String,
+    #[serde(default)]
+    at_ms: i64,
+}
+
+/// A group card that differs from the last observed one: `(uin, card_old, card_new)`.
+pub type CardChange = (u64, String, String);
+
 /// Persistent single-file redb store owned by the engine process.
 pub struct EngineStore {
     db: Database,
+    /// In-memory, never persisted: last full member-list pull per group.
+    member_pulls: Mutex<HashMap<u64, Instant>>,
 }
 
 impl EngineStore {
@@ -85,7 +103,10 @@ impl EngineStore {
         let db = Database::create(path)?;
         std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
         init_tables(&db)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            member_pulls: Mutex::new(HashMap::new()),
+        })
     }
 
     pub fn messages(&self) -> MessageRepo<'_> {
@@ -107,6 +128,24 @@ impl EngineStore {
     pub fn alerts(&self) -> AlertRepo<'_> {
         AlertRepo { db: &self.db }
     }
+
+    pub fn members(&self) -> MemberRepo<'_> {
+        MemberRepo { db: &self.db }
+    }
+
+    /// Claims a group's member-list pull unless another one started within `cooldown`.
+    pub fn claim_member_pull(&self, group_id: u64, now: Instant, cooldown: Duration) -> bool {
+        let Ok(mut pulls) = self.member_pulls.lock() else {
+            return false;
+        };
+        let cooling = |at: &Instant| now.saturating_duration_since(*at) < cooldown;
+        if pulls.get(&group_id).is_some_and(cooling) {
+            return false;
+        }
+        pulls.retain(|_, at| cooling(at));
+        pulls.insert(group_id, now);
+        true
+    }
 }
 
 pub struct MessageRepo<'a> {
@@ -127,6 +166,7 @@ impl MessageRepo<'_> {
         Ok(res)
     }
 
+    /// Returns the view only on the first transition to recalled, so each recall reports once.
     pub fn mark_recalled(&self, native_msg_id: u64) -> Result<Option<MessageView>, EngineError> {
         let tx = self.db.begin_write()?;
         let updated = mark_recalled_tx(&tx, native_msg_id)?;
@@ -166,6 +206,26 @@ impl MessageRepo<'_> {
         let rx = self.db.begin_read()?;
         let tbl = rx.open_table(NATIVE_BY_ONEBOT)?;
         Ok(tbl.get(native_msg_id)?.map(|v| v.value()))
+    }
+
+    /// Finds a message by `msg_seq` among the newest stored messages of one conversation.
+    pub fn onebot_id_for_seq(
+        &self,
+        conversation: ConversationId,
+        seq: u64,
+    ) -> Result<Option<i32>, EngineError> {
+        let key = conversation.key();
+        let rx = self.db.begin_read()?;
+        let msgs = rx.open_table(MESSAGES)?;
+        let range = (key.as_str(), i64::MIN, 0u64)..=(key.as_str(), i64::MAX, u64::MAX);
+        for entry in msgs.range(range)?.rev().take(SEQ_SCAN_LIMIT) {
+            let (_, raw) = entry?;
+            let view: MessageView = serde_json::from_slice(raw.value())?;
+            if view.msg_seq == Some(seq) {
+                return Ok(Some(view.onebot_id));
+            }
+        }
+        Ok(None)
     }
 
     pub fn lookup_media_by_name(&self, name: &str) -> Result<Option<(u64, String)>, EngineError> {
@@ -227,6 +287,25 @@ impl IdentityRepo<'_> {
         put_identities_tx(&tx, pairs)?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+pub struct MemberRepo<'a> {
+    db: &'a Database,
+}
+
+impl MemberRepo<'_> {
+    /// Records observed cards and returns changes; first sightings and older observations report nothing.
+    pub fn observe_cards(
+        &self,
+        group_id: u64,
+        at_ms: i64,
+        cards: &[(u64, String)],
+    ) -> Result<Vec<CardChange>, EngineError> {
+        let tx = self.db.begin_write()?;
+        let changes = observe_cards_tx(&tx, group_id, at_ms, cards)?;
+        tx.commit()?;
+        Ok(changes)
     }
 }
 
@@ -380,6 +459,7 @@ fn init_tables(db: &Database) -> Result<(), EngineError> {
         let _ = tx.open_table(MEDIA_BY_NAME)?;
         let _ = tx.open_table(ALERTS)?;
         let _ = tx.open_table(META)?;
+        let _ = tx.open_table(MEMBER_CARDS)?;
     }
     tx.commit()?;
     Ok(())
@@ -653,6 +733,9 @@ fn mark_recalled_tx(
         };
         serde_json::from_slice(msg_raw.value())?
     };
+    if view.recalled {
+        return Ok(None);
+    }
     view.recalled = true;
     let bytes = serde_json::to_vec(&view)?;
     msgs.insert(
@@ -676,6 +759,34 @@ fn put_identities_tx(
         n2u.insert(*uin, uid.as_str())?;
     }
     Ok(())
+}
+
+fn observe_cards_tx(
+    tx: &redb::WriteTransaction,
+    group_id: u64,
+    at_ms: i64,
+    cards: &[(u64, String)],
+) -> Result<Vec<CardChange>, EngineError> {
+    let mut table = tx.open_table(MEMBER_CARDS)?;
+    let mut changes = Vec::new();
+    for (uin, card) in cards {
+        let old: Option<MemberCard> = match table.get((group_id, *uin))? {
+            Some(raw) => Some(serde_json::from_slice(raw.value())?),
+            None => None,
+        };
+        if old.as_ref().is_some_and(|o| o.at_ms > at_ms) {
+            continue;
+        }
+        let new = MemberCard {
+            card: card.clone(),
+            at_ms,
+        };
+        table.insert((group_id, *uin), serde_json::to_vec(&new)?.as_slice())?;
+        if let Some(old) = old.filter(|o| o.card != *card) {
+            changes.push((*uin, old.card, new.card));
+        }
+    }
+    Ok(changes)
 }
 
 fn create_outbox_tx(
@@ -1054,6 +1165,87 @@ mod tests {
             .expect("id");
         let _ = std::fs::remove_file(&path);
         assert_eq!(hit, Some((7009, "el_f".into())));
+    }
+
+    #[test]
+    fn finds_onebot_id_by_conversation_seq() {
+        let path = temp_db("by_seq");
+        let store = EngineStore::open(&path).expect("open");
+        let mut first = group_message(8001, vec![]);
+        first.msg_seq = Some(74711);
+        let mut other_group = first.clone();
+        other_group.native_msg_id = 8002;
+        other_group.conversation = ConversationId::Group { group_id: 1000 };
+        let a = store.messages().save(&first).expect("save a");
+        let b = store.messages().save(&other_group).expect("save b");
+        let lookup = |group_id, seq| {
+            store
+                .messages()
+                .onebot_id_for_seq(ConversationId::Group { group_id }, seq)
+                .expect("lookup")
+        };
+        assert_eq!(lookup(999, 74711), Some(a.onebot_id));
+        assert_eq!(lookup(1000, 74711), Some(b.onebot_id));
+        assert_eq!(lookup(999, 74712), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn observes_member_cards_with_time_order() {
+        let path = temp_db("cards");
+        let store = EngineStore::open(&path).expect("open");
+        let observe = |at_ms, card: &str| {
+            store
+                .members()
+                .observe_cards(555, at_ms, &[(1001, card.to_string())])
+                .expect("observe")
+        };
+        let change = |old: &str, new: &str| vec![(1001, old.to_string(), new.to_string())];
+        assert!(observe(1000, "A").is_empty());
+        assert!(observe(1000, "A").is_empty());
+        assert_eq!(observe(2000, "B"), change("A", "B"));
+        assert!(observe(1500, "C").is_empty());
+        assert!(observe(3000, "B").is_empty());
+        assert_eq!(observe(4000, ""), change("B", ""));
+        let other_group = store
+            .members()
+            .observe_cards(556, 5000, &[(1001, "Z".to_string())])
+            .expect("observe other group");
+        assert!(other_group.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mark_recalled_reports_only_first_transition() {
+        let path = temp_db("recall_once");
+        let store = EngineStore::open(&path).expect("open");
+        store
+            .messages()
+            .save(&group_message(8101, vec![]))
+            .expect("save");
+        let first = store.messages().mark_recalled(8101).expect("first");
+        assert!(first.is_some_and(|v| v.recalled));
+        assert!(
+            store
+                .messages()
+                .mark_recalled(8101)
+                .expect("again")
+                .is_none()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn member_pulls_cool_down_per_group() {
+        let path = temp_db("pull_gate");
+        let store = EngineStore::open(&path).expect("open");
+        let cooldown = Duration::from_secs(60);
+        let t0 = Instant::now();
+        assert!(store.claim_member_pull(555, t0, cooldown));
+        assert!(!store.claim_member_pull(555, t0 + Duration::from_secs(59), cooldown));
+        assert!(store.claim_member_pull(556, t0, cooldown));
+        assert!(store.claim_member_pull(555, t0 + Duration::from_secs(61), cooldown));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

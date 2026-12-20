@@ -246,6 +246,9 @@
         if (!info) return;
         resolveMatchingWaiter(ocrWaiters, () => true, info);
       },
+      onInputStatusPush: (info) => {
+        if (info) sendEvent({ event: 'input_status', raw: info });
+      },
       onKickedOffLine: (info) => {
         sessionReady = false;
         loginState.uin = null;
@@ -1174,10 +1177,8 @@
     const missing = uids.filter((u) => !out[u]);
     const grp = getGroupService();
     if (missing.length > 0 && grp?.getUinByUids) {
-      const map = await grp.getUinByUids(missing);
-      if (map instanceof Map) {
-        for (const [k, v] of map.entries()) if (v) out[String(k)] = String(v);
-      }
+      const ret = await grp.getUinByUids(missing);
+      for (const [k, v] of mapToEntries(ret instanceof Map ? ret : ret?.uins)) if (v) out[String(k)] = String(v);
     }
     return out;
   }
@@ -1197,10 +1198,8 @@
     const missing = uins.filter((u) => !out[u]);
     const grp = getGroupService();
     if (missing.length > 0 && grp?.getUidByUins) {
-      const map = await grp.getUidByUins(missing);
-      if (map instanceof Map) {
-        for (const [k, v] of map.entries()) if (v) out[String(k)] = String(v);
-      }
+      const ret = await grp.getUidByUins(missing);
+      for (const [k, v] of mapToEntries(ret instanceof Map ? ret : ret?.uids)) if (v) out[String(k)] = String(v);
     }
     return out;
   }
