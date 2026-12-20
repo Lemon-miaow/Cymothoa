@@ -61,7 +61,6 @@ final class HelperRpc {
     Object substitute(String service, String fn, List<Object> args) throws Exception {
         switch (service + "." + fn) {
             case "msg.getOnLineDev": return onlineDevices();
-            case "group.fetchGroupEssenceListV2": return essenceList(Trees.object(arg(args, 0)));
             case "profile.modifySelfProfile": return editProfile(Trees.object(arg(args, 0)));
             default: break;
         }
@@ -103,12 +102,6 @@ final class HelperRpc {
     private Object deleteBulletin(String groupCode, String noticeId) throws Exception {
         String pskey = tickets.pskey(Tickets.DEFAULT_DOMAIN);
         return services.callTree("group", "deleteGroupBulletin", groupCode, pskey, noticeId);
-    }
-
-    private Object essenceList(Map<String, Object> req) throws Exception {
-        Object[] args = services.callArgs("group", "fetchGroupEssenceList", req, tickets.pskey(Tickets.DEFAULT_DOMAIN));
-        failIfRejected(args, "fetchGroupEssenceList");
-        return Marshal.toTree(args.length > 2 ? args[2] : null);
     }
 
     // OneBot sends an empty string for every field the caller left out, so empty means unchanged.

@@ -308,31 +308,71 @@ pub fn normalize_system_msg(raw: &Value) -> Value {
     json!({ "invited_requests": invited, "join_requests": join })
 }
 
-/// Normalizes host `fetchGroupEssenceListV2` into OneBot `get_essence_msg_list`.
-pub fn normalize_essence_list(raw: &Value) -> Value {
-    let items = raw
+/// Finds the essence `msgList` at the top level or one wrapper down, with its end-of-list flag.
+pub fn essence_page(raw: &Value) -> (&[Value], bool) {
+    let page = std::iter::once(raw)
+        .chain(raw.as_object().into_iter().flat_map(|m| m.values()))
+        .find(|node| node.get("msgList").is_some())
+        .unwrap_or(raw);
+    let items = page
         .get("msgList")
-        .or_else(|| raw.get("essenceList"))
         .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let out: Vec<Value> = items
+        .map_or(&[][..], Vec::as_slice);
+    let is_end = page.get("isEnd").and_then(Value::as_bool).unwrap_or(true);
+    (items, is_end)
+}
+
+/// Normalizes one host essence entry into a NapCat / go-cqhttp `get_essence_msg_list` item.
+pub fn normalize_essence_item(it: &Value, message_id: i32) -> Value {
+    let (seq, random) = essence_key(it);
+    let content: Vec<Value> = it
+        .get("msgContent")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
         .iter()
-        .map(|it| {
-            json!({
-                "sender_id": parse_u64(it.get("senderUin")).unwrap_or(0),
-                "sender_nick": str_field(it, "senderNick"),
-                "sender_time": parse_u64(it.get("senderTime")).unwrap_or(0),
-                "operator_id": parse_u64(it.get("addDigestUin")).unwrap_or(0),
-                "operator_nick": str_field(it, "addDigestNick"),
-                "operator_time": parse_u64(it.get("addDigestTime")).unwrap_or(0),
-                "message_seq": parse_u64(it.get("msgSeq")).unwrap_or(0),
-                "message_id": parse_u64(it.get("msgSeq")).unwrap_or(0),
-                "content": it.get("msgContent").cloned().unwrap_or_else(|| json!([])),
-            })
-        })
+        .filter_map(essence_segment)
         .collect();
-    Value::Array(out)
+    json!({
+        "msg_seq": seq.unwrap_or(0),
+        "msg_random": random.unwrap_or(0),
+        "sender_id": parse_u64(it.get("senderUin")).unwrap_or(0),
+        "sender_nick": str_field(it, "senderNick"),
+        "sender_time": parse_u64(it.get("senderTime")).unwrap_or(0),
+        "operator_id": parse_u64(it.get("addDigestUin")).unwrap_or(0),
+        "operator_nick": str_field(it, "addDigestNick"),
+        "operator_time": parse_u64(it.get("addDigestTime")).unwrap_or(0),
+        "message_id": message_id,
+        "content": content,
+    })
+}
+
+fn essence_segment(c: &Value) -> Option<Value> {
+    match parse_u64(c.get("msgType"))? {
+        1 => Some(json!({ "type": "text", "data": { "text": str_field(c, "text") } })),
+        2 => {
+            let id = parse_u64(c.get("faceIndex"))?;
+            Some(json!({ "type": "face", "data": { "id": id.to_string() } }))
+        }
+        3 => {
+            let url = str_field(c, "imageUrl");
+            Some(json!({ "type": "image", "data": { "file": url, "url": url } }))
+        }
+        _ => None,
+    }
+}
+
+/// Returns the `(msgSeq, msgRandom)` pair identifying a message record or an essence entry.
+pub fn essence_key(it: &Value) -> (Option<u64>, Option<u64>) {
+    (parse_u64(it.get("msgSeq")), msg_random(it.get("msgRandom")))
+}
+
+/// Reads a message random as the unsigned 32-bit value, whether the host sent it signed or not.
+pub fn msg_random(val: Option<&Value>) -> Option<u64> {
+    let v = val?;
+    let n = v
+        .as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))?;
+    u64::try_from(n & 0xffff_ffff).ok()
 }
 
 /// Normalizes `onGetGroupBulletinListResult` into OneBot `_get_group_notice`.
@@ -647,6 +687,52 @@ mod tests {
     fn stranger_uid_falls_back_to_host_reply() {
         let raw = json!({ "uid": "u_z", "detail": {} });
         assert_eq!(normalize_stranger_info(10003, "", &raw, 2026)["uid"], "u_z");
+    }
+
+    #[test]
+    fn normalizes_essence_item_to_napcat_fields() {
+        let raw = json!({ "msgSeq": 1234, "msgRandom": -1_294_967_295_i64,
+            "senderUin": "10001", "senderNick": "A", "senderTime": 1_700_000_000,
+            "addDigestUin": "20002", "addDigestNick": "B", "addDigestTime": 1_700_000_100,
+            "msgContent": [
+                { "msgType": 1, "text": "hi" },
+                { "msgType": 2, "faceIndex": 14 },
+                { "msgType": 3, "imageUrl": "https://x/y.jpg" },
+                { "msgType": 4, "fileName": "a" },
+            ] });
+        let out = normalize_essence_item(&raw, 9);
+        assert_eq!(
+            (out["msg_seq"].as_u64(), out["msg_random"].as_u64()),
+            (Some(1234), Some(3_000_000_001))
+        );
+        assert_eq!(
+            (out["sender_id"].as_u64(), out["operator_id"].as_u64()),
+            (Some(10001), Some(20002))
+        );
+        assert_eq!(
+            (out["operator_time"].as_u64(), out["message_id"].as_i64()),
+            (Some(1_700_000_100), Some(9))
+        );
+        assert_eq!(
+            out["content"],
+            json!([
+                { "type": "text", "data": { "text": "hi" } },
+                { "type": "face", "data": { "id": "14" } },
+                { "type": "image", "data": { "file": "https://x/y.jpg", "url": "https://x/y.jpg" } },
+            ])
+        );
+    }
+
+    #[test]
+    fn finds_essence_msg_list_in_any_wrapper() {
+        let item = json!({ "msgSeq": 1 });
+        let flat = json!({ "msgList": [item], "isEnd": false });
+        let wrapped = json!({ "result": 0, "errMsg": "", "essenceList": { "msgList": [item], "isEnd": true } });
+        let nested = json!({ "result": { "msgList": [item] } });
+        assert_eq!(essence_page(&flat), (&[item.clone()][..], false));
+        assert_eq!(essence_page(&wrapped), (&[item.clone()][..], true));
+        assert_eq!(essence_page(&nested), (&[item][..], true));
+        assert_eq!(essence_page(&json!({ "result": 0 })).0.len(), 0);
     }
 
     #[test]

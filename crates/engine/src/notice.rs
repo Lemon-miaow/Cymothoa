@@ -3,10 +3,14 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use bridge::{BridgeHandle, RpcCall};
-use control::{ControlEvent, ConversationId, EmojiLikeItem, NoticeEvent, RequestEvent};
+use control::{
+    ControlEvent, ConversationId, EmojiLikeItem, MessageView, NoticeEvent, RequestEvent,
+};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
+use crate::essence::{self, EssenceLink};
+use crate::ext_commands::persist_history_item;
 use crate::identity::resolve_uid_to_uin;
 use crate::store::EngineStore;
 
@@ -14,6 +18,9 @@ const MAX_DEDUP_KEYS: usize = 2048;
 const REQ_ME_WAIT_PEER: u64 = 13;
 const BUDDY_CLEAR_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSI_FRIEND_ADD: u64 = 19324;
+const BUSI_ESSENCE: u64 = 2401;
+const ESSENCE_ADD: &str = "add";
+const ESSENCE_DELETE: &str = "delete";
 // Ordinals of the kernel GroupNotifyMsgType enum.
 const NOTIFY_INVITED_BY_MEMBER: u64 = 1;
 const NOTIFY_INVITE_NEEDS_ADMIN: u64 = 5;
@@ -250,6 +257,7 @@ async fn decode_gray_tip_event(
     match sub {
         1 => decode_revoke_gray_tip(store, bridge, raw, group_id, gray.get("revokeElement")?).await,
         4 => decode_group_gray_tip(store, bridge, group_id?, gray.get("groupElement")?).await,
+        7 => decode_essence_element(store, bridge, group_id?, gray.get("essenceElement")?).await,
         12 => decode_xml_gray_tip(group_id, gray.get("xmlElement")?),
         17 => {
             decode_json_tip_event(
@@ -272,10 +280,16 @@ async fn decode_json_tip_event(
     group_id: Option<u64>,
     jtip: &Value,
 ) -> Option<ControlEvent> {
-    let friend_added =
-        group_id.is_none() && parse_u64_field(jtip, "busiId") == Some(BUSI_FRIEND_ADD);
+    let busi_id = parse_u64_field(jtip, "busiId");
+    if let Some(gid) = group_id
+        && busi_id == Some(BUSI_ESSENCE)
+    {
+        let link = essence::essence_link(jtip)?;
+        return essence_notice(store, bridge, gid, link, ESSENCE_ADD).await;
+    }
+    let friend_added = group_id.is_none() && busi_id == Some(BUSI_FRIEND_ADD);
     if !friend_added {
-        return decode_json_gray_tip(store, group_id, jtip);
+        return decode_json_gray_tip(group_id, jtip);
     }
     let peer_uid = raw
         .get("peerUid")
@@ -402,42 +416,84 @@ fn decode_xml_gray_tip(group_id: Option<u64>, xml: &Value) -> Option<ControlEven
     None
 }
 
-fn decode_json_gray_tip(
-    store: &EngineStore,
-    group_id: Option<u64>,
-    jtip: &Value,
-) -> Option<ControlEvent> {
-    let busi_id = parse_u64_field(jtip, "busiId").unwrap_or(0);
-    let params = jtip
+fn decode_json_gray_tip(group_id: Option<u64>, jtip: &Value) -> Option<ControlEvent> {
+    if parse_u64_field(jtip, "busiId") != Some(1061) {
+        return None;
+    }
+    let p = jtip
         .get("xmlToJsonParam")
         .and_then(|x| x.get("templParam"))
-        .and_then(Value::as_object);
-    if busi_id == 1061
-        && let Some(p) = params
-    {
-        let user_id = parse_param_u64(p.get("uin_str1"))?;
-        let target_id = parse_param_u64(p.get("uin_str2"))?;
-        return Some(ControlEvent::Notice(NoticeEvent::Poke {
-            group_id,
-            user_id,
-            target_id,
-        }));
+        .and_then(Value::as_object)?;
+    let user_id = parse_param_u64(p.get("uin_str1"))?;
+    let target_id = parse_param_u64(p.get("uin_str2"))?;
+    Some(ControlEvent::Notice(NoticeEvent::Poke {
+        group_id,
+        user_id,
+        target_id,
+    }))
+}
+
+async fn decode_essence_element(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    group_id: u64,
+    el: &Value,
+) -> Option<ControlEvent> {
+    let seq = parse_u64_field(el, "msgSeq")?;
+    let sub_type = if parse_param_i64(el.get("isSetEssence")) == Some(0) {
+        ESSENCE_DELETE
+    } else {
+        ESSENCE_ADD
+    };
+    let link = EssenceLink {
+        seq,
+        random: None,
+        user_uids: Vec::new(),
+    };
+    essence_notice(store, bridge, group_id, link, sub_type).await
+}
+
+// Skips the notice when the host no longer returns the original message or its sender.
+async fn essence_notice(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    group_id: u64,
+    link: EssenceLink,
+    sub_type: &str,
+) -> Option<ControlEvent> {
+    let record = essence::group_record_by_seq(bridge, group_id, link.seq, link.random).await?;
+    let conversation = ConversationId::Group { group_id };
+    let view = persist_history_item(store, bridge, conversation, &record).await?;
+    let sender_id = view.sender_uin?;
+    let operator_id = essence_operator_id(store, bridge, group_id, &link, &view, sub_type)
+        .await
+        .unwrap_or(sender_id);
+    Some(ControlEvent::Notice(NoticeEvent::Essence {
+        group_id,
+        sender_id,
+        operator_id,
+        message_id: view.onebot_id,
+        sub_type: sub_type.into(),
+    }))
+}
+
+// The operator is the mentioned user other than the sender, whatever order the tip lists them in.
+async fn essence_operator_id(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    group_id: u64,
+    link: &EssenceLink,
+    view: &MessageView,
+    sub_type: &str,
+) -> Option<u64> {
+    if let Some(uid) = link.user_uids.iter().find(|uid| **uid != view.sender_uid) {
+        return resolve_user(store, bridge, None, uid).await;
     }
-    if busi_id == 2401
-        && let (Some(gid), Some(p)) = (group_id, params)
-    {
-        let sender_id = parse_param_u64(p.get("uin_str1"))?;
-        let operator_id = parse_param_u64(p.get("uin_str2")).unwrap_or(sender_id);
-        let msg_id = parse_param_u64(p.get("msg_id"))
-            .and_then(|nid| store.messages().onebot_id_for_native(nid).ok().flatten())
-            .unwrap_or(0);
-        return Some(ControlEvent::Notice(NoticeEvent::Essence {
-            group_id: gid,
-            sender_id,
-            operator_id,
-            message_id: msg_id,
-            sub_type: "add".into(),
-        }));
+    if !link.user_uids.is_empty() {
+        return view.sender_uin;
+    }
+    if sub_type == ESSENCE_ADD {
+        return essence::essence_operator(bridge, group_id, link.seq).await;
     }
     None
 }
@@ -833,8 +889,91 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::media::tests::{CallLog, scripted_bridge};
 
     static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    const ESSENCE_LINK: &str =
+        "https://qun.qq.com/essence/index?groupCode=555&msgSeq=1234&msgRandom=3000000001";
+
+    fn essence_host(fn_name: &str, _args: &[Value]) -> Value {
+        match fn_name {
+            "getMsgsBySeqAndCount" => json!({ "result": 0, "errMsg": "", "msgList": [{
+                "msgId": "88", "chatType": 2, "peerUid": "555", "senderUid": "u_sender",
+                "senderUin": "10001", "msgSeq": "1234", "msgRandom": "3000000001",
+                "msgTime": "1700000000", "elements": [{ "elementType": 1, "elementId": "e1",
+                    "textElement": { "content": "hi", "atType": 0 } }] }] }),
+            "getPskey" => json!({ "domainPskeyMap": { "qun.qq.com": "pk" }, "uin": "1" }),
+            "fetchGroupEssenceList" => json!({ "result": 0, "errMsg": "", "essenceList": {
+                "isEnd": true, "msgList": [{ "msgSeq": 1234, "addDigestUin": "30003" }] } }),
+            _ => json!({ "result": 0, "errMsg": "" }),
+        }
+    }
+
+    fn essence_tip(items: Value) -> Value {
+        let body = json!({ "align": "center", "items": items }).to_string();
+        json!({ "subElementType": 17, "jsonGrayTipElement": { "busiId": "2401", "jsonStr": body } })
+    }
+
+    async fn decode_essence(label: &str, gray: Value) -> (Option<ControlEvent>, CallLog, i32) {
+        let db = tmp(label, "redb");
+        let store = EngineStore::open(&db).expect("open");
+        store
+            .identities()
+            .put(&[("u_op".into(), 20002)])
+            .expect("put");
+        let (bridge, log, tasks) = scripted_bridge(label, essence_host).await;
+        let raw = json!({ "msgId": "900", "chatType": 2, "peerUid": "555" });
+        let ev = decode_gray_tip_event(&store, &bridge, &raw, Some(555), &gray).await;
+        let local = store.messages().onebot_id_for_native(88).expect("lookup");
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_file(&db);
+        (ev, log, local.expect("original message stored"))
+    }
+
+    fn essence(operator_id: u64, message_id: i32, sub_type: &str) -> Option<ControlEvent> {
+        Some(ControlEvent::Notice(NoticeEvent::Essence {
+            group_id: 555,
+            sender_id: 10001,
+            operator_id,
+            message_id,
+            sub_type: sub_type.into(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn essence_gray_tip_resolves_message_sender_and_operator() {
+        let gray = essence_tip(json!([
+            { "jp": ESSENCE_LINK, "txt": "消息", "type": "url" },
+            { "type": "qq", "uid": "u_sender" },
+            { "txt": "被", "type": "nor" },
+            { "type": "qq", "uid": "u_op" },
+            { "txt": "设为精华", "type": "nor" },
+        ]));
+        let (ev, _, local) = decode_essence("essence_tip", gray).await;
+        assert_eq!(ev, essence(20002, local, "add"));
+    }
+
+    #[tokio::test]
+    async fn watch_essence_element_reports_delete() {
+        let gray = json!({ "subElementType": 7,
+            "essenceElement": { "isSetEssence": 0, "msgSeq": "1234", "tinyId": "0" } });
+        let (ev, log, local) = decode_essence("essence_el", gray).await;
+        assert_eq!(ev, essence(10001, local, "delete"));
+        let calls = log.lock().expect("log");
+        assert!(
+            calls
+                .iter()
+                .all(|(name, _)| name != "fetchGroupEssenceList")
+        );
+    }
+
+    #[tokio::test]
+    async fn essence_tip_without_users_asks_the_essence_list() {
+        let gray = essence_tip(json!([{ "jp": ESSENCE_LINK, "txt": "消息", "type": "url" }]));
+        let (ev, _, local) = decode_essence("essence_list_op", gray).await;
+        assert_eq!(ev, essence(30003, local, "add"));
+    }
 
     fn tmp(label: &str, ext: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);

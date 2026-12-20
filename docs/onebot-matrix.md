@@ -3,7 +3,7 @@
 状态分档定义：
 - **已实机验证**：已通过离线/实机集成链路与自动化测试验证。
 - **官方 N-API 支持**：已按宿主官方 N-API 接口形态完成实现与单元测试，待实机账号联调复核。
-- **架构边界外不提供**：依赖私有发包或内存注入，明确返回 `retcode = 1501`。
+- **架构边界外不提供**：依赖私有发包、内存注入或网页抓取，明确返回 `retcode = 1501`。
 
 ## 1. 传输协议与适配器
 
@@ -41,7 +41,8 @@
 | `meta_event`: `lifecycle.connect` / `heartbeat` | 已实机验证 | 按适配器心跳周期独立触发 |
 | `message`: `private` (`friend` / `group`) / `group` (`normal`) | 已实机验证 | 附带 `card`、`role`、`message_seq`、`temp_source` |
 | `notice`: `group_recall` / `friend_recall` | 已实机验证 | 撤回事件同步更新本地状态 |
-| `notice`: `group_increase` / `group_decrease` / `group_admin` / `group_ban` / `group_card` / `group_upload` / `essence` | 官方 N-API 支持 | 经 `bridge.js` 群与文件监听转发 |
+| `notice`: `group_increase` / `group_decrease` / `group_admin` / `group_ban` / `group_card` / `group_upload` | 官方 N-API 支持 | 经 `bridge.js` 群与文件监听转发 |
+| `notice`: `essence` | 官方 N-API 支持 | `add` 来自精华灰条：两端 JSON 灰条 busiId 2401（从 `jsonStr` 链接取 `msgSeq` / `msgRandom`，经 `getMsgsBySeqAndCount` 回查原消息得到 `message_id` 与 `sender_id`；`operator_id` 取灰条中不是发送者的用户，灰条没有用户时查精华列表第一页，仍查不到时记为发送者）；手表另认 subtype 7 `essenceElement`，`isSetEssence = 0` 记为 `delete`（无操作者信息，`operator_id` 记为发送者）。宿主找不回原消息或发送者时不上报。`onGroupEssenceListChange` 只带群号，不产生事件，因此桌面不上报 `delete`。2401 灰条的 `jsonStr` 结构依开源实现推断，尚无实机样本 |
 | `notice`: `friend_add` / `notify` (`poke` / `input_status`) / `group_msg_emoji_like` | 官方 N-API 支持 | 覆盖戳一戳、输入状态、表情回应 |
 | `request`: `friend` / `group` (`add` / `invite`) | 官方 N-API 支持 | 生成 `flag` 供审批动作消费 |
 
@@ -85,9 +86,9 @@
 | `set_group_ban` / `set_group_kick` / `set_group_card` / `set_group_name` / `set_group_add_request` | 已实机验证 | 基础群管与加群审批 |
 | `get_group_info` / `get_group_info_ex` | 已实机验证 | 合并 `getGroupDetailInfo` 与群列表摘要并规范化输出 |
 | `set_group_whole_ban` / `set_group_admin` / `set_group_leave` / `set_group_remark` | 官方 N-API 支持 | 扩展群权限与备注管理 |
-| `get_group_honor_info` / `get_group_at_all_remain` / `get_group_shut_list` / `get_group_system_msg` | 已实机验证 | 群荣誉、全员余量、禁言列表与单屏系统通知 |
-| `get_essence_msg_list` | 已实机验证 | 走 `group.fetchGroupEssenceListV2` 并规范化 |
-| `set_essence_msg` / `delete_essence_msg` | 官方 N-API 支持 | 走 `group.addGroupEssence` / `removeGroupEssence` |
+| `get_group_at_all_remain` / `get_group_shut_list` / `get_group_system_msg` | 已实机验证 | 全员余量、禁言列表与单屏系统通知 |
+| `get_essence_msg_list` | 官方 N-API 支持 | 两端都走 `group.fetchGroupEssenceList(req, pskey)`，pskey 经 `helper.getPskey` 换取；每页 50 条，按页取到 `isEnd` 或没有新条目为止（最多 20 页）；输出 NapCat 字段（`msg_seq`、`msg_random`、`sender_*`、`operator_*`、`content`，`content` 只含文本、表情、图片三类）；宿主能经 `getMsgsBySeqAndCount` 找回原消息时 `message_id` 为本地 id（原消息顺带入库），找不到或回查总耗时超过 20 秒时为 0。桌面回包结构与 `pageStart` 语义按开源实现推断 |
+| `set_essence_msg` / `delete_essence_msg` | 官方 N-API 支持 | 先经 `msg.getMsgsByMsgId` 取原消息的 `msgSeq` / `msgRandom`，再调 `group.addGroupEssence` / `removeGroupEssence`；宿主找不到原消息时返回 `retcode = 1404`，宿主拒绝时返回其 `wording` |
 | `_get_group_notice` | 已实机验证 | 自动换取群服务 `p_skey` 并等待 `onGetGroupBulletinListResult` |
 | `_send_group_notice` / `_del_group_notice` | 官方 N-API 支持 | 群公告发布（配图经 `stage_single_file` 校验）与删除 |
 
@@ -109,6 +110,7 @@
 | `send_packet` | 架构边界外不提供 | 原始底层发包超出官方 N-API 边界 |
 | `nc_get_packet_status` | 架构边界外不提供 | 私有发包通道状态查询 |
 | `get_rkey` | 架构边界外不提供 | 依赖非官方协议签名通道 |
+| `get_group_honor_info` | 架构边界外不提供 | 两端宿主内核都没有群荣誉榜接口；`getGroupHonorList` 只返回本账号在各群佩戴的荣誉 id，榜单只能抓 qun.qq.com 网页 |
 
 ### 4.6 手表版（`host.kind = "watch"`）额外拒绝的动作（`retcode = 1501`）
 
@@ -126,7 +128,6 @@
 | :--- | :--- |
 | `get_cookies` / `get_csrf_token` / `get_credentials` | `ITicketRuntimeService.getPskey` 换取 pskey，过期时等待宿主刷新，刷新失败时返回宿主给出的错误 |
 | `_get_group_notice` / `_send_group_notice` / `_del_group_notice` | 内核群公告接口带 pskey 调用，配图先中转到宿主再上传 |
-| `get_essence_msg_list` | `group.fetchGroupEssenceList`（手表内核没有 V2 版本） |
 | `ocr_image` | `rich_media.getScreenOCR`，图片先中转到宿主 |
 | `set_qq_profile` | 昵称 `setNickName`，签名 `setLongNick`，邮箱改写宿主资料记录后 `modifySelfProfile` |
 | 快捷登录（WebUI） | 列出手表应用保存过的账号，未登录时按应用自己的「以该账号登录」路径恢复仍有效的会话；已登录其他账号时先登出再切换 |

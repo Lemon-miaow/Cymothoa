@@ -1531,6 +1531,52 @@ pub(crate) mod tests {
         (handle, vec![server_task, host_task])
     }
 
+    pub(crate) type CallLog = Arc<Mutex<Vec<(String, Vec<Value>)>>>;
+
+    pub(crate) type HostScript = fn(&str, &[Value]) -> Value;
+
+    /// Fake host answering service calls from `answer` and logging each `(fn_name, args)`.
+    pub(crate) async fn scripted_bridge(
+        label: &str,
+        answer: HostScript,
+    ) -> (BridgeHandle, CallLog, Vec<JoinHandle<()>>) {
+        let (handle, server_task, (r, w)) = connect_fake_host(label).await;
+        let log = CallLog::default();
+        let host_task = tokio::spawn(serve_scripted(r, w, Arc::clone(&log), answer));
+        (handle, log, vec![server_task, host_task])
+    }
+
+    async fn serve_scripted(
+        r: tokio::net::unix::OwnedReadHalf,
+        mut w: tokio::net::unix::OwnedWriteHalf,
+        log: CallLog,
+        answer: HostScript,
+    ) {
+        let mut reader = tokio::io::BufReader::new(r);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let frame: BridgeFrame = serde_json::from_str(line.trim()).expect("frame");
+            line.clear();
+            let BridgeFrame::Call { id, call } = frame else {
+                continue;
+            };
+            let reply = match call {
+                RpcCall::ServiceCall { fn_name, args, .. } => {
+                    let data = answer(&fn_name, &args);
+                    log.lock().expect("log").push((fn_name, args));
+                    RpcReply::Ok { data }
+                }
+                other => RpcReply::Err {
+                    message: format!("unscripted call {other:?}"),
+                },
+            };
+            let out = serde_json::to_string(&BridgeFrame::Reply { id, reply }).expect("json");
+            w.write_all(format!("{out}\n").as_bytes())
+                .await
+                .expect("reply");
+        }
+    }
+
     // Holds every call for a while before failing it, recording the most calls ever pending at once.
     async fn serve_slow_failures(socket: HostSocket, peak: Arc<AtomicUsize>) {
         let (r, mut w) = socket;

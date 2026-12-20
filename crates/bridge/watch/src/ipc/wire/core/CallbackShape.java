@@ -21,7 +21,7 @@ public final class CallbackShape {
         NAMES.put("IForwardOperateCallback", new String[] {"result", "errMsg", "forwardResult"});
         NAMES.put("IGetGroupRemainAtAllTimesOperateCallback", third("atInfo"));
         NAMES.put("IFetchGroupEssenceListCallback", third("essenceList"));
-        NAMES.put("IGroupMemberHonorCallback", third("honorListResult"));
+        NAMES.put("IDigestCallback", new String[] {"errCode", "errMsg", "result"});
         NAMES.put("IGroupItemCallback", third("resultWithGroupItem"));
         NAMES.put("IGroupFileCommonResultCallback", third("groupFileCommonResult"));
         NAMES.put("IDeleteGroupFileCallback", third("deleteGroupFileResult"));

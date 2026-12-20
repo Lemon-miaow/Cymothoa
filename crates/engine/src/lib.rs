@@ -3,6 +3,7 @@
 pub mod control_server;
 pub mod decode;
 pub mod error;
+pub mod essence;
 pub mod ext_commands;
 pub mod ext_normalize;
 pub mod forward;

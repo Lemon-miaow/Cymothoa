@@ -159,6 +159,8 @@ final class MarshalTest {
         equal(Arrays.asList("result", "errMsg", "msgList"), new ArrayList<>(msgs.keySet()), "msg callback names");
         Map<String, Object> members = CallbackShape.toTree("IGroupMemberListCallback", new Object[] {0, "", new Holder()});
         equal(Arrays.asList("errCode", "errMsg", "result"), new ArrayList<>(members.keySet()), "member list names");
+        Map<String, Object> digest = CallbackShape.toTree("IDigestCallback", new Object[] {0, "", null});
+        equal(Arrays.asList("errCode", "errMsg", "result"), new ArrayList<>(digest.keySet()), "digest callback names");
         Map<String, Object> other = CallbackShape.toTree("IOtherCallback", new Object[] {5, "bad", 7L, true});
         equal(5, other.get("result"), "default result");
         equal("bad", other.get("errMsg"), "default errMsg");

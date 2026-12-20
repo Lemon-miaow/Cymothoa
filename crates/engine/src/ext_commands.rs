@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 
 use crate::decode::{decode_raw_message, is_chat_record};
 use crate::ext_normalize::{
-    civil_year, normalize_at_all_remain, normalize_essence_list, normalize_friends_with_category,
-    normalize_fs_info, normalize_group_bulletins, normalize_group_files, normalize_group_info,
+    civil_year, normalize_at_all_remain, normalize_friends_with_category, normalize_fs_info,
+    normalize_group_bulletins, normalize_group_files, normalize_group_info,
     normalize_online_clients, normalize_shut_list, normalize_stranger_info, normalize_system_msg,
 };
 use crate::host_result::{bridge_error_code, host_rejection};
@@ -139,7 +139,7 @@ async fn execute_get_history(
     ControlReply::Ok(ControlData::Messages { messages })
 }
 
-async fn persist_history_item(
+pub(crate) async fn persist_history_item(
     store: &EngineStore,
     bridge: &BridgeHandle,
     conversation: ConversationId,
@@ -499,10 +499,10 @@ async fn execute_group_ext_queries(
     action: GroupExtAction,
 ) -> ControlReply {
     match action {
-        GroupExtAction::GetHonorInfo { group_id, .. } => {
-            let arg = json!({ "groupCode": [group_id.to_string()] });
-            svc_call(bridge, "group", "getGroupHonorList", vec![arg]).await
-        }
+        GroupExtAction::GetHonorInfo { .. } => err(
+            ErrorCode::Unsupported,
+            "group honor lists are not exposed by the host kernel; getGroupHonorList only returns this account's own badge ids",
+        ),
         GroupExtAction::GetAtAllRemain { group_id } => {
             svc_map(
                 bridge,
@@ -541,17 +541,13 @@ async fn execute_group_essence_and_notice(
 ) -> ControlReply {
     match action {
         GroupExtAction::GetEssenceList { group_id } => {
-            let req = json!({ "groupCode": group_id.to_string(), "pageStart": 0, "pageLimit": 50 });
-            svc_map(bridge, "group", "fetchGroupEssenceListV2", vec![req], |v| {
-                normalize_essence_list(&v)
-            })
-            .await
+            crate::essence::execute_essence_list(store, bridge, group_id).await
         }
         GroupExtAction::SetEssence { onebot_id } => {
-            execute_essence_op(store, bridge, onebot_id, "addGroupEssence").await
+            crate::essence::execute_essence_op(store, bridge, onebot_id, "addGroupEssence").await
         }
         GroupExtAction::DeleteEssence { onebot_id } => {
-            execute_essence_op(store, bridge, onebot_id, "removeGroupEssence").await
+            crate::essence::execute_essence_op(store, bridge, onebot_id, "removeGroupEssence").await
         }
         GroupExtAction::GetNotice { group_id } => {
             svc_map(
@@ -811,31 +807,6 @@ async fn execute_forward_single(
     .await
 }
 
-async fn execute_essence_op(
-    store: &EngineStore,
-    bridge: &BridgeHandle,
-    onebot_id: i32,
-    method: &str,
-) -> ControlReply {
-    let Ok(Some(msg)) = store.messages().get_by_onebot_id(onebot_id) else {
-        return err(ErrorCode::NotFound, "message not found");
-    };
-    let ConversationId::Group { group_id } = msg.conversation else {
-        return err(
-            ErrorCode::InvalidArgument,
-            "essence requires a group message",
-        );
-    };
-    let seq = msg.msg_seq.unwrap_or(0);
-    svc_ack(
-        bridge,
-        "group",
-        method,
-        vec![json!({ "groupCode": group_id.to_string(), "msgRandom": 0, "msgSeq": seq })],
-    )
-    .await
-}
-
 async fn execute_cookies(bridge: &BridgeHandle, domain: &str) -> ControlReply {
     let target = if domain.trim().is_empty() {
         DEFAULT_COOKIE_DOMAIN
@@ -911,7 +882,7 @@ async fn to_nt_peer(
     Some(json!({ "chatType": chat_type, "peerUid": peer_uid, "guildId": "" }))
 }
 
-async fn call_svc(
+pub(crate) async fn call_svc(
     bridge: &BridgeHandle,
     service: &str,
     method: &str,
@@ -937,7 +908,7 @@ async fn svc_call(
     .await
 }
 
-async fn svc_ack(
+pub(crate) async fn svc_ack(
     bridge: &BridgeHandle,
     service: &str,
     method: &str,
@@ -976,11 +947,11 @@ async fn svc_map(
     .await
 }
 
-fn bridge_err(e: &BridgeError) -> ControlReply {
+pub(crate) fn bridge_err(e: &BridgeError) -> ControlReply {
     err(bridge_error_code(e), e.to_string())
 }
 
-fn err(code: ErrorCode, msg: impl Into<String>) -> ControlReply {
+pub(crate) fn err(code: ErrorCode, msg: impl Into<String>) -> ControlReply {
     ControlReply::Err {
         code,
         message: msg.into(),
@@ -998,6 +969,30 @@ mod tests {
     fn computes_standard_djb_bkn_csrf_token() {
         assert_eq!(compute_bkn(""), 5381);
         assert_eq!(compute_bkn("@123456789"), 2_080_594_018);
+    }
+
+    #[tokio::test]
+    async fn honor_info_is_unsupported_without_touching_the_host() {
+        let (base, cfg) = split_dirs("ext_honor");
+        let store = EngineStore::open(&base.join("engine.redb")).expect("open");
+        let (server, handle, _ev) = bridge::BridgeServer::bind(base.join("b.sock")).expect("bind");
+        drop(server);
+        let action = GroupExtAction::GetHonorInfo {
+            group_id: 1,
+            honor_type: "all".into(),
+        };
+        let reply = execute_group_ext(&store, &handle, &cfg, action).await;
+        assert!(
+            matches!(
+                reply,
+                ControlReply::Err {
+                    code: ErrorCode::Unsupported,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
