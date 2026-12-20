@@ -399,22 +399,42 @@ public final class Marshal {
         if (!(tree instanceof Map)) {
             throw mismatch(tree, type.getSimpleName());
         }
+        Map<?, ?> entries = (Map<?, ?>) tree;
         Object out = instantiate(type);
         Map<String, Field> fields = fields(type);
-        for (Map.Entry<?, ?> e : ((Map<?, ?>) tree).entrySet()) {
+        int matched = 0;
+        for (Map.Entry<?, ?> e : entries.entrySet()) {
             Field f = fields.get(String.valueOf(e.getKey()));
             if (f != null && !Modifier.isFinal(f.getModifiers())) {
                 assign(f, out, e.getValue(), depth);
+                matched++;
             }
+        }
+        if (matched == 0 && !entries.isEmpty()) {
+            throw new IllegalArgumentException(type.getSimpleName() + " has none of the fields " + entries.keySet());
         }
         return out;
     }
 
-    // A malformed field keeps the host default so one bad value cannot drop the whole record.
+    // Absent values keep the host default; anything else must convert or the whole call is refused.
     private static void assign(Field f, Object target, Object tree, int depth) {
+        if (tree == null || ("".equals(tree) && f.getType() != String.class)) {
+            return;
+        }
         try {
             f.set(target, fromTree(tree, f.getGenericType(), depth + 1));
-        } catch (IllegalArgumentException | IllegalAccessException ignored) {
+        } catch (FieldMismatch e) {
+            throw e;
+        } catch (IllegalArgumentException | IllegalAccessException e) {
+            throw new FieldMismatch(f.getDeclaringClass().getSimpleName() + "." + f.getName() + ": " + e.getMessage());
+        }
+    }
+
+    private static final class FieldMismatch extends IllegalArgumentException {
+        private static final long serialVersionUID = 1L;
+
+        FieldMismatch(String message) {
+            super(message);
         }
     }
 

@@ -27,6 +27,8 @@ pub enum BridgeError {
     Timeout,
     #[error("bridge RPC failed: {0}")]
     RpcFailed(String),
+    #[error("{0}")]
+    Unsupported(String),
     #[error("json codec error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("io error: {0}")]
@@ -60,25 +62,60 @@ pub enum BridgeFrame {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum BridgeEvent {
-    Hello { protocol: u32 },
+    Hello {
+        protocol: u32,
+    },
     LoginConnected,
-    QrCode { url: String },
-    QrImage { png: String },
+    QrCode {
+        url: String,
+    },
+    QrImage {
+        png: String,
+    },
     QrScanned,
-    LoginReady { uin: String, uid: String },
+    LoginReady {
+        uin: String,
+        uid: String,
+    },
     SessionReady,
-    KickedOffline { tips: String },
-    RecvMsg { raw: Value },
-    MsgUpdate { raw: Value },
-    MsgRecall { raw: Value },
-    RichMediaComplete { raw: Value },
-    BuddyReq { raw: Value },
-    GroupNotify { raw: Value },
-    GroupMemberChange { raw: Value },
-    GroupDetailChange { raw: Value },
-    GroupEssenceChange { raw: Value },
-    GroupFileUpload { raw: Value },
-    SysMsg { raw: Value },
+    /// The host dropped its kernel session while the account stays logged in.
+    SessionLost,
+    KickedOffline {
+        tips: String,
+    },
+    RecvMsg {
+        raw: Value,
+    },
+    MsgUpdate {
+        raw: Value,
+    },
+    MsgRecall {
+        raw: Value,
+    },
+    RichMediaComplete {
+        raw: Value,
+    },
+    BuddyReq {
+        raw: Value,
+    },
+    GroupNotify {
+        raw: Value,
+    },
+    GroupMemberChange {
+        raw: Value,
+    },
+    GroupDetailChange {
+        raw: Value,
+    },
+    GroupEssenceChange {
+        raw: Value,
+    },
+    GroupFileUpload {
+        raw: Value,
+    },
+    SysMsg {
+        raw: Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -112,6 +149,19 @@ pub enum RpcCall {
     DownloadRichMedia {
         params: Value,
     },
+    /// Reads up to `length` bytes of a file on the bridge's side, starting at `offset`.
+    ReadFile {
+        path: String,
+        offset: u64,
+        length: u64,
+    },
+    /// Appends base64 `data` at `offset` to a bridge-side upload; an empty `path` starts one.
+    WriteFile {
+        path: String,
+        ext: String,
+        offset: u64,
+        data: String,
+    },
     UidToUin {
         uids: Vec<String>,
     },
@@ -138,8 +188,16 @@ pub enum RpcCall {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum RpcReply {
-    Ok { data: Value },
-    Err { message: String },
+    Ok {
+        data: Value,
+    },
+    Err {
+        message: String,
+    },
+    /// The host has no capability behind the call, so retrying cannot help.
+    Unsupported {
+        message: String,
+    },
 }
 
 /// Encodes a length-prefixed payload expected by the C entry loader.
@@ -201,5 +259,44 @@ mod tests {
         let encoded = serde_json::to_string(&frame).expect("serialize frame");
         let decoded: BridgeFrame = serde_json::from_str(&encoded).expect("deserialize frame");
         assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn file_transfer_calls_use_the_bridge_method_names() {
+        let read = serde_json::to_value(RpcCall::ReadFile {
+            path: "/d/a.jpg".into(),
+            offset: 4,
+            length: 8,
+        })
+        .expect("serialize read");
+        assert_eq!(
+            read,
+            serde_json::json!({"method": "read_file", "path": "/d/a.jpg", "offset": 4, "length": 8})
+        );
+        let write = serde_json::to_value(RpcCall::WriteFile {
+            path: String::new(),
+            ext: "png".into(),
+            offset: 0,
+            data: "AA==".into(),
+        })
+        .expect("serialize write");
+        assert_eq!(
+            write,
+            serde_json::json!({"method": "write_file", "path": "", "ext": "png", "offset": 0, "data": "AA=="})
+        );
+    }
+
+    #[test]
+    fn unsupported_reply_has_its_own_status() {
+        let line =
+            r#"{"kind":"reply","id":3,"reply":{"status":"unsupported","message":"send_like"}}"#;
+        let frame: BridgeFrame = serde_json::from_str(line).expect("deserialize frame");
+        let expected = BridgeFrame::Reply {
+            id: 3,
+            reply: RpcReply::Unsupported {
+                message: "send_like".into(),
+            },
+        };
+        assert_eq!(frame, expected);
     }
 }

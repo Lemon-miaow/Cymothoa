@@ -11,8 +11,9 @@ use base64::Engine as _;
 use bridge::{BridgeHandle, ChatType, RpcCall};
 use control::{ConversationId, MediaConfig, MediaView, MessageSegment, MessageView, OutSegment};
 use futures_util::StreamExt;
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::EngineError;
 use crate::identity::resolve_uin_to_uid;
@@ -21,6 +22,15 @@ use crate::store::EngineStore;
 use crate::transcode::{VideoMeta, prepare_outbound_audio, prepare_outbound_video};
 
 const MEDIA_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const RELAY_CHUNK_BYTES: usize = 512 * 1024;
+const RELAY_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const OUTBOUND_PATH_FIELDS: [(&str, &str); 5] = [
+    ("picElement", "sourcePath"),
+    ("pttElement", "filePath"),
+    ("videoElement", "filePath"),
+    ("videoElement", "thumbPath"),
+    ("fileElement", "filePath"),
+];
 const HTTP_MEDIA_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_REDIRECTS: usize = 5;
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
@@ -31,6 +41,8 @@ const UPLOAD_BYTES_PER_SEC: u64 = 256 * 1024;
 pub const BRIDGE_REPLY_MARGIN: Duration = Duration::from_secs(3);
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Each remote fetch holds one bridge worker while the host downloads, so a few must stay free for other calls.
+static REMOTE_MEDIA_FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
 // Nonblocking keeps a planted FIFO from hanging the open.
 const SAFE_OPEN_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
@@ -762,25 +774,20 @@ pub async fn fetch_media(
         return Err(EngineError::MediaTooLarge(reported_size));
     }
 
-    let source_path = match existing_path {
-        Some(p) if is_regular_non_symlink(Path::new(&p)) => p,
-        _ => download_via_bridge(store, bridge, msg, element_id).await?,
+    let (dest, actual_size, digest) = if bridge.remote_files() {
+        pull_remote_media(store, bridge, msg, element_id, &cache_root, cfg).await?
+    } else {
+        copy_local_media(
+            store,
+            bridge,
+            msg,
+            element_id,
+            cache_root,
+            cfg,
+            existing_path,
+        )
+        .await?
     };
-    if is_inside_upload_dir(Path::new(&source_path), cfg) {
-        return Err(EngineError::NotFound(
-            "media source lies in the writable upload_dir".into(),
-        ));
-    }
-
-    let src = PathBuf::from(source_path);
-    let max_bytes = cfg.max_file_bytes;
-    let msg_id = msg.native_msg_id;
-    let el_owned = element_id.to_string();
-    let (dest, actual_size, digest) = tokio::task::spawn_blocking(move || {
-        copy_and_hash_bounded(&src, &cache_root, msg_id, &el_owned, max_bytes)
-    })
-    .await
-    .map_err(|e| EngineError::Storage(e.to_string()))??;
 
     let view = MediaView {
         native_msg_id: msg.native_msg_id,
@@ -849,6 +856,16 @@ fn copy_and_hash_bounded(
         return Err(EngineError::MediaTooLarge(meta.len()));
     }
 
+    let (tmp_path, final_path) = cache_entry_paths(cache_root, native_msg_id, element_id);
+    let copy_res = stream_copy_and_hash(file, &tmp_path, max_bytes);
+    commit_cache_entry(copy_res, &tmp_path, &final_path)
+}
+
+fn cache_entry_paths(
+    cache_root: &Path,
+    native_msg_id: u64,
+    element_id: &str,
+) -> (PathBuf, PathBuf) {
     let safe_el: String = element_id
         .chars()
         .map(|c| {
@@ -862,16 +879,210 @@ fn copy_and_hash_bounded(
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = cache_root.join(format!(".tmp_{native_msg_id}_{safe_el}_{seq}"));
     let final_path = cache_root.join(format!("{native_msg_id}_{safe_el}.bin"));
-    let copy_res = stream_copy_and_hash(file, &tmp_path, max_bytes);
-    let (written, digest) = match copy_res {
+    (tmp_path, final_path)
+}
+
+fn commit_cache_entry(
+    written: Result<(u64, String), EngineError>,
+    tmp_path: &Path,
+    final_path: &Path,
+) -> Result<(PathBuf, u64, String), EngineError> {
+    let (size, digest) = match written {
         Ok(pair) => pair,
         Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(tmp_path);
             return Err(err);
         }
     };
-    fs::rename(&tmp_path, &final_path)?;
-    Ok((fs::canonicalize(&final_path)?, written, digest))
+    fs::rename(tmp_path, final_path)?;
+    Ok((fs::canonicalize(final_path)?, size, digest))
+}
+
+async fn copy_local_media(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    msg: &MessageView,
+    element_id: &str,
+    cache_root: PathBuf,
+    cfg: &MediaConfig,
+    existing_path: Option<String>,
+) -> Result<(PathBuf, u64, String), EngineError> {
+    let source_path = match existing_path {
+        Some(p) if is_regular_non_symlink(Path::new(&p)) => p,
+        _ => download_via_bridge(store, bridge, msg, element_id).await?,
+    };
+    if is_inside_upload_dir(Path::new(&source_path), cfg) {
+        return Err(EngineError::NotFound(
+            "media source lies in the writable upload_dir".into(),
+        ));
+    }
+    let src = PathBuf::from(source_path);
+    let max_bytes = cfg.max_file_bytes;
+    let msg_id = msg.native_msg_id;
+    let el_owned = element_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        copy_and_hash_bounded(&src, &cache_root, msg_id, &el_owned, max_bytes)
+    })
+    .await
+    .map_err(|e| EngineError::Storage(e.to_string()))?
+}
+
+async fn pull_remote_media(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    msg: &MessageView,
+    element_id: &str,
+    cache_root: &Path,
+    cfg: &MediaConfig,
+) -> Result<(PathBuf, u64, String), EngineError> {
+    let _slot = REMOTE_MEDIA_FETCHES
+        .acquire()
+        .await
+        .map_err(|_| EngineError::NotReady("media fetch limiter closed".into()))?;
+    let remote = download_via_bridge(store, bridge, msg, element_id).await?;
+    let (tmp_path, final_path) = cache_entry_paths(cache_root, msg.native_msg_id, element_id);
+    let pulled = pull_file(bridge, &remote, &tmp_path, cfg.max_file_bytes).await;
+    commit_cache_entry(pulled, &tmp_path, &final_path)
+}
+
+async fn pull_file(
+    bridge: &BridgeHandle,
+    remote: &str,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<(u64, String), EngineError> {
+    let mut out = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dest)
+        .await?;
+    let mut hasher = Sha256::new();
+    let mut offset = 0u64;
+    loop {
+        let call = RpcCall::ReadFile {
+            path: remote.to_string(),
+            offset,
+            length: RELAY_CHUNK_BYTES as u64,
+        };
+        let reply = bridge.call(call, RELAY_RPC_TIMEOUT).await?;
+        let size = reply
+            .get("size")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| EngineError::Decode("read_file reply missing size".into()))?;
+        if size > max_bytes {
+            return Err(EngineError::MediaTooLarge(size));
+        }
+        if offset >= size {
+            break;
+        }
+        let chunk = decode_chunk(&reply)?;
+        if chunk.is_empty() {
+            return Err(EngineError::NotFound("bridge file ended early".into()));
+        }
+        offset += chunk.len() as u64;
+        if offset > size {
+            return Err(EngineError::Decode("bridge file grew while reading".into()));
+        }
+        out.write_all(&chunk).await?;
+        hasher.update(&chunk);
+    }
+    out.flush().await?;
+    Ok((offset, hex::encode(hasher.finalize())))
+}
+
+fn decode_chunk(reply: &Value) -> Result<Vec<u8>, EngineError> {
+    let data = reply
+        .get("data")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| EngineError::Decode(format!("invalid read_file chunk: {e}")))
+}
+
+/// Copies the files outbound elements name over to a bridge that keeps its own filesystem.
+pub async fn relay_outbound_files(
+    bridge: &BridgeHandle,
+    elements: &mut [Value],
+) -> Result<(), EngineError> {
+    if !bridge.remote_files() {
+        return Ok(());
+    }
+    for el in elements.iter_mut() {
+        keep_local_file_name(el);
+        for (element, field) in OUTBOUND_PATH_FIELDS {
+            let Some(slot) = el.get_mut(element).and_then(|e| e.get_mut(field)) else {
+                continue;
+            };
+            let Some(local) = slot.as_str().filter(|s| !s.is_empty()).map(str::to_string) else {
+                continue;
+            };
+            *slot = Value::String(push_file(bridge, Path::new(&local)).await?);
+        }
+    }
+    Ok(())
+}
+
+/// Returns the path the host can open for a staged file, copying it over when the bridge keeps its own filesystem.
+pub async fn relay_staged_file(
+    bridge: &BridgeHandle,
+    staged: &StagedFile,
+) -> Result<String, EngineError> {
+    if !bridge.remote_files() {
+        return Ok(staged.path.clone());
+    }
+    push_file(bridge, Path::new(&staged.path)).await
+}
+
+// The bridge-side copy gets a generated name, so an unnamed file keeps its local one.
+fn keep_local_file_name(el: &mut Value) {
+    let Some(file) = el.get_mut("fileElement") else {
+        return;
+    };
+    let named = file
+        .get("fileName")
+        .and_then(Value::as_str)
+        .is_some_and(|n| !n.is_empty());
+    let local = file
+        .get("filePath")
+        .and_then(Value::as_str)
+        .and_then(|p| Path::new(p).file_name())
+        .map(|n| n.to_string_lossy().into_owned());
+    if let (false, Some(name)) = (named, local) {
+        file["fileName"] = Value::String(name);
+    }
+}
+
+async fn push_file(bridge: &BridgeHandle, local: &Path) -> Result<String, EngineError> {
+    let ext = staged_extension(local).to_string();
+    let mut file = tokio::fs::File::open(local).await?;
+    let mut remote = String::new();
+    let mut offset = 0u64;
+    loop {
+        let mut chunk = Vec::with_capacity(RELAY_CHUNK_BYTES);
+        (&mut file)
+            .take(RELAY_CHUNK_BYTES as u64)
+            .read_to_end(&mut chunk)
+            .await?;
+        let call = RpcCall::WriteFile {
+            path: remote,
+            ext: ext.clone(),
+            offset,
+            data: base64::engine::general_purpose::STANDARD.encode(&chunk),
+        };
+        let reply = bridge.call(call, RELAY_RPC_TIMEOUT).await?;
+        remote = reply
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| EngineError::Decode("write_file reply missing path".into()))?
+            .to_string();
+        offset += chunk.len() as u64;
+        if chunk.len() < RELAY_CHUNK_BYTES {
+            return Ok(remote);
+        }
+    }
 }
 
 fn stream_copy_and_hash(
@@ -990,8 +1201,12 @@ async fn download_via_bridge(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
-    use bridge::BridgeServer;
+    use bridge::{BridgeEvent, BridgeFrame, BridgeServer, RpcReply};
+    use tokio::io::AsyncBufReadExt;
+    use tokio::net::UnixStream;
+    use tokio::task::JoinHandle;
 
     use super::*;
 
@@ -1278,5 +1493,221 @@ mod tests {
             assert!(matches!(res, Err(EngineError::NotFound(_))));
         }
         let _ = fs::remove_dir_all(&stage);
+    }
+
+    type RemoteFiles = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+    const REMOTE_READ_CAP: usize = 100;
+
+    async fn remote_bridge(label: &str, files: RemoteFiles) -> (BridgeHandle, Vec<JoinHandle<()>>) {
+        let sock = temp_path(label, "sock");
+        let (server, handle, mut events) = BridgeServer::bind(&sock).expect("bind");
+        let server_task = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        let client = UnixStream::connect(&sock).await.expect("connect");
+        let (r, mut w) = client.into_split();
+        let hello = serde_json::to_string(&BridgeFrame::Event(BridgeEvent::Hello { protocol: 1 }))
+            .expect("json");
+        w.write_all(format!("{hello}\n").as_bytes())
+            .await
+            .expect("hello");
+        let _ = events.recv().await;
+        let host_task = tokio::spawn(serve_remote_files(r, w, files));
+        (handle.with_remote_files(), vec![server_task, host_task])
+    }
+
+    async fn serve_remote_files(
+        r: tokio::net::unix::OwnedReadHalf,
+        mut w: tokio::net::unix::OwnedWriteHalf,
+        files: RemoteFiles,
+    ) {
+        let mut reader = tokio::io::BufReader::new(r);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let frame: BridgeFrame = serde_json::from_str(line.trim()).expect("frame");
+            line.clear();
+            let BridgeFrame::Call { id, call } = frame else {
+                continue;
+            };
+            let reply = remote_reply(call, &files);
+            let out = serde_json::to_string(&BridgeFrame::Reply { id, reply }).expect("json");
+            w.write_all(format!("{out}\n").as_bytes())
+                .await
+                .expect("reply");
+        }
+    }
+
+    fn remote_reply(call: RpcCall, files: &RemoteFiles) -> RpcReply {
+        let mut files = files.lock().expect("files");
+        match call {
+            RpcCall::WriteFile {
+                path,
+                ext,
+                offset,
+                data,
+            } => remote_write(&mut files, path, &ext, offset, &data),
+            RpcCall::ReadFile {
+                path,
+                offset,
+                length,
+            } => remote_read(&files, &path, offset, length),
+            RpcCall::DownloadRichMedia { params } => {
+                assert_eq!(params["msgId"], "77");
+                RpcReply::Ok {
+                    data: json!({ "filePath": "/device/qq/77.bin" }),
+                }
+            }
+            other => RpcReply::Err {
+                message: format!("unexpected {other:?}"),
+            },
+        }
+    }
+
+    fn remote_write(
+        files: &mut HashMap<String, Vec<u8>>,
+        path: String,
+        ext: &str,
+        offset: u64,
+        data: &str,
+    ) -> RpcReply {
+        let path = if path.is_empty() {
+            format!("/device/up/{}.{ext}", files.len())
+        } else {
+            path
+        };
+        let body = files.entry(path.clone()).or_default();
+        if body.len() as u64 != offset {
+            return RpcReply::Err {
+                message: "offset".into(),
+            };
+        }
+        let chunk = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .expect("b64");
+        body.extend_from_slice(&chunk);
+        RpcReply::Ok {
+            data: json!({ "path": path }),
+        }
+    }
+
+    fn remote_read(
+        files: &HashMap<String, Vec<u8>>,
+        path: &str,
+        offset: u64,
+        length: u64,
+    ) -> RpcReply {
+        let Some(body) = files.get(path) else {
+            return RpcReply::Err {
+                message: "missing".into(),
+            };
+        };
+        let start = usize::try_from(offset).expect("offset");
+        let len = usize::try_from(length)
+            .expect("length")
+            .min(REMOTE_READ_CAP);
+        let end = (start + len).min(body.len());
+        let data = base64::engine::general_purpose::STANDARD.encode(&body[start..end]);
+        RpcReply::Ok {
+            data: json!({ "data": data, "size": body.len() }),
+        }
+    }
+
+    #[tokio::test]
+    async fn relays_each_outbound_file_in_chunks() {
+        let files = RemoteFiles::default();
+        let (bridge, tasks) = remote_bridge("relay", Arc::clone(&files)).await;
+        let local = temp_path("relay_src", "png");
+        let body: Vec<u8> = (0..RELAY_CHUNK_BYTES + 300)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(&local, &body).expect("write");
+        let local_str = local.to_string_lossy().into_owned();
+        let mut elements = vec![
+            json!({ "elementType": 2, "picElement": { "sourcePath": local_str } }),
+            json!({ "elementType": 3, "fileElement": { "filePath": local_str, "fileName": "" } }),
+            json!({ "elementType": 5, "videoElement": { "filePath": "", "thumbPath": "" } }),
+        ];
+
+        relay_outbound_files(&bridge, &mut elements)
+            .await
+            .expect("relay");
+
+        assert_eq!(elements[0]["picElement"]["sourcePath"], "/device/up/0.png");
+        assert_eq!(elements[1]["fileElement"]["filePath"], "/device/up/1.png");
+        let local_name = local.file_name().expect("name").to_string_lossy();
+        assert_eq!(elements[1]["fileElement"]["fileName"], local_name.as_ref());
+        assert_eq!(elements[2]["videoElement"]["thumbPath"], "");
+        let files = files.lock().expect("files");
+        assert_eq!(files.len(), 2);
+        assert!(files.values().all(|f| *f == body));
+        tasks.iter().for_each(JoinHandle::abort);
+        let _ = fs::remove_file(&local);
+    }
+
+    #[tokio::test]
+    async fn local_bridges_keep_engine_paths() {
+        let sock = temp_path("norelay", "sock");
+        let (_server, handle, _events) = BridgeServer::bind(&sock).expect("bind");
+        let mut elements = vec![json!({ "picElement": { "sourcePath": "/var/x.png" } })];
+        relay_outbound_files(&handle, &mut elements)
+            .await
+            .expect("no-op");
+        assert_eq!(elements[0]["picElement"]["sourcePath"], "/var/x.png");
+    }
+
+    #[tokio::test]
+    async fn pulls_remote_downloads_into_the_cache() {
+        let db = temp_path("pull", "redb");
+        let (base, cfg) = split_dirs("pull");
+        let store = EngineStore::open(&db).expect("open store");
+        let body: Vec<u8> = (0..(REMOTE_READ_CAP * 3 + 7))
+            .map(|i| (i % 13) as u8)
+            .collect();
+        let files = RemoteFiles::default();
+        files
+            .lock()
+            .expect("files")
+            .insert("/device/qq/77.bin".into(), body.clone());
+        let (bridge, tasks) = remote_bridge("pull_host", files).await;
+        let msg = file_message(Some("/etc/hosts".into()), body.len() as u64);
+
+        let view = fetch_media(&store, &bridge, &cfg, &msg, "e1")
+            .await
+            .expect("fetch");
+
+        assert_eq!(fs::read(&view.local_path).expect("cached"), body);
+        assert_eq!(view.size, body.len() as u64);
+        assert_eq!(
+            view.sha256.as_deref(),
+            Some(hex::encode(Sha256::digest(&body)).as_str())
+        );
+        tasks.iter().for_each(JoinHandle::abort);
+        let _ = fs::remove_file(&db);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn refuses_oversized_remote_downloads_without_leftovers() {
+        let db = temp_path("pullbig", "redb");
+        let (base, cfg) = split_dirs("pullbig");
+        let store = EngineStore::open(&db).expect("open store");
+        let files = RemoteFiles::default();
+        files
+            .lock()
+            .expect("files")
+            .insert("/device/qq/77.bin".into(), vec![1; 2000]);
+        let (bridge, tasks) = remote_bridge("pullbig_host", files).await;
+
+        let err = fetch_media(&store, &bridge, &cfg, &file_message(None, 10), "e1")
+            .await
+            .expect_err("larger than max_file_bytes");
+
+        assert!(matches!(err, EngineError::MediaTooLarge(2000)));
+        let cache = fs::read_dir(base.join("cache")).expect("cache").count();
+        assert_eq!(cache, 0);
+        tasks.iter().for_each(JoinHandle::abort);
+        let _ = fs::remove_file(&db);
+        let _ = fs::remove_dir_all(&base);
     }
 }

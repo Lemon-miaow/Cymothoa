@@ -1,0 +1,223 @@
+package ipc.wire;
+
+import ipc.wire.core.CallbackShape;
+import ipc.wire.core.HostCall;
+import ipc.wire.core.HostException;
+import ipc.wire.core.Marshal;
+import ipc.wire.core.PushWatch;
+import ipc.wire.core.Trees;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Predicate;
+
+/** Watch-side versions of the desktop bridge's composite helper calls and of host calls the watch kernel lacks. */
+final class HelperRpc {
+    private static final long PUSH_WAIT_MS = 8000;
+    private static final int NOTIFY_PAGE = 14;
+    private static final int INFO_SOURCE_DATACARD = 2;
+    private static final String ROOT_FOLDER = "/";
+    private static final String NEEDS_COOKIES = "web cookies (pskey), which the watch kernel cannot issue";
+
+    private final Bridge bridge;
+    private final Services services;
+    private final ContactRpc contacts;
+
+    HelperRpc(Bridge bridge, Services services, ContactRpc contacts) {
+        this.bridge = bridge;
+        this.services = services;
+        this.contacts = contacts;
+    }
+
+    Object helper(String fn, List<Object> args) throws Exception {
+        switch (fn) {
+            case "getFriendsWithCategory": return contacts.friendsWithCategory();
+            case "getUserDetail": return userDetail(text(args, 0), text(args, 1));
+            case "getGroupDetail": return groupDetail(text(args, 0));
+            case "getGroupShutList": return groupShutList(text(args, 0));
+            case "getSystemMsg": return systemMsg();
+            case "getGroupFsInfo": return groupFsInfo(text(args, 0));
+            case "getGroupFileList": return groupFileList(text(args, 0), Trees.object(arg(args, 1)));
+            case "forwardSingle": return forwardSingle(args);
+            case "getPskey": throw HostException.unsupported("cookies and csrf tokens", NEEDS_COOKIES);
+            case "sendPoke": throw HostException.unsupported("poke", "the watch kernel has no nudge call");
+            case "getGroupBulletins":
+            case "publishGroupBulletin":
+            case "deleteGroupBulletin": throw HostException.unsupported("group notices", NEEDS_COOKIES);
+            case "ocrImage": throw HostException.unsupported("image OCR", "the watch kernel has no OCR call");
+            default: throw new HostException("unimplemented helper: " + fn);
+        }
+    }
+
+    /** Returns the substitute result for a host call the watch kernel lacks, or null to call the host as-is. */
+    Object substitute(String service, String fn) throws Exception {
+        switch (service + "." + fn) {
+            case "msg.getOnLineDev": return onlineDevices();
+            case "group.fetchGroupEssenceListV2": throw HostException.unsupported("group essence list", NEEDS_COOKIES);
+            case "group.getGroupHonorList": throw HostException.unsupported("group honor list", NEEDS_COOKIES);
+            case "profile.modifySelfProfile":
+                throw HostException.unsupported("editing the account profile", "the watch app never edits it");
+            default: break;
+        }
+        if ("profile_like".equals(service)) {
+            throw HostException.unsupported("profile likes", "the watch kernel has no like service");
+        }
+        return null;
+    }
+
+    private Object userDetail(String uid, String uin) throws Exception {
+        Object core = contacts.coreAndBaseInfo(Collections.singletonList(uid)).get(uid);
+        Object detail = profileDetail(uin);
+        if (core == null && detail == null) {
+            throw new HostException("profile of " + uin + " not available from the host");
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("uin", uin);
+        out.put("uid", uid);
+        out.put("core", core);
+        out.put("detail", detail);
+        return out;
+    }
+
+    // The detail lookup only adds fields the core profile lacks, so its failure leaves the core answer standing.
+    private Object profileDetail(String uin) {
+        try {
+            Object[] args = services.callArgs("profile", "getUserDetailInfoByUin", uin);
+            return HostCall.code(args) == 0 && args.length > 2 ? Marshal.toTree(args[2]) : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private Object groupDetail(String groupCode) throws Exception {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("summary", cachedGroup(groupCode));
+        try (PushWatch<Map<String, Object>>.Subscription pushes = bridge.groupDetails.subscribe()) {
+            failIfRejected(services.callArgs("group", "getGroupDetailInfo", groupCode, INFO_SOURCE_DATACARD),
+                    "getGroupDetailInfo");
+            out.put("detail", pushes.await(field("groupCode", groupCode), PUSH_WAIT_MS));
+        }
+        if (out.get("summary") == null && out.get("detail") == null) {
+            throw new HostException("group " + groupCode + " not found");
+        }
+        return out;
+    }
+
+    private Object cachedGroup(String groupCode) throws Exception {
+        Object cached = bridge.groups.latest();
+        Object groups = cached != null ? Marshal.toTree(cached) : contacts.groups();
+        for (Object group : Trees.list(groups)) {
+            if (groupCode.equals(Trees.string(Trees.object(group), "groupCode"))) {
+                return group;
+            }
+        }
+        return null;
+    }
+
+    private Object groupShutList(String groupCode) throws Exception {
+        Object[] args = services.callArgs("group", "getAllMemberList", groupCode, false);
+        failIfRejected(args, "getAllMemberList");
+        Map<String, Object> result = Trees.object(Marshal.toTree(args.length > 2 ? args[2] : null));
+        long now = System.currentTimeMillis() / 1000;
+        List<Object> muted = new ArrayList<>();
+        for (Object member : Trees.object(result, "infos").values()) {
+            if (Trees.number(Trees.object(member), "shutUpTime", 0) > now) {
+                muted.add(member);
+            }
+        }
+        return muted;
+    }
+
+    private Object systemMsg() throws Exception {
+        try (PushWatch<Map<String, Object>>.Subscription pushes = bridge.groupNotifies.subscribe()) {
+            failIfRejected(services.callArgs("group", "getSingleScreenNotifies", false, 0, NOTIFY_PAGE),
+                    "getSingleScreenNotifies");
+            return require(pushes.await(any(), PUSH_WAIT_MS), "group system messages");
+        }
+    }
+
+    private Object groupFsInfo(String groupCode) throws Exception {
+        Object[] space = services.callArgs("rich_media", "getGroupSpace", groupCode);
+        failIfRejected(space, "getGroupSpace");
+        Map<String, Object> spaceTree = CallbackShape.toTree("IGroupSpaceCallback", space);
+        failIfNested(Trees.object(spaceTree, "groupSpaceResult"), "getGroupSpace");
+        Object[] counts = services.callArgs("rich_media", "batchGetGroupFileCount", Collections.singletonList(groupCode));
+        failIfRejected(counts, "batchGetGroupFileCount");
+        List<Object> perGroup = Trees.list(Marshal.toTree(counts.length > 3 ? counts[3] : null));
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("space", spaceTree);
+        out.put("fileCount", perGroup.isEmpty() ? 0 : perGroup.get(0));
+        return out;
+    }
+
+    private Object groupFileList(String groupCode, Map<String, Object> form) throws Exception {
+        Map<String, Object> request = new LinkedHashMap<>(form);
+        if (Trees.string(request, "folderId").isEmpty()) {
+            request.put("folderId", ROOT_FOLDER);
+        }
+        try (PushWatch<Map<String, Object>>.Subscription pushes = bridge.fileLists.subscribe()) {
+            Object reqId = services.callArgs("rich_media", "getGroupFileList", groupCode, request)[0];
+            Map<String, Object> list = require(pushes.await(field("reqId", String.valueOf(reqId)), PUSH_WAIT_MS),
+                    "group file list");
+            failIfNested(list, "getGroupFileList");
+            return list;
+        }
+    }
+
+    private Object forwardSingle(List<Object> args) throws Exception {
+        return services.callTree("msg", "forwardMsg", Collections.singletonList(arg(args, 0)), arg(args, 1),
+                Collections.singletonList(arg(args, 2)), Collections.emptyMap());
+    }
+
+    private Object onlineDevices() throws Exception {
+        try (PushWatch<List<Object>>.Subscription pushes = bridge.devices.subscribe()) {
+            failIfRejected(services.callArgs("msg", "getOnLineDev"), "getOnLineDev");
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("result", 0);
+            out.put("onLineDev", require(pushes.await(any(), PUSH_WAIT_MS), "online device list"));
+            return out;
+        }
+    }
+
+    private static <T> Predicate<T> any() {
+        return value -> true;
+    }
+
+    private static Predicate<Map<String, Object>> field(String key, String expected) {
+        return tree -> expected.equals(Trees.string(tree, key));
+    }
+
+    private static <T> T require(T pushed, String what) throws HostException {
+        if (pushed == null) {
+            throw new HostException(what + " did not arrive from the host within " + PUSH_WAIT_MS + " ms");
+        }
+        return pushed;
+    }
+
+    private static void failIfRejected(Object[] callbackArgs, String what) throws HostException {
+        int code = HostCall.code(callbackArgs);
+        if (code != 0) {
+            throw new HostException(what + " failed: " + code + " " + HostCall.message(callbackArgs));
+        }
+    }
+
+    private static void failIfNested(Map<String, Object> result, String what) throws HostException {
+        long code = Trees.number(result, "retCode", 0);
+        if (code != 0) {
+            String wording = Trees.string(result, "clientWording");
+            throw new HostException(what + " failed: " + code + " " + (wording.isEmpty() ? Trees.string(result, "retMsg") : wording));
+        }
+    }
+
+    private static Object arg(List<Object> args, int i) {
+        return i < args.size() ? args.get(i) : null;
+    }
+
+    private static String text(List<Object> args, int i) {
+        Object v = arg(args, i);
+        return v == null ? "" : String.valueOf(v);
+    }
+}

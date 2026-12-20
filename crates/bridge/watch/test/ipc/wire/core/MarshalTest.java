@@ -35,7 +35,7 @@ final class MarshalTest {
         readsNestedRecordsListsAndMaps();
         roundTripsThroughText();
         convertsEnumsAndScalars();
-        keepsDefaultsForMalformedFields();
+        rejectsMalformedFields();
         guardsRecursion();
         namesCallbackArguments();
     }
@@ -108,11 +108,20 @@ final class MarshalTest {
         raises(IllegalArgumentException.class, null, () -> Marshal.fromTree("x", Member.class), "record from string");
     }
 
-    private static void keepsDefaultsForMalformedFields() {
-        Text t = (Text) Marshal.fromTree(Json.parse("{\"atUid\":\"all\",\"atType\":1,\"content\":null}"), Text.class);
-        equal(0L, t.atUid, "unparsable long keeps default");
+    private static void rejectsMalformedFields() {
+        raises(IllegalArgumentException.class, "Text.atUid",
+                () -> Marshal.fromTree(Json.parse("{\"atUid\":\"all\",\"atType\":1}"), Text.class),
+                "unparsable long names its field");
+        raises(IllegalArgumentException.class, "none of the fields",
+                () -> Marshal.fromTree(Json.parse("{\"nick\":\"x\",\"eMail\":\"y\"}"), Text.class),
+                "record without any known field");
+        Text t = (Text) Marshal.fromTree(Json.parse("{\"atUid\":\"\",\"atType\":1,\"content\":null}"), Text.class);
+        equal(0L, t.atUid, "empty long keeps default");
         equal(1, t.atType, "sibling field still set");
-        equal(null, t.content, "explicit null applied");
+        equal("", t.content, "null keeps default");
+        Text blank = (Text) Marshal.fromTree(Json.parse("{\"atNtUid\":\"\"}"), Text.class);
+        equal("", blank.atNtUid, "empty string applied to string field");
+        check(Marshal.fromTree(Collections.emptyMap(), Text.class) instanceof Text, "empty record allowed");
     }
 
     private static void guardsRecursion() {
@@ -129,12 +138,9 @@ final class MarshalTest {
         for (int i = 0; i < 100; i++) {
             deep.append('}');
         }
-        Node parsed = (Node) Marshal.fromTree(Json.parse(deep.toString()), Node.class);
-        int depth = 0;
-        for (Node n = parsed; n != null; n = n.next) {
-            depth++;
-        }
-        check(depth < 100, "deep input truncated by depth guard, depth=" + depth);
+        Object parsed = Json.parse(deep.toString());
+        raises(IllegalArgumentException.class, "Node.next: value nested too deep",
+                () -> Marshal.fromTree(parsed, Node.class), "deep input refused by depth guard");
     }
 
     private static void namesCallbackArguments() {
@@ -151,5 +157,14 @@ final class MarshalTest {
         equal(true, other.get("arg3"), "positional boolean");
         List<Object> listTree = Trees.list(msgs, "msgList");
         equal(1, listTree.size(), "callback list marshalled");
+        Map<String, Object> latest = CallbackShape.toTree("IGetAioFirstViewLatestMsgCallback", new Object[] {0, "", list, true});
+        equal(Arrays.asList("result", "errMsg", "msgList", "needContinue"), new ArrayList<>(latest.keySet()),
+                "latest messages names");
+        Map<String, Object> folder = CallbackShape.toTree("IGroupItemCallback", new Object[] {0, "", null});
+        equal(Arrays.asList("result", "errMsg", "resultWithGroupItem"), new ArrayList<>(folder.keySet()),
+                "group item names");
+        Map<String, Object> counts = CallbackShape.toTree("IBatchGroupFileCountCallback",
+                new Object[] {0, "", new ArrayList<>(Collections.singletonList(5L)), new ArrayList<>(Collections.singletonList(3))});
+        equal(Collections.singletonList(3), counts.get("groupFileCounts"), "file count names");
     }
 }

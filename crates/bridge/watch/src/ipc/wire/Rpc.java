@@ -11,14 +11,18 @@ import java.util.Map;
 final class Rpc {
     private final Bridge bridge;
     private final Services services;
+    private final MediaRpc media;
     private final MessageRpc messages;
     private final ContactRpc contacts;
+    private final HelperRpc helpers;
 
     Rpc(Bridge bridge) {
         this.bridge = bridge;
         this.services = new Services(bridge);
-        this.messages = new MessageRpc(bridge, services);
+        this.media = new MediaRpc(bridge, services);
+        this.messages = new MessageRpc(bridge, services, media);
         this.contacts = new ContactRpc(bridge, services);
+        this.helpers = new HelperRpc(bridge, services, contacts);
     }
 
     Object dispatch(Map<String, Object> call) throws Exception {
@@ -27,12 +31,14 @@ final class Rpc {
             case "get_login_state": return bridge.state.snapshot();
             case "get_login_list": return Collections.singletonMap("LocalLoginInfoList", Collections.emptyList());
             case "refresh_qr": return Collections.singletonMap("result", bridge.refreshQr());
-            case "quick_login": throw new HostException("quick login unsupported on watch host");
+            case "quick_login": throw HostException.unsupported("quick login", "the watch app signs in by QR code only");
             case "send_msg": return messages.sendMsg(call);
             case "recall_msg": return recallMsg(call);
             case "get_multi_msg": return multiMsg(call);
             case "multi_forward": return messages.multiForward(call);
-            case "download_rich_media": throw new HostException("media download unsupported on watch host");
+            case "download_rich_media": return media.download(Trees.object(call, "params"));
+            case "read_file": return media.read(call);
+            case "write_file": return media.write(call);
             case "uid_to_uin": return contacts.uidToUin(Trees.list(call, "uids"));
             case "uin_to_uid": return contacts.uinToUid(Trees.list(call, "uins"));
             case "get_self_info": return contacts.selfInfo();
@@ -59,6 +65,13 @@ final class Rpc {
     private Object serviceCall(Map<String, Object> call) throws Exception {
         String service = Trees.string(call, "service");
         String fn = Trees.string(call, "fn_name");
+        if ("helper".equals(service)) {
+            return helpers.helper(fn, Trees.list(call, "args"));
+        }
+        Object substitute = helpers.substitute(service, fn);
+        if (substitute != null) {
+            return substitute;
+        }
         Object target = services.get(service);
         if (target == null) {
             throw new HostException("host method unavailable: " + service + "." + fn);

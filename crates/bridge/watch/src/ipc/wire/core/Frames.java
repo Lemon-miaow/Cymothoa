@@ -46,6 +46,14 @@ public final class Frames {
         return reply(id, reply);
     }
 
+    public static String replyFailure(long id, Throwable cause, String message) {
+        boolean unsupported = cause instanceof HostException && ((HostException) cause).isUnsupported();
+        Map<String, Object> reply = new LinkedHashMap<>();
+        reply.put("status", unsupported ? "unsupported" : "err");
+        reply.put("message", message);
+        return reply(id, reply);
+    }
+
     private static String reply(long id, Map<String, Object> reply) {
         Map<String, Object> frame = new LinkedHashMap<>();
         frame.put("kind", "reply");

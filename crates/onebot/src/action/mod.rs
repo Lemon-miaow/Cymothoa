@@ -148,6 +148,7 @@ pub(crate) fn map_ctrl_err(err: ControlError) -> OneBotResponse {
                 control::ErrorCode::InvalidArgument => 1400,
                 control::ErrorCode::NotFound => 1404,
                 control::ErrorCode::LimitExceeded => 1429,
+                control::ErrorCode::Unsupported => 1501,
                 _ => 1500,
             };
             OneBotResponse::err(retcode, message)
@@ -168,6 +169,20 @@ mod tests {
         assert_eq!(
             strip_action_suffix("send_group_msg_async"),
             "send_group_msg"
+        );
+    }
+
+    #[test]
+    fn host_unsupported_errors_become_1501() {
+        let remote = |code| ControlError::Remote {
+            code,
+            message: "poke is not supported by the watch host".into(),
+        };
+        let resp = map_ctrl_err(remote(control::ErrorCode::Unsupported));
+        assert_eq!(resp.retcode, 1501);
+        assert_eq!(
+            map_ctrl_err(remote(control::ErrorCode::BridgeFailed)).retcode,
+            1500
         );
     }
 }

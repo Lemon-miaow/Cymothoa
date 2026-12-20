@@ -2,7 +2,7 @@ package ipc.wire;
 
 import ipc.wire.core.HostCall;
 import ipc.wire.core.HostException;
-import ipc.wire.core.Marshal;
+import ipc.wire.core.OutboundMedia;
 import ipc.wire.core.Reflect;
 import ipc.wire.core.Trees;
 
@@ -20,15 +20,15 @@ import java.util.concurrent.TimeoutException;
 final class MessageRpc {
     private static final long SEND_WAIT_MS = 15_000;
     private static final int ELEMENT_REPLY = 7;
-    private static final int ELEMENT_PIC = 2;
-    private static final int ELEMENT_VIDEO = 5;
 
     private final Bridge bridge;
     private final Services services;
+    private final MediaRpc media;
 
-    MessageRpc(Bridge bridge, Services services) {
+    MessageRpc(Bridge bridge, Services services, MediaRpc media) {
         this.bridge = bridge;
         this.services = services;
+        this.media = media;
     }
 
     Object sendMsg(Map<String, Object> call) throws Exception {
@@ -69,15 +69,16 @@ final class MessageRpc {
         }
     }
 
-    private List<Object> prepareElements(List<Object> elements, Map<String, Object> contact) throws HostException {
+    private List<Object> prepareElements(List<Object> elements, Map<String, Object> contact) throws Exception {
         List<Object> out = new ArrayList<>(elements.size());
         for (Object item : elements) {
             Map<String, Object> el = Trees.object(item);
             long type = Trees.number(el, "elementType", -1);
-            if (type >= ELEMENT_PIC && type <= ELEMENT_VIDEO) {
-                throw new HostException("media send unsupported on watch host");
+            if (OutboundMedia.handles(type)) {
+                out.add(media.outbound().prepare(el));
+            } else {
+                out.add(type == ELEMENT_REPLY ? withReplySource(el, contact) : item);
             }
-            out.add(type == ELEMENT_REPLY ? withReplySource(el, contact) : item);
         }
         return out;
     }
@@ -90,7 +91,7 @@ final class MessageRpc {
         if (msgId.isEmpty() || !(seq.isEmpty() || "0".equals(seq))) {
             return el;
         }
-        Map<String, Object> target = quotedRecord(contact, msgId);
+        Map<String, Object> target = services.record(contact, msgId, HostCall.CALLBACK_TIMEOUT_MS);
         if (target.isEmpty()) {
             return el;
         }
@@ -101,16 +102,6 @@ final class MessageRpc {
         Map<String, Object> out = new LinkedHashMap<>(el);
         out.put("replyElement", reply);
         return out;
-    }
-
-    private Map<String, Object> quotedRecord(Map<String, Object> contact, String msgId) {
-        try {
-            Object[] args = services.callArgs("msg", "getMsgsByMsgId", contact, Collections.singletonList(msgId));
-            List<Object> records = Trees.list(Marshal.toTree(args.length > 2 ? args[2] : null));
-            return records.isEmpty() ? Collections.<String, Object>emptyMap() : Trees.object(records.get(0));
-        } catch (Exception e) {
-            return Collections.emptyMap();
-        }
     }
 
     private static void failOnHostError(HostCall call, CompletableFuture<?> confirmed, String what) {

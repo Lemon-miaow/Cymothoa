@@ -3,6 +3,8 @@ package ipc.wire;
 import ipc.wire.core.Frames;
 import ipc.wire.core.LoginState;
 import ipc.wire.core.Marshal;
+import ipc.wire.core.MediaWatch;
+import ipc.wire.core.PushWatch;
 import ipc.wire.core.QrLogin;
 import ipc.wire.core.Reflect;
 import ipc.wire.core.SendWatch;
@@ -31,7 +33,12 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
     final Host host;
     final LoginState state = new LoginState();
     final SendWatch sends = new SendWatch();
+    final MediaWatch media = new MediaWatch();
     final ValueWatch<Object> groups = new ValueWatch<>();
+    final PushWatch<Map<String, Object>> groupDetails = new PushWatch<>();
+    final PushWatch<Map<String, Object>> groupNotifies = new PushWatch<>();
+    final PushWatch<Map<String, Object>> fileLists = new PushWatch<>();
+    final PushWatch<List<Object>> devices = new PushWatch<>();
 
     private final String generation;
     private final Link link;
@@ -145,6 +152,12 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
         }
     }
 
+    void emitTree(String event, Object tree) {
+        if (isCurrent()) {
+            link.send(() -> Frames.encodeLine(Frames.rawEvent(event, tree)));
+        }
+    }
+
     void emitMsgUpdate(Object record) {
         if (record == null || !isCurrent()) {
             return;
@@ -158,6 +171,15 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
         link.send(() -> Frames.encodeLine(Frames.rawEvent("msg_update", tree)));
     }
 
+    void emitMediaDone(Object info) {
+        if (info == null || !isCurrent()) {
+            return;
+        }
+        Map<String, Object> tree = Trees.object(Marshal.toTree(info));
+        media.offer(tree);
+        link.send(() -> Frames.encodeLine(Frames.rawEvent("rich_media_complete", tree)));
+    }
+
     private void emit(String line) {
         if (isCurrent()) {
             link.send(() -> Frames.encodeLine(line));
@@ -169,7 +191,7 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
         try {
             line = Frames.replyOk(call.id, rpc.dispatch(call.body));
         } catch (Throwable e) {
-            line = Frames.replyErr(call.id, describe(e));
+            line = Frames.replyFailure(call.id, e, describe(e));
         }
         byte[] encoded = Frames.encodeLine(line);
         byte[] reply = encoded != null ? encoded : Frames.encodeLine(Frames.replyErr(call.id, "reply exceeds frame limit"));
@@ -232,7 +254,9 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
         if (!host.isLogin(runtime)) {
             awaitingLogout = false;
             if (state.loggedIn()) {
-                announceQr(logout());
+                String heldQr = logout();
+                emit(Frames.event("kicked_offline", Collections.<String, Object>singletonMap("tips", "logged out on host")));
+                announceQr(heldQr);
             }
             return;
         }
@@ -290,6 +314,7 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
         listeners.detach();
         session = null;
         state.sessionLost();
+        emit(Frames.event("session_lost"));
     }
 
     private String logout() {

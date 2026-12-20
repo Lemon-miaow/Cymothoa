@@ -52,9 +52,23 @@ impl ActiveSession {
 #[derive(Clone)]
 pub struct BridgeHandle {
     call_tx: mpsc::Sender<PendingCall>,
+    remote_files: bool,
 }
 
 impl BridgeHandle {
+    /// Marks a bridge that sees its own filesystem, so files cross through `ReadFile`/`WriteFile`.
+    #[must_use]
+    pub fn with_remote_files(self) -> Self {
+        Self {
+            remote_files: true,
+            ..self
+        }
+    }
+
+    pub fn remote_files(&self) -> bool {
+        self.remote_files
+    }
+
     pub async fn call(&self, call: RpcCall, limit: Duration) -> Result<Value, BridgeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.call_tx
@@ -70,6 +84,7 @@ impl BridgeHandle {
         match reply {
             RpcReply::Ok { data } => Ok(data),
             RpcReply::Err { message } => Err(BridgeError::RpcFailed(message)),
+            RpcReply::Unsupported { message } => Err(BridgeError::Unsupported(message)),
         }
     }
 }
@@ -134,7 +149,11 @@ impl BridgeServer {
             event_tx,
             call_rx,
         };
-        Ok((server, BridgeHandle { call_tx }, event_rx))
+        let handle = BridgeHandle {
+            call_tx,
+            remote_files: false,
+        };
+        Ok((server, handle, event_rx))
     }
 
     pub async fn run(mut self) -> Result<(), BridgeError> {

@@ -104,9 +104,13 @@ pub fn normalize_group_info(group_id: u64, raw: &Value) -> Value {
     let group_memo = first_str(&[
         detail.and_then(|d| d.get("fingerMemo")),
         detail.and_then(|d| d.get("richFingerMemo")),
+        detail.and_then(|d| d.get("groupMemo")),
         summary.and_then(|s| s.get("groupMemo")),
     ]);
-    let create_time = first_u64(&[detail.and_then(|d| d.get("createTime"))]);
+    let create_time = first_u64(&[
+        detail.and_then(|d| d.get("createTime")),
+        detail.and_then(|d| d.get("groupCreateTime")),
+    ]);
     let group_level = first_u64(&[detail.and_then(|d| d.get("groupGrade"))]);
     json!({
         "group_id": group_id,
@@ -176,7 +180,7 @@ pub fn normalize_system_msg(raw: &Value) -> Value {
             .unwrap_or_default();
         let entry = json!({
             "request_id": parse_u64(item.get("seq")).unwrap_or(0),
-            "flag": str_field(item, "seq"),
+            "flag": format!("{}|{ntype}|{group_id}", str_field(item, "seq")),
             "group_id": group_id,
             "group_name": group_name,
             "invitor_uid": nested_str(item, "user2", "uid"),
@@ -185,10 +189,10 @@ pub fn normalize_system_msg(raw: &Value) -> Value {
             "message": str_field(item, "postscript"),
             "checked": item.get("status").and_then(Value::as_u64).unwrap_or(1) > 1,
         });
-        if ntype == 1 {
-            invited.push(entry);
-        } else if ntype == 7 {
-            join.push(entry);
+        match ntype {
+            1 => invited.push(entry),
+            5 | 7 => join.push(entry),
+            _ => {}
         }
     }
     json!({ "invited_requests": invited, "join_requests": join })
@@ -335,10 +339,15 @@ pub fn normalize_online_clients(raw: &Value) -> Value {
     let clients: Vec<Value> = devs
         .iter()
         .map(|d| {
+            let kind = first_str(&[d.get("devType"), d.get("subTitle")]);
+            let client_type = parse_u64(d.get("clientType"));
             json!({
                 "app_id": parse_u64(d.get("appId")).unwrap_or(0),
-                "device_name": first_str(&[d.get("devName"), d.get("instanceName")]),
-                "device_kind": first_str(&[d.get("devType"), d.get("subTitle")]),
+                "device_name": first_str(&[d.get("devName"), d.get("instanceName"), d.get("devUid")]),
+                "device_kind": match client_type {
+                    Some(t) if kind.is_empty() => format!("client type {t}"),
+                    _ => kind,
+                },
             })
         })
         .collect();
@@ -394,6 +403,41 @@ mod tests {
             "uploadTime": upload_time, "uploadedSize": uploaded_size, "modifyTime": 1_794_459_011_u64,
         }}]});
         normalize_group_files(1, &raw)["files"][0].clone()
+    }
+
+    #[test]
+    fn system_msg_flags_carry_type_and_group_for_approval() {
+        let raw = json!({ "notifies": [
+            { "type": 7, "seq": "1700000000123", "status": 1, "group": { "groupCode": "555", "groupName": "g" } },
+            { "type": 5, "seq": "9", "status": 2, "group": { "groupCode": "555" } },
+            { "type": 1, "seq": "8", "status": 1, "group": { "groupCode": "556" } },
+            { "type": 8, "seq": "7", "group": { "groupCode": "555" } },
+        ]});
+        let out = normalize_system_msg(&raw);
+        assert_eq!(out["join_requests"][0]["flag"], "1700000000123|7|555");
+        assert_eq!(out["join_requests"][1]["checked"], true);
+        assert_eq!(out["join_requests"].as_array().map(Vec::len), Some(2));
+        assert_eq!(out["invited_requests"][0]["flag"], "8|1|556");
+    }
+
+    #[test]
+    fn online_clients_fall_back_to_watch_device_fields() {
+        let raw =
+            json!({ "onLineDev": [{ "clientType": 65793, "devUid": "d1", "instanceId": 2 }] });
+        let out = normalize_online_clients(&raw);
+        assert_eq!(out["clients"][0]["device_name"], "d1");
+        assert_eq!(out["clients"][0]["device_kind"], "client type 65793");
+    }
+
+    #[test]
+    fn group_info_reads_watch_detail_field_names() {
+        let raw = json!({ "summary": null, "detail": {
+            "groupCode": "123", "groupName": "g", "memberNum": 3, "maxMemberNum": 200,
+            "groupMemo": "memo", "groupCreateTime": 1_700_000_000, "groupGrade": 2 } });
+        let out = normalize_group_info(123, &raw);
+        assert_eq!(out["group_memo"], "memo");
+        assert_eq!(out["group_create_time"], 1_700_000_000_u64);
+        assert_eq!(out["member_count"], 3);
     }
 
     #[test]

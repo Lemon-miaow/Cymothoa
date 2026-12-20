@@ -23,10 +23,11 @@ use crate::error::EngineError;
 use crate::forward::{
     MAX_CUSTOM_FORWARD_NODES, MAX_FORWARD_DEPTH, expand_forward_tree, send_custom_forward,
 };
-use crate::host_result::host_rejection;
+use crate::host_result::{bridge_error_code, host_rejection};
 use crate::identity::{resolve_uid_to_uin, resolve_uin_to_uid};
 use crate::media::{
     BRIDGE_REPLY_MARGIN, PreparedOutbound, duration_ms, fetch_media, prepare_outbound_segments,
+    relay_outbound_files,
 };
 use crate::notice::{
     FRIEND_FLAG_SEP, NoticeDedup, spawn_buddy_req, spawn_group_file_upload,
@@ -47,6 +48,7 @@ pub struct EngineOptions {
     pub bridge_sock: PathBuf,
     pub bridge_payload: Option<PathBuf>,
     pub bridge_access: SocketAccess,
+    pub bridge_remote_files: bool,
     pub control_sock: PathBuf,
     pub outbox_config: OutboxConfig,
     pub media_config: MediaConfig,
@@ -85,6 +87,11 @@ pub async fn run_engine(
     let payload = load_bridge_payload(opts.bridge_payload.as_deref())?;
     let (bridge_server, bridge_handle, mut bridge_events) =
         BridgeServer::bind_with_payload(&opts.bridge_sock, &payload, opts.bridge_access)?;
+    let bridge_handle = if opts.bridge_remote_files {
+        bridge_handle.with_remote_files()
+    } else {
+        bridge_handle
+    };
     let (ctrl_server, mut cmd_rx, event_tx) =
         ControlServer::bind(&opts.control_sock, Arc::clone(&store))?;
 
@@ -202,6 +209,10 @@ fn handle_bridge_event(rt: &mut EngineRuntime, event: BridgeEvent) {
             broadcast_status(rt);
             spawn_fetch_self_nick(rt);
         }
+        BridgeEvent::SessionLost => {
+            rt.login.session_ready = false;
+            broadcast_status(rt);
+        }
         BridgeEvent::KickedOffline { tips } => handle_kicked_offline(rt, tips),
         other => handle_bridge_message_or_notice(rt, other),
     }
@@ -244,7 +255,7 @@ fn handle_bridge_message_or_notice(rt: &mut EngineRuntime, event: BridgeEvent) {
             spawn_group_member_change(&rt.store, &rt.bridge, &rt.event_tx, raw);
         }
         BridgeEvent::GroupFileUpload { raw } => {
-            spawn_group_file_upload(&rt.store, &rt.bridge, &rt.event_tx, raw);
+            spawn_group_file_upload(&rt.store, &rt.bridge, &rt.event_tx, &rt.notice_dedup, raw);
         }
         _ => {}
     }
@@ -283,6 +294,9 @@ fn handle_login_ready(rt: &mut EngineRuntime, uin: &str, uid: String) {
     rt.login.uin = uin.parse::<u64>().ok();
     rt.login.uid = Some(uid.clone());
     rt.login.kicked_tips = None;
+    rt.login.qr_url = None;
+    rt.login.qr_png = None;
+    rt.login.scanned = false;
     if let Some(u) = rt.login.uin {
         let _ = rt.store.identities().put(&[(uid, u)]);
     }
@@ -804,6 +818,9 @@ async fn execute_upload_file(ctx: &AsyncCtx, upload: FileUpload) -> ControlReply
     if let (Some(folder), Some(file_el)) = (upload.folder, elements.first_mut()) {
         file_el["fileElement"]["folderId"] = Value::String(folder);
     }
+    if let Err(e) = relay_outbound_files(&ctx.bridge, &mut elements).await {
+        return err_reply(ErrorCode::BridgeFailed, e.to_string());
+    }
     let wait = prepared.send_wait(RPC_TIMEOUT);
     let call = RpcCall::SendMsg {
         peer,
@@ -1037,11 +1054,23 @@ fn try_encode_stateless_admin(action: &GroupAdminAction) -> Option<(&'static str
             reason,
         } => (
             "approve_group_add",
-            serde_json::json!({ "flag": flag, "sub_type": sub_type, "approve": approve, "reason": reason }),
+            group_approval_payload(flag, sub_type, *approve, reason),
         ),
         _ => return None,
     };
     Some(pair)
+}
+
+// Flags carry `seq|notify type|group`; a bare seq from older events still approves on hosts that only need it.
+fn group_approval_payload(flag: &str, sub_type: &str, approve: bool, reason: &str) -> Value {
+    let mut parts = flag.splitn(3, FRIEND_FLAG_SEP);
+    let seq = parts.next().unwrap_or_default();
+    let notify_type = parts.next().and_then(|t| t.parse::<u64>().ok());
+    let group_id = parts.next().and_then(|g| g.parse::<u64>().ok());
+    serde_json::json!({
+        "flag": seq, "notify_type": notify_type, "group_id": group_id,
+        "sub_type": sub_type, "approve": approve, "reason": reason,
+    })
 }
 
 fn admin_ban_payload(group_id: u64, uid: String, duration_sec: u32) -> (&'static str, Value) {
@@ -1306,7 +1335,7 @@ async fn send_outbox_payload(
         peer.guild_id = gid.to_string();
     }
     let (reply_native, uid_map) = prepare_send_refs(store, bridge, &prepared.segments).await;
-    let elements = encode_out_elements(
+    let mut elements = encode_out_elements(
         &prepared.segments,
         reply_native,
         &uid_map,
@@ -1314,6 +1343,9 @@ async fn send_outbox_payload(
         &prepared.video_meta,
         &prepared.record_secs,
     );
+    relay_outbound_files(bridge, &mut elements)
+        .await
+        .map_err(|e| e.to_string())?;
     let wait = prepared.send_wait(send_timeout);
     let call = RpcCall::SendMsg {
         peer,
@@ -1426,7 +1458,7 @@ async fn conversation_peer(
 async fn call_bridge_ack(bridge: &BridgeHandle, call: RpcCall) -> ControlReply {
     let data = match bridge.call(call, RPC_TIMEOUT).await {
         Ok(data) => data,
-        Err(e) => return err_reply(ErrorCode::BridgeFailed, e.to_string()),
+        Err(e) => return err_reply(bridge_error_code(&e), e.to_string()),
     };
     match host_rejection(&data) {
         Some(reason) => err_reply(ErrorCode::HostRejected, reason),
@@ -1497,6 +1529,18 @@ mod tests {
         assert_eq!(params["req_time"], "1700000000");
         assert!(friend_approval_payload("u_abc", true).is_none());
         assert!(friend_approval_payload("|1700000000", true).is_none());
+    }
+
+    #[test]
+    fn group_approval_splits_seq_type_and_group() {
+        let params = group_approval_payload("1700000000123456|7|123456", "add", false, "no");
+        assert_eq!(params["flag"], "1700000000123456");
+        assert_eq!(params["notify_type"], 7);
+        assert_eq!(params["group_id"], 123_456);
+        assert_eq!(params["reason"], "no");
+        let bare = group_approval_payload("1700000000123456", "add", true, "");
+        assert_eq!(bare["flag"], "1700000000123456");
+        assert!(bare["notify_type"].is_null() && bare["group_id"].is_null());
     }
 
     #[test]
@@ -1644,6 +1688,7 @@ mod tests {
             bridge_sock: base.join("bridge.sock"),
             bridge_payload: None,
             bridge_access: SocketAccess::OwnerOnly,
+            bridge_remote_files: false,
             control_sock: base.join("control.sock"),
             outbox_config: OutboxConfig::default(),
             media_config: MediaConfig::default(),

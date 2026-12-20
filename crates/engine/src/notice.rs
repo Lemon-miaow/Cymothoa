@@ -14,6 +14,16 @@ const MAX_DEDUP_KEYS: usize = 2048;
 const REQ_ME_WAIT_PEER: u64 = 13;
 const BUDDY_CLEAR_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSI_FRIEND_ADD: u64 = 19324;
+// Ordinals of the kernel GroupNotifyMsgType enum.
+const NOTIFY_INVITED_BY_MEMBER: u64 = 1;
+const NOTIFY_INVITE_NEEDS_ADMIN: u64 = 5;
+const NOTIFY_JOIN_NEEDS_ADMIN: u64 = 7;
+const NOTIFY_SET_ADMIN: u64 = 8;
+const NOTIFY_KICKED: u64 = 9;
+const NOTIFY_KICKED_ME: u64 = 10;
+const NOTIFY_LEFT: u64 = 11;
+const NOTIFY_ADMIN_REMOVED: u64 = 12;
+const NOTIFY_ADMIN_REMOVED_ADMIN: u64 = 13;
 /// Joins the requester uid and request time inside a friend request flag.
 pub const FRIEND_FLAG_SEP: char = '|';
 
@@ -135,13 +145,20 @@ pub fn spawn_group_member_change(
     });
 }
 
-/// Decodes group file upload notifications into NoticeEvent::GroupUpload.
+/// Decodes host group file items into NoticeEvent::GroupUpload, sharing dedup with file messages.
 pub fn spawn_group_file_upload(
     store: &Arc<EngineStore>,
     bridge: &BridgeHandle,
     event_tx: &broadcast::Sender<ControlEvent>,
+    dedup: &Arc<StdMutex<NoticeDedup>>,
     raw: Value,
 ) {
+    let Some(key) = group_upload_dedup_key(&raw) else {
+        return;
+    };
+    if !mark_dedup(dedup, key) {
+        return;
+    }
     let store = Arc::clone(store);
     let bridge = bridge.clone();
     let tx = event_tx.clone();
@@ -183,6 +200,7 @@ pub fn spawn_message_notices(
     let dedup = Arc::clone(dedup);
     tokio::spawn(async move {
         emit_gray_tip_notices(&store, &bridge, &tx, &dedup, &raw).await;
+        emit_file_upload_notice(&store, &bridge, &tx, &dedup, &raw).await;
         emit_emoji_like_notice(&store, &tx, &dedup, &raw);
     });
 }
@@ -343,7 +361,7 @@ async fn decode_group_ban_gray_tip(
     group_id: u64,
     shut: &Value,
 ) -> Option<ControlEvent> {
-    let duration = shut.get("duration").and_then(Value::as_u64).unwrap_or(0);
+    let duration = parse_u64_field(shut, "duration").unwrap_or(0);
     let member = shut.get("member")?;
     let admin = shut.get("admin");
     let uid = member
@@ -576,30 +594,36 @@ async fn decode_group_notify(
         .unwrap_or(user_id);
 
     match ntype {
-        1 | 7 if status <= 1 => Some(build_group_request(item, group_id, user_id, ntype == 1)),
-        5 | 6 | 8 | 10 => Some(ControlEvent::Notice(NoticeEvent::GroupIncrease {
-            group_id,
-            user_id,
-            operator_id,
-            sub_type: if ntype == 10 { "invite" } else { "approve" }.into(),
-        })),
-        11 => Some(ControlEvent::Notice(NoticeEvent::GroupDecrease {
-            group_id,
-            user_id,
-            operator_id,
-            sub_type: "kick".into(),
-        })),
-        13 => Some(ControlEvent::Notice(NoticeEvent::GroupDecrease {
-            group_id,
-            user_id,
-            operator_id: user_id,
-            sub_type: "leave".into(),
-        })),
-        14 | 15 => Some(ControlEvent::Notice(NoticeEvent::GroupAdmin {
-            group_id,
-            user_id,
-            set: ntype == 14,
-        })),
+        NOTIFY_INVITED_BY_MEMBER | NOTIFY_INVITE_NEEDS_ADMIN | NOTIFY_JOIN_NEEDS_ADMIN
+            if status <= 1 =>
+        {
+            let is_invite = ntype == NOTIFY_INVITED_BY_MEMBER;
+            Some(build_group_request(item, group_id, user_id, is_invite))
+        }
+        NOTIFY_SET_ADMIN | NOTIFY_ADMIN_REMOVED | NOTIFY_ADMIN_REMOVED_ADMIN => {
+            Some(ControlEvent::Notice(NoticeEvent::GroupAdmin {
+                group_id,
+                user_id,
+                set: ntype == NOTIFY_SET_ADMIN,
+            }))
+        }
+        NOTIFY_KICKED | NOTIFY_KICKED_ME | NOTIFY_LEFT => {
+            Some(ControlEvent::Notice(NoticeEvent::GroupDecrease {
+                group_id,
+                user_id,
+                operator_id: if ntype == NOTIFY_LEFT {
+                    user_id
+                } else {
+                    operator_id
+                },
+                sub_type: match ntype {
+                    NOTIFY_KICKED => "kick",
+                    NOTIFY_KICKED_ME => "kick_me",
+                    _ => "leave",
+                }
+                .into(),
+            }))
+        }
         _ => None,
     }
 }
@@ -618,11 +642,9 @@ fn build_group_request(item: &Value, group_id: u64, user_id: u64, is_invite: boo
         .and_then(Value::as_str)
         .unwrap_or_default()
         .into();
-    let flag = item
-        .get("seq")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .into();
+    let seq = item.get("seq").and_then(Value::as_str).unwrap_or_default();
+    let ntype = item.get("type").and_then(Value::as_u64).unwrap_or(0);
+    let flag = format!("{seq}{FRIEND_FLAG_SEP}{ntype}{FRIEND_FLAG_SEP}{group_id}");
     ControlEvent::Request(RequestEvent::Group {
         group_id,
         user_id,
@@ -661,28 +683,81 @@ async fn decode_group_upload(
     bridge: &BridgeHandle,
     raw: &Value,
 ) -> Option<ControlEvent> {
-    let group_id = parse_u64_field(raw, "groupCode").or_else(|| parse_u64_field(raw, "peerUid"))?;
-    let uid = raw
-        .get("uploaderUid")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let user_id = resolve_user(store, bridge, parse_u64_field(raw, "uploaderUin"), uid).await?;
+    let file = raw.get("fileInfo").filter(|f| f.is_object())?;
+    let group_id = parse_u64_field(raw, "peerId")?;
+    let user_id = resolve_user(store, bridge, parse_u64_field(file, "uploaderUin"), "").await?;
     Some(ControlEvent::Notice(NoticeEvent::GroupUpload {
         group_id,
         user_id,
-        file_id: raw
+        file_id: file
             .get("fileId")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .into(),
-        file_name: raw
+        file_name: file
             .get("fileName")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .into(),
-        file_size: parse_u64_field(raw, "fileSize").unwrap_or(0),
-        busid: raw.get("busId").and_then(Value::as_i64).unwrap_or(102),
+        file_size: parse_u64_field(file, "fileSize").unwrap_or(0),
+        busid: parse_param_i64(file.get("busId")).unwrap_or(102),
     }))
+}
+
+async fn emit_file_upload_notice(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    tx: &broadcast::Sender<ControlEvent>,
+    dedup: &Arc<StdMutex<NoticeDedup>>,
+    raw: &Value,
+) {
+    if raw.get("chatType").and_then(Value::as_u64) != Some(2) {
+        return;
+    }
+    let Some(group_id) = parse_u64_field(raw, "peerUid") else {
+        return;
+    };
+    let Some(file) = raw
+        .get("elements")
+        .and_then(Value::as_array)
+        .and_then(|els| els.iter().find_map(|el| el.get("fileElement")))
+        .filter(|f| f.is_object())
+    else {
+        return;
+    };
+    let file_id = file
+        .get("fileUuid")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if file_id.is_empty() || !mark_dedup(dedup, format!("upload:{file_id}")) {
+        return;
+    }
+    let sender_uid = raw
+        .get("senderUid")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(user_id) =
+        resolve_user(store, bridge, parse_u64_field(raw, "senderUin"), sender_uid).await
+    else {
+        return;
+    };
+    let _ = tx.send(ControlEvent::Notice(NoticeEvent::GroupUpload {
+        group_id,
+        user_id,
+        file_id: file_id.into(),
+        file_name: file
+            .get("fileName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .into(),
+        file_size: parse_u64_field(file, "fileSize").unwrap_or(0),
+        busid: parse_param_i64(file.get("fileBizId")).unwrap_or(102),
+    }));
+}
+
+fn group_upload_dedup_key(raw: &Value) -> Option<String> {
+    let file_id = raw.get("fileInfo")?.get("fileId")?.as_str()?;
+    Some(format!("upload:{file_id}"))
 }
 
 fn mark_dedup(dedup: &Arc<StdMutex<NoticeDedup>>, key: String) -> bool {
@@ -741,6 +816,12 @@ fn parse_param_u64(val: Option<&Value>) -> Option<u64> {
 
 fn parse_u64_field(obj: &Value, key: &str) -> Option<u64> {
     parse_param_u64(obj.get(key))
+}
+
+fn parse_param_i64(val: Option<&Value>) -> Option<i64> {
+    let v = val?;
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
 }
 
 #[cfg(test)]
@@ -827,5 +908,123 @@ mod tests {
                 target_id: 20002,
             })
         ));
+    }
+
+    fn notify(ntype: u64, status: u64) -> Value {
+        json!({
+            "seq": "1700000000123", "type": ntype, "status": status, "postscript": "hi",
+            "group": { "groupCode": "555" },
+            "user1": { "uid": "u_member" }, "user2": { "uid": "u_admin" }
+        })
+    }
+
+    #[tokio::test]
+    async fn maps_group_notify_types_by_kernel_ordinal() {
+        let db = tmp("notify", "redb");
+        let sock = tmp("notify", "sock");
+        let store = EngineStore::open(&db).expect("open");
+        let (_server, handle, _ev) = BridgeServer::bind(&sock).expect("bind");
+        store
+            .identities()
+            .put(&[("u_member".into(), 1001), ("u_admin".into(), 2002)])
+            .expect("put");
+        let Some(ControlEvent::Request(RequestEvent::Group { flag, sub_type, .. })) =
+            decode_group_notify(&store, &handle, &notify(7, 1)).await
+        else {
+            panic!("join request");
+        };
+        assert_eq!(
+            (flag.as_str(), sub_type.as_str()),
+            ("1700000000123|7|555", "add")
+        );
+        assert!(
+            decode_group_notify(&store, &handle, &notify(7, 3))
+                .await
+                .is_none()
+        );
+        assert_eq!(admin_change(&store, &handle, 8).await, Some((1001, true)));
+        assert_eq!(admin_change(&store, &handle, 13).await, Some((1001, false)));
+        assert_eq!(
+            decrease(&store, &handle, 9).await,
+            Some((2002, "kick".into()))
+        );
+        assert_eq!(
+            decrease(&store, &handle, 11).await,
+            Some((1001, "leave".into()))
+        );
+        assert!(
+            decode_group_notify(&store, &handle, &notify(14, 0))
+                .await
+                .is_none()
+        );
+        let _ = std::fs::remove_file(&db);
+    }
+
+    async fn admin_change(
+        store: &EngineStore,
+        handle: &BridgeHandle,
+        ntype: u64,
+    ) -> Option<(u64, bool)> {
+        match decode_group_notify(store, handle, &notify(ntype, 0)).await {
+            Some(ControlEvent::Notice(NoticeEvent::GroupAdmin { user_id, set, .. })) => {
+                Some((user_id, set))
+            }
+            _ => None,
+        }
+    }
+
+    async fn decrease(
+        store: &EngineStore,
+        handle: &BridgeHandle,
+        ntype: u64,
+    ) -> Option<(u64, String)> {
+        match decode_group_notify(store, handle, &notify(ntype, 0)).await {
+            Some(ControlEvent::Notice(NoticeEvent::GroupDecrease {
+                operator_id,
+                sub_type,
+                ..
+            })) => Some((operator_id, sub_type)),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn decodes_string_ban_durations_and_group_file_items() {
+        let db = tmp("ban", "redb");
+        let sock = tmp("ban", "sock");
+        let store = EngineStore::open(&db).expect("open");
+        let (_server, handle, _ev) = BridgeServer::bind(&sock).expect("bind");
+        let shut = json!({ "duration": "600", "member": { "uid": "", "uin": "1001" }, "admin": { "uid": "", "uin": "2002" } });
+        let Some(ControlEvent::Notice(NoticeEvent::GroupBan {
+            duration, sub_type, ..
+        })) = decode_group_ban_gray_tip(&store, &handle, 555, &shut).await
+        else {
+            panic!("ban");
+        };
+        assert_eq!((duration, sub_type.as_str()), (600, "ban"));
+
+        let item = json!({
+            "peerId": "555", "type": 0,
+            "fileInfo": { "fileId": "/abc", "fileName": "a.txt", "fileSize": "42", "busId": 102, "uploaderUin": "1001" }
+        });
+        let Some(ControlEvent::Notice(NoticeEvent::GroupUpload {
+            group_id,
+            user_id,
+            file_id,
+            file_size,
+            ..
+        })) = decode_group_upload(&store, &handle, &item).await
+        else {
+            panic!("upload");
+        };
+        assert_eq!(
+            (group_id, user_id, file_id.as_str(), file_size),
+            (555, 1001, "/abc", 42)
+        );
+        assert_eq!(
+            group_upload_dedup_key(&item).as_deref(),
+            Some("upload:/abc")
+        );
+        let _ = std::fs::remove_file(&db);
     }
 }

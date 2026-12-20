@@ -110,6 +110,7 @@ async fn run_engine_cmd(args: &[String]) -> ExitCode {
             .unwrap_or_else(|| cfg.data_dir.join("bridge.sock")),
         bridge_payload,
         bridge_access,
+        bridge_remote_files: matches!(cfg.host.kind, HostKind::Watch),
         control_sock: flag_value(args, "--control-sock")
             .unwrap_or_else(|| cfg.data_dir.join("control.sock")),
         outbox_config: cfg.outbox,

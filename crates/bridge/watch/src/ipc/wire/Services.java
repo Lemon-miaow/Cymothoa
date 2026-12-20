@@ -2,10 +2,12 @@ package ipc.wire;
 
 import ipc.wire.core.HostCall;
 import ipc.wire.core.HostException;
+import ipc.wire.core.Marshal;
 import ipc.wire.core.Reflect;
 import ipc.wire.core.Trees;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -62,6 +64,17 @@ final class Services {
 
     Object[] callArgs(String service, String fn, Object... args) throws Exception {
         return start(service, fn, args).await(HostCall.CALLBACK_TIMEOUT_MS);
+    }
+
+    /** Returns the stored message record, or an empty map when the host cannot produce it in time. */
+    Map<String, Object> record(Map<String, Object> contact, String msgId, long waitMs) {
+        try {
+            Object[] args = start("msg", "getMsgsByMsgId", contact, Collections.singletonList(msgId)).await(waitMs);
+            List<Object> records = Trees.list(Marshal.toTree(args.length > 2 ? args[2] : null));
+            return records.isEmpty() ? Collections.<String, Object>emptyMap() : Trees.object(records.get(0));
+        } catch (Exception e) {
+            return Collections.emptyMap();
+        }
     }
 
     static Map<String, Object> contact(Map<String, Object> peer) throws HostException {

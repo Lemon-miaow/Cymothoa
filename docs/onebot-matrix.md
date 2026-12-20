@@ -106,3 +106,18 @@
 | `send_packet` | 架构边界外不提供 | 原始底层发包超出官方 N-API 边界 |
 | `nc_get_packet_status` | 架构边界外不提供 | 私有发包通道状态查询 |
 | `get_rkey` | 架构边界外不提供 | 依赖非官方协议签名通道 |
+
+### 4.6 手表版（`host.kind = "watch"`）额外拒绝的动作（`retcode = 1501`）
+
+手表宿主内核没有网页登录凭据（pskey）和下列接口，桥直接回 `unsupported`，错误信息写明原因。表中未列出的动作与桌面版一致。
+
+| 动作 | 原因 |
+| :--- | :--- |
+| `get_cookies` / `get_csrf_token` / `get_credentials` | 内核无法签发 pskey |
+| `_get_group_notice` / `_send_group_notice` / `_del_group_notice` | 群公告接口依赖 pskey |
+| `get_essence_msg_list` / `get_group_honor_info` | 精华列表与群荣誉依赖 pskey |
+| `send_like` | 内核没有点赞服务 |
+| `send_poke` / `group_poke` / `friend_poke` | 内核没有戳一戳接口 |
+| `ocr_image` | 内核没有 OCR 接口 |
+| `set_qq_profile` | 手表应用从不修改资料，接口未经验证 |
+| 快捷登录（WebUI） | 手表应用只支持扫码登录 |

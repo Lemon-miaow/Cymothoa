@@ -10,7 +10,10 @@ use serde_json::Value;
 use crate::decode::{decode_raw_message, encode_out_elements};
 use crate::error::EngineError;
 use crate::identity::resolve_uin_to_uid;
-use crate::media::{BRIDGE_REPLY_MARGIN, PreparedOutbound, duration_ms, prepare_outbound_segments};
+use crate::media::{
+    BRIDGE_REPLY_MARGIN, PreparedOutbound, duration_ms, prepare_outbound_segments,
+    relay_outbound_files,
+};
 use crate::store::EngineStore;
 
 /// Default maximum recursion depth for nested multi-forward cards.
@@ -233,7 +236,7 @@ async fn stage_single_node(
         }
         PreparedNode::Custom(prepared) => {
             let (reply_id, uid_map) = resolve_node_refs(store, bridge, &prepared.segments).await;
-            let elements = encode_out_elements(
+            let mut elements = encode_out_elements(
                 &prepared.segments,
                 reply_id,
                 &uid_map,
@@ -241,6 +244,7 @@ async fn stage_single_node(
                 &prepared.video_meta,
                 &prepared.record_secs,
             );
+            relay_outbound_files(bridge, &mut elements).await?;
             let wait = prepared.send_wait(FORWARD_RPC_TIMEOUT);
             let call = RpcCall::SendMsg {
                 peer: self_peer.clone(),

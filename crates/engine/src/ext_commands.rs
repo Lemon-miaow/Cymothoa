@@ -1,7 +1,7 @@
 use std::fs;
 use std::time::Duration;
 
-use bridge::{BridgeHandle, ChatType, RpcCall};
+use bridge::{BridgeError, BridgeHandle, ChatType, RpcCall};
 use control::{
     AccountAction, ControlData, ControlReply, ConversationId, ErrorCode, FileAction,
     GroupExtAction, MediaConfig, MessageAction, MessageView,
@@ -14,9 +14,9 @@ use crate::ext_normalize::{
     normalize_fs_info, normalize_group_bulletins, normalize_group_files, normalize_group_info,
     normalize_online_clients, normalize_shut_list, normalize_stranger_info, normalize_system_msg,
 };
-use crate::host_result::host_rejection;
+use crate::host_result::{bridge_error_code, host_rejection};
 use crate::identity::{resolve_uid_to_uin, resolve_uin_to_uid};
-use crate::media::stage_single_file;
+use crate::media::{relay_staged_file, stage_single_file};
 use crate::store::{EngineStore, NewMessage};
 
 const EXT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -82,6 +82,27 @@ pub async fn execute_message_ext(
     }
 }
 
+fn history_call(
+    peer: Value,
+    message_seq: Option<u64>,
+    count: u32,
+    reverse_order: bool,
+) -> (&'static str, Vec<Value>) {
+    match message_seq.filter(|&s| s > 0) {
+        None => ("getAioFirstViewLatestMsgs", vec![peer, json!(count)]),
+        Some(seq) => (
+            "getMsgsBySeqAndCount",
+            vec![
+                peer,
+                json!(seq.to_string()),
+                json!(count),
+                json!(!reverse_order),
+                json!(true),
+            ],
+        ),
+    }
+}
+
 async fn execute_get_history(
     store: &EngineStore,
     bridge: &BridgeHandle,
@@ -93,36 +114,14 @@ async fn execute_get_history(
     let Some(peer) = to_nt_peer(store, bridge, conversation).await else {
         return err(ErrorCode::NotReady, "peer uid unresolved");
     };
-    let raw = match message_seq.filter(|&s| s > 0) {
-        None => {
-            call_svc(
-                bridge,
-                "msg",
-                "getAioFirstViewLatestMsgs",
-                vec![peer, json!(count)],
-            )
-            .await
-        }
-        Some(seq) => {
-            call_svc(
-                bridge,
-                "msg",
-                "getMsgsBySeqAndCount",
-                vec![
-                    peer,
-                    json!(seq.to_string()),
-                    json!(count),
-                    json!(!reverse_order),
-                    json!(true),
-                ],
-            )
-            .await
-        }
-    };
-    let val = match raw {
+    let (method, args) = history_call(peer, message_seq, count, reverse_order);
+    let val = match call_svc(bridge, "msg", method, args).await {
         Ok(v) => v,
-        Err(e) => return err(ErrorCode::BridgeFailed, e),
+        Err(e) => return bridge_err(&e),
     };
+    if let Some(reason) = host_rejection(&val) {
+        return err(ErrorCode::HostRejected, reason);
+    }
     let items = val
         .get("msgList")
         .and_then(Value::as_array)
@@ -387,7 +386,11 @@ async fn execute_set_avatar(
         Ok(s) => s,
         Err(e) => return err(ErrorCode::InvalidArgument, e.to_string()),
     };
-    svc_ack(bridge, "profile", "setHeader", vec![json!(staged.path)]).await
+    let path = match relay_staged_file(bridge, &staged).await {
+        Ok(path) => path,
+        Err(e) => return err(ErrorCode::BridgeFailed, e.to_string()),
+    };
+    svc_ack(bridge, "profile", "setHeader", vec![json!(path)]).await
 }
 
 pub async fn execute_group_ext(
@@ -829,7 +832,7 @@ async fn execute_cookies(bridge: &BridgeHandle, domain: &str) -> ControlReply {
                 value: json!({ "cookies": cookie_str, "bkn": compute_bkn(pskey) }),
             })
         }
-        Err(e) => err(ErrorCode::BridgeFailed, e),
+        Err(e) => bridge_err(&e),
     }
 }
 
@@ -850,7 +853,7 @@ async fn execute_csrf_token(bridge: &BridgeHandle, domain: &str) -> ControlReply
                 value: json!({ "token": compute_bkn(skey) }),
             })
         }
-        Err(e) => err(ErrorCode::BridgeFailed, e),
+        Err(e) => bridge_err(&e),
     }
 }
 
@@ -886,16 +889,13 @@ async fn call_svc(
     service: &str,
     method: &str,
     args: Vec<Value>,
-) -> Result<Value, String> {
+) -> Result<Value, BridgeError> {
     let call = RpcCall::ServiceCall {
         service: service.into(),
         fn_name: method.into(),
         args,
     };
-    bridge
-        .call(call, EXT_RPC_TIMEOUT)
-        .await
-        .map_err(|e| e.to_string())
+    bridge.call(call, EXT_RPC_TIMEOUT).await
 }
 
 async fn svc_call(
@@ -928,7 +928,7 @@ async fn svc_checked(
 ) -> ControlReply {
     let raw = match call_svc(bridge, service, method, args).await {
         Ok(raw) => raw,
-        Err(e) => return err(ErrorCode::BridgeFailed, e),
+        Err(e) => return bridge_err(&e),
     };
     match host_rejection(&raw) {
         Some(reason) => err(ErrorCode::HostRejected, reason),
@@ -943,10 +943,14 @@ async fn svc_map(
     args: Vec<Value>,
     map: impl FnOnce(Value) -> Value,
 ) -> ControlReply {
-    match call_svc(bridge, service, method, args).await {
-        Ok(raw) => ControlReply::Ok(ControlData::Json { value: map(raw) }),
-        Err(e) => err(ErrorCode::BridgeFailed, e),
-    }
+    svc_checked(bridge, service, method, args, |raw| ControlData::Json {
+        value: map(raw),
+    })
+    .await
+}
+
+fn bridge_err(e: &BridgeError) -> ControlReply {
+    err(bridge_error_code(e), e.to_string())
 }
 
 fn err(code: ErrorCode, msg: impl Into<String>) -> ControlReply {

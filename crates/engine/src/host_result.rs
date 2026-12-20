@@ -1,8 +1,18 @@
+use bridge::BridgeError;
+use control::ErrorCode;
 use serde_json::Value;
 
 const TOP_CODE_KEYS: [&str; 2] = ["result", "errCode"];
 const NESTED_CODE_KEYS: [&str; 2] = ["retCode", "errorCode"];
 const WORDING_KEYS: [&str; 4] = ["clientWording", "wording", "retMsg", "errMsg"];
+
+/// Maps a bridge failure to the control error code its caller should report.
+pub fn bridge_error_code(err: &BridgeError) -> ErrorCode {
+    match err {
+        BridgeError::Unsupported(_) => ErrorCode::Unsupported,
+        _ => ErrorCode::BridgeFailed,
+    }
+}
 
 /// Returns the host's refusal message when a service reply carries a failure code.
 pub fn host_rejection(raw: &Value) -> Option<String> {
@@ -60,6 +70,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn only_unsupported_bridge_errors_map_to_unsupported() {
+        let unsupported = BridgeError::Unsupported("send_like".into());
+        assert_eq!(bridge_error_code(&unsupported), ErrorCode::Unsupported);
+        let failed = BridgeError::RpcFailed("host callback timed out".into());
+        assert_eq!(bridge_error_code(&failed), ErrorCode::BridgeFailed);
+    }
 
     #[test]
     fn rejects_nonzero_top_level_result_with_its_message() {

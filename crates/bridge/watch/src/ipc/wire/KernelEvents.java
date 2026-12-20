@@ -1,6 +1,8 @@
 package ipc.wire;
 
+import ipc.wire.core.Marshal;
 import ipc.wire.core.ProxyHandler;
+import ipc.wire.core.Trees;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -23,9 +25,11 @@ final class KernelEvents extends ProxyHandler {
             case "onRecvMsg": emitEach("recv_msg", args[0]); break;
             case "onMsgInfoListUpdate": msgUpdates(args[0]); break;
             case "onMsgRecall": bridge.emitRaw("msg_recall", recall(args)); break;
-            case "onRichMediaDownloadComplete": bridge.emitRaw("rich_media_complete", args[0]); break;
+            case "onRichMediaDownloadComplete": bridge.emitMediaDone(args[0]); break;
             case "onRecvSysMsg": bridge.emitRaw("sys_msg", bytes(args[0])); break;
             case "onGroupFileInfoAdd": bridge.emitRaw("group_file_upload", args[0]); break;
+            case "onGroupFileInfoUpdate": bridge.fileLists.publish(Trees.object(Marshal.toTree(args[0]))); break;
+            case "onLineDev": bridge.devices.publish(Trees.list(Marshal.toTree(args[0]))); break;
             case "onKickedOffLine": bridge.onKicked(kickTips(args[0])); break;
             case "onGroupListUpdate": groupList(args[0], args[1]); break;
             case "onGroupNotifiesUpdated": groupNotify(args[0], null, args[1]); break;
@@ -33,7 +37,7 @@ final class KernelEvents extends ProxyHandler {
             case "onGroupSingleScreenNotifies": groupNotify(args[0], args[1], args[2]); break;
             case "onGroupSingleScreenNotifiesV2": groupNotify(args[0], args[1], args[5]); break;
             case "onMemberInfoChange": memberChange(args); break;
-            case "onGroupDetailInfoChange": bridge.emitRaw("group_detail_change", args[0]); break;
+            case "onGroupDetailInfoChange": groupDetail(args[0]); break;
             case "onGroupEssenceListChange": bridge.emitRaw("group_essence_change", field("groupCode", args[0])); break;
             case "onBuddyReqChange": bridge.emitRaw("buddy_req", args[0]); break;
             default: break;
@@ -110,7 +114,20 @@ final class KernelEvents extends ProxyHandler {
             raw.put("seq", seq);
         }
         raw.put("notifies", notifies == null ? new ArrayList<>() : notifies);
-        bridge.emitRaw("group_notify", raw);
+        Map<String, Object> tree = Trees.object(Marshal.toTree(raw));
+        if (seq != null) {
+            bridge.groupNotifies.publish(tree);
+        }
+        bridge.emitTree("group_notify", tree);
+    }
+
+    private void groupDetail(Object detail) {
+        if (detail == null) {
+            return;
+        }
+        Map<String, Object> tree = Trees.object(Marshal.toTree(detail));
+        bridge.groupDetails.publish(tree);
+        bridge.emitTree("group_detail_change", tree);
     }
 
     private void memberChange(Object[] args) {

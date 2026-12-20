@@ -19,6 +19,7 @@ pub enum ErrorCode {
     HostRejected,
     LimitExceeded,
     Internal,
+    Unsupported,
 }
 
 #[derive(Debug, Error)]

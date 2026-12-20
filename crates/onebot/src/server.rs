@@ -487,6 +487,7 @@ fn map_media_error(code: ErrorCode) -> StatusCode {
         ErrorCode::LimitExceeded => StatusCode::PAYLOAD_TOO_LARGE,
         ErrorCode::NotReady => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::InvalidArgument => StatusCode::BAD_REQUEST,
+        ErrorCode::Unsupported => StatusCode::NOT_IMPLEMENTED,
         ErrorCode::BridgeFailed | ErrorCode::HostRejected | ErrorCode::Internal => {
             StatusCode::BAD_GATEWAY
         }

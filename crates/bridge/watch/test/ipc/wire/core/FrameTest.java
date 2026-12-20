@@ -32,6 +32,15 @@ final class FrameTest {
                 Frames.replyOk(8, null), "null data reply");
         equal("{\"kind\":\"reply\",\"id\":9,\"reply\":{\"status\":\"err\",\"message\":\"bad \\\"x\\\"\"}}",
                 Frames.replyErr(9, "bad \"x\""), "err reply escapes message");
+        HostException unsupported = HostException.unsupported("poke", "no nudge call");
+        check(unsupported.isUnsupported() && !new HostException("x").isUnsupported(), "unsupported flag");
+        equal("{\"kind\":\"reply\",\"id\":10,\"reply\":{\"status\":\"unsupported\","
+                + "\"message\":\"poke is not supported by the watch host: no nudge call\"}}",
+                Frames.replyFailure(10, unsupported, unsupported.getMessage()), "unsupported reply");
+        equal("{\"kind\":\"reply\",\"id\":11,\"reply\":{\"status\":\"err\",\"message\":\"x\"}}",
+                Frames.replyFailure(11, new HostException("x"), "x"), "host failure stays an error");
+        equal("{\"kind\":\"reply\",\"id\":12,\"reply\":{\"status\":\"err\",\"message\":\"boom\"}}",
+                Frames.replyFailure(12, new IllegalStateException("boom"), "boom"), "other failure stays an error");
         equal("{\"kind\":\"event\",\"event\":\"qr_image\",\"png\":\"iVBO\"}", LoginState.qrImageLine("iVBO"), "qr_image");
         equal("{\"kind\":\"event\",\"event\":\"login_ready\",\"uin\":\"10001\",\"uid\":\"u_a\"}",
                 LoginState.loginLine("10001", "u_a"), "login_ready keeps strings");

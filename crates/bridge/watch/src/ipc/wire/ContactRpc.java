@@ -99,6 +99,42 @@ final class ContactRpc {
         return out;
     }
 
+    Object friendsWithCategory() throws Exception {
+        Object[] args = services.callArgs("buddy", "getBuddyListV2", "0", true, 0);
+        failIfRejected(args, "getBuddyListV2");
+        List<Map<String, Object>> categories = new ArrayList<>();
+        ArrayList<String> uids = new ArrayList<>();
+        for (Object item : Trees.list(Marshal.toTree(thirdArg(args)))) {
+            Map<String, Object> category = Trees.object(item);
+            categories.add(category);
+            for (Object uid : Trees.list(category, "buddyUids")) {
+                uids.add(String.valueOf(uid));
+            }
+        }
+        Map<String, Object> infos = uids.isEmpty() ? Collections.<String, Object>emptyMap() : coreAndBaseInfo(uids);
+        List<Object> out = new ArrayList<>();
+        for (Map<String, Object> category : categories) {
+            out.add(categoryEntry(category, infos));
+        }
+        return out;
+    }
+
+    private static Map<String, Object> categoryEntry(Map<String, Object> category, Map<String, Object> infos) {
+        List<Object> buddies = new ArrayList<>();
+        for (Object uid : Trees.list(category, "buddyUids")) {
+            Object info = infos.get(String.valueOf(uid));
+            if (info != null) {
+                buddies.add(friendEntry(Trees.object(info)));
+            }
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("categoryId", category.get("categoryId"));
+        out.put("categoryName", Trees.string(category, "categroyName"));
+        out.put("categoryMbCount", buddies.size());
+        out.put("buddyList", buddies);
+        return out;
+    }
+
     Object groups() throws Exception {
         CompletableFuture<Object> next = bridge.groups.next();
         try {
@@ -136,17 +172,24 @@ final class ContactRpc {
                 return services.callTree("buddy", "approvalFriendRequest", jsonObject(
                         "friendUid", Trees.string(p, "friend_uid"),
                         "reqTime", Trees.string(p, "req_time"),
-                        "accept", Trees.flag(p, "approve")));
+                        "accept", Trees.flag(p, "approve"),
+                        "refuseMsg", ""));
             default:
                 throw new HostException("unsupported group_admin action: " + action);
         }
     }
 
-    private static Map<String, Object> groupNotifyOperation(Map<String, Object> p) {
+    private static Map<String, Object> groupNotifyOperation(Map<String, Object> p) throws HostException {
+        if (p.get("notify_type") == null || p.get("group_id") == null) {
+            throw new HostException("group request flag lacks its type and group; take a fresh flag from the request event");
+        }
         Map<String, Object> op = new LinkedHashMap<>();
         op.put("operateType", Trees.flag(p, "approve") ? NOTIFY_AGREE : NOTIFY_REFUSE);
-        op.put("targetMsg", jsonObject("seq", Trees.string(p, "flag")));
-        op.put("refuseReason", Trees.string(p, "reason"));
+        op.put("targetMsg", jsonObject(
+                "seq", Trees.string(p, "flag"),
+                "type", p.get("notify_type"),
+                "groupCode", Trees.string(p, "group_id"),
+                "postscript", Trees.string(p, "reason")));
         return op;
     }
 
@@ -159,7 +202,7 @@ final class ContactRpc {
         }
     }
 
-    private Map<String, Object> coreAndBaseInfo(List<String> uids) throws Exception {
+    Map<String, Object> coreAndBaseInfo(List<String> uids) throws Exception {
         Object infos = Reflect.call(services.get("profile"), "getCoreAndBaseInfo", NODE_STORE, new ArrayList<>(uids));
         return Trees.object(Marshal.toTree(infos));
     }

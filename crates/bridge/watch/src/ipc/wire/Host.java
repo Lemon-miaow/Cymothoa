@@ -3,6 +3,8 @@ package ipc.wire;
 import ipc.wire.core.HostException;
 import ipc.wire.core.Reflect;
 
+import java.io.File;
+
 final class Host {
     private static final String MOBILE_QQ = "mqq.app.MobileQQ";
     private static final String KERNEL_SERVICE = "com.tencent.qqnt.kernel.api.IKernelService";
@@ -10,6 +12,7 @@ final class Host {
     private static final String NET_CONN_INFO = "com.tencent.mobileqq.msf.core.NetConnInfoCenter";
     private static final String PRIVACY_POLICY = "com.tencent.mobileqq.app.PrivacyPolicyHelper";
     private static final String AUTO_LOGIN = "mqq.app.AutoLoginUtil";
+    private static final String WRAPPER_UTIL = "com.tencent.qqnt.kernel.nativeinterface.QQNTWrapperUtil$CppProxy";
 
     private final ClassLoader loader;
 
@@ -81,6 +84,14 @@ final class Host {
 
     long serverTimeMillis() throws Exception {
         return (Long) Reflect.callStatic(type(NET_CONN_INFO), "getServerTimeMillis");
+    }
+
+    File cacheDir() throws Exception {
+        return (File) Reflect.call(application(), "getCacheDir");
+    }
+
+    String fileMd5(String path) throws Exception {
+        return (String) Reflect.callStatic(type(WRAPPER_UTIL), "genFileMd5Hex", path);
     }
 
     private Object application() throws Exception {
