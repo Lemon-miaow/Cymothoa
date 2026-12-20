@@ -19,8 +19,9 @@ public final class SendWatch {
         return add(false, msgId);
     }
 
-    public synchronized CompletableFuture<Map<String, Object>> expectForward(String peerUid) {
-        return add(true, peerUid);
+    /** Waits for a multi-forward card that {@code selfUid} posted into {@code peerUid}. */
+    public synchronized CompletableFuture<Map<String, Object>> expectForward(String peerUid, String selfUid) {
+        return add(true, forwardKey(peerUid, selfUid));
     }
 
     public synchronized void forget(CompletableFuture<?> future) {
@@ -34,7 +35,7 @@ public final class SendWatch {
     public synchronized void offer(Map<String, Object> record) {
         int status = (int) Trees.number(record, "sendStatus", -1);
         if (status == STATUS_SENT && isMultiForward(record)) {
-            Waiter w = take(true, Trees.string(record, "peerUid"));
+            Waiter w = take(true, forwardKey(Trees.string(record, "peerUid"), Trees.string(record, "senderUid")));
             if (w != null) {
                 w.future.complete(record);
             }
@@ -51,6 +52,10 @@ public final class SendWatch {
         } else {
             w.future.completeExceptionally(new HostException("send failed with sendStatus=" + status));
         }
+    }
+
+    private static String forwardKey(String peerUid, String senderUid) {
+        return peerUid + '\n' + senderUid;
     }
 
     static boolean isMultiForward(Map<String, Object> record) {

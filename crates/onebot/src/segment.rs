@@ -178,7 +178,17 @@ pub fn render_raw_message(segments: &[MessageSegment]) -> String {
                 out.push_str(&format!("[CQ:record,file={}]", escape_cq_param(file_name)));
             }
             MessageSegment::Face { id, .. } => out.push_str(&format!("[CQ:face,id={id}]")),
-            MessageSegment::MarketFace { summary, .. } => out.push_str(summary),
+            MessageSegment::MarketFace {
+                package_id,
+                emoji_id,
+                key,
+                summary,
+            } => out.push_str(&format!(
+                "[CQ:mface,emoji_package_id={package_id},emoji_id={},key={},summary={}]",
+                escape_cq_param(emoji_id),
+                escape_cq_param(key),
+                escape_cq_param(summary)
+            )),
             MessageSegment::Video { file_name, .. } => {
                 out.push_str(&format!("[CQ:video,file={}]", escape_cq_param(file_name)));
             }
@@ -433,6 +443,30 @@ mod tests {
         );
         assert_eq!(encoded[1]["data"]["file"], "pic.png");
         assert_eq!(render_raw_message(&segs), "hi [CQ:image,file=pic.png]");
+    }
+
+    #[test]
+    fn market_face_summary_cannot_inject_cq_codes_into_raw_message() {
+        let segs = vec![MessageSegment::MarketFace {
+            package_id: 7,
+            emoji_id: "e,1".into(),
+            key: "k".into(),
+            summary: "[CQ:at,qq=all][CQ:reply,id=5]".into(),
+        }];
+        let raw = render_raw_message(&segs);
+        assert_eq!(
+            raw,
+            "[CQ:mface,emoji_package_id=7,emoji_id=e&#44;1,key=k,summary=&#91;CQ:at&#44;qq=all&#93;&#91;CQ:reply&#44;id=5&#93;]"
+        );
+        assert_eq!(
+            parse_out_segments_mode(&json!(raw), EscapeMode::ParseCq),
+            Ok(vec![OutSegment::MarketFace {
+                package_id: 7,
+                emoji_id: "e,1".into(),
+                key: "k".into(),
+                summary: Some("[CQ:at,qq=all][CQ:reply,id=5]".into()),
+            }])
+        );
     }
 
     #[test]

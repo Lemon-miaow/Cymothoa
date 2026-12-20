@@ -58,7 +58,8 @@ final class MessageRpc {
             info.put("senderShowName", "");
             infos.add(info);
         }
-        CompletableFuture<Map<String, Object>> confirmed = bridge.sends.expectForward(Trees.string(dst, "peerUid"));
+        CompletableFuture<Map<String, Object>> confirmed =
+                bridge.sends.expectForward(Trees.string(dst, "peerUid"), bridge.state.uid());
         try {
             HostCall forward = services.start("msg", "multiForwardMsgWithComment",
                     infos, src, dst, Collections.emptyList(), Collections.emptyMap());

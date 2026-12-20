@@ -8,6 +8,8 @@ pub const SILK_PCM_RATE: i32 = 24000;
 const SILK_BIT_RATE: i32 = 24000;
 const SILK_FRAME_MS: u32 = 20;
 const SILK_END_MARK: usize = 0xFFFF;
+// Empty frames still decode to 20 ms of PCM each, so the frame count bounds decoder output.
+const MAX_DECODE_SECS: u32 = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SilkMode {
@@ -35,6 +37,13 @@ impl SilkMode {
 /// Converts between raw PCM and Tencent-flavoured SILK files.
 pub fn convert_silk(mode: SilkMode, input: &Path, output: &Path) -> Result<(), EngineError> {
     let src = fs::read(input)?;
+    if mode == SilkMode::Decode
+        && let Some(secs) = silk_duration_secs(&src).filter(|s| *s > MAX_DECODE_SECS)
+    {
+        return Err(EngineError::Decode(format!(
+            "silk voice of {secs}s exceeds the {MAX_DECODE_SECS}s decode limit"
+        )));
+    }
     let out = match mode {
         SilkMode::Encode => silk_rs::encode_silk(src, SILK_PCM_RATE, SILK_BIT_RATE, true),
         SilkMode::Decode => silk_rs::decode_silk(src, SILK_PCM_RATE),
@@ -118,6 +127,19 @@ mod tests {
         assert_eq!(silk_duration_secs(&encoded), Some(3));
         assert_eq!(silk_duration_secs(b"\x02#!SILK_V3"), None);
         assert_eq!(silk_duration_secs(b"RIFF....WAVE"), None);
+    }
+
+    #[test]
+    fn refuses_to_decode_voices_longer_than_the_limit() {
+        let frames = (MAX_DECODE_SECS as usize * 1000 / SILK_FRAME_MS as usize) + 50;
+        let mut bomb = b"\x02#!SILK_V3".to_vec();
+        bomb.resize(bomb.len() + frames * 2, 0);
+        let (bad, out) = (temp_file("bomb.silk"), temp_file("bomb.pcm"));
+        fs::write(&bad, &bomb).expect("write empty-frame silk");
+        let res = convert_silk(SilkMode::Decode, &bad, &out);
+        let _ = fs::remove_file(&bad);
+        assert!(matches!(res, Err(EngineError::Decode(m)) if m.contains("decode limit")));
+        assert!(!out.exists());
     }
 
     #[test]

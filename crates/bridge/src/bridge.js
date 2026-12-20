@@ -63,7 +63,17 @@
   function sendFrame(frame) {
     if (!socket || socket.destroyed) return;
     try {
-      socket.write(safeStringify(frame) + '\n');
+      let line = safeStringify(frame);
+      // The engine drops the whole session on an oversized line, so only the one reply fails instead.
+      if (Buffer.byteLength(line, 'utf8') > MAX_RECV_BUF_BYTES) {
+        if (frame.kind !== 'reply') return;
+        line = safeStringify({
+          kind: 'reply',
+          id: frame.id,
+          reply: { status: 'err', message: 'reply exceeds the bridge frame limit' },
+        });
+      }
+      socket.write(line + '\n');
     } catch {}
   }
 
@@ -150,7 +160,8 @@
     const peerUid = String(msg?.peerUid ?? '');
     const guildId = String(msg?.guildId ?? '');
     const status = Number(msg?.sendStatus ?? -1);
-    if (status === 2 && isMultiForwardArk(msg)) {
+    const fromSelf = !loginState.uid || String(msg?.senderUid ?? '') === loginState.uid;
+    if (status === 2 && fromSelf && isMultiForwardArk(msg)) {
       for (let i = 0; i < forwardWaiters.length; i++) {
         const fw = forwardWaiters[i];
         if (fw.peerUid !== peerUid) continue;
@@ -162,7 +173,7 @@
     if (status !== 2 && status !== 0) return;
     for (let i = 0; i < sendWaiters.length; i++) {
       const w = sendWaiters[i];
-      const matched = w.uniqueId ? guildId === w.uniqueId : w.peerUid === peerUid;
+      const matched = w.uniqueId ? guildId === w.uniqueId : fromSelf && w.peerUid === peerUid;
       if (!matched) continue;
       removeWaiter(sendWaiters, w);
       if (status === 2) {
