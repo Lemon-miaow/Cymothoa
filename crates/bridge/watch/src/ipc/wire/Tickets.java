@@ -11,10 +11,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Web cookies (pskey) from the host's own wtlogin ticket store, refreshed by the host when they expire. */
+/** Web cookies (skey, pskey) from the host's own wtlogin ticket store, pskey refreshed by the host when it expires. */
 final class Tickets {
     static final String DEFAULT_DOMAIN = "qun.qq.com";
     private static final long QQ_APP_ID = 16L;
+    private static final int SKEY_TICKET = 4096;
     private static final long WAIT_MS = 10_000;
 
     private final Bridge bridge;
@@ -35,12 +36,8 @@ final class Tickets {
         if (domains.isEmpty()) {
             domains.add(DEFAULT_DOMAIN);
         }
-        Object runtime = bridge.host.runtime();
-        String account = runtime == null ? null : bridge.host.account(runtime);
-        if (account == null || account.isEmpty() || "0".equals(account)) {
-            throw new HostException("not logged in");
-        }
-        Object ticket = fetch(bridge.host.tickets(runtime), account, domains);
+        String account = account();
+        Object ticket = fetch(bridge.host.tickets(bridge.host.runtime()), account, domains);
         Map<String, Object> keys = new LinkedHashMap<>();
         for (String domain : domains) {
             keys.put(domain, pskey(ticket, domain));
@@ -54,6 +51,29 @@ final class Tickets {
     String pskey(String domain) throws Exception {
         Map<?, ?> keys = (Map<?, ?>) pskeys(Collections.<Object>singletonList(domain)).get("domainPskeyMap");
         return (String) keys.get(domain);
+    }
+
+    /** Reads skey through the runtime service, which skips the manager's fake-skey substitution. */
+    Map<String, Object> skey() throws Exception {
+        String account = account();
+        Object ticket = Reflect.call(bridge.host.tickets(bridge.host.runtime()), "getLocalTicket", account, SKEY_TICKET);
+        Object sig = ticket == null ? null : Reflect.field(ticket, "_sig");
+        if (!(sig instanceof byte[]) || ((byte[]) sig).length == 0) {
+            throw new HostException("host returned no skey");
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("uin", account);
+        out.put("skey", new String((byte[]) sig, StandardCharsets.UTF_8));
+        return out;
+    }
+
+    private String account() throws Exception {
+        Object runtime = bridge.host.runtime();
+        String account = runtime == null ? null : bridge.host.account(runtime);
+        if (account == null || account.isEmpty() || "0".equals(account)) {
+            throw new HostException("not logged in");
+        }
+        return account;
     }
 
     // The host rewrites the domain array while checking expiry, so every call gets a fresh one.

@@ -275,6 +275,11 @@ pub fn normalize_system_msg(raw: &Value) -> Value {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let suffix = if raw.get("doubt").and_then(Value::as_bool) == Some(true) {
+        "|1"
+    } else {
+        ""
+    };
     let mut invited = Vec::new();
     let mut join = Vec::new();
     for item in items {
@@ -290,7 +295,7 @@ pub fn normalize_system_msg(raw: &Value) -> Value {
             .unwrap_or_default();
         let entry = json!({
             "request_id": parse_u64(item.get("seq")).unwrap_or(0),
-            "flag": format!("{}|{ntype}|{group_id}", str_field(item, "seq")),
+            "flag": format!("{}|{ntype}|{group_id}{suffix}", str_field(item, "seq")),
             "group_id": group_id,
             "group_name": group_name,
             "invitor_uid": nested_str(item, "user2", "uid"),
@@ -575,6 +580,13 @@ mod tests {
         assert_eq!(out["join_requests"][1]["checked"], true);
         assert_eq!(out["join_requests"].as_array().map(Vec::len), Some(2));
         assert_eq!(out["invited_requests"][0]["flag"], "8|1|556");
+        let doubtful = json!({ "doubt": true, "notifies": [
+            { "type": 7, "seq": "1", "status": 1, "group": { "groupCode": "555" } },
+        ]});
+        assert_eq!(
+            normalize_system_msg(&doubtful)["join_requests"][0]["flag"],
+            "1|7|555|1"
+        );
     }
 
     #[test]

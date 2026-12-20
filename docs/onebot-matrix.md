@@ -49,7 +49,7 @@
 | `notice`: `friend_add` / `notify` (`poke`) | 官方 N-API 支持 | 覆盖好友添加与戳一戳 |
 | `notice`: `notify` (`input_status`) | 官方 N-API 支持 | 两端监听 `onInputStatusPush`；`fromUin` 兼容数字 uin 与 `u_` uid，`event_type` 与 `status_text` 原样透传，私聊场景不带 `group_id`；推送字段形态与自身输入是否回显尚无实机样本 |
 | `notice`: `group_msg_emoji_like` | 官方 N-API 支持 | 仅覆盖他人对本账号消息的回应：解析 templId 10382 灰条，`<qq jp>` 为操作者、`<url msgseq>` 在本地该群最近 500 条消息内按 seq 回查 `message_id`、`<face id>` 为表情；回查不到原消息时不上报。他人消息上的回应宿主不推送灰条，无法上报。10382 XML 结构依开源实现推断，尚无实机样本 |
-| `request`: `friend` / `group` (`add` / `invite`) | 官方 N-API 支持 | 生成 `flag` 供审批动作消费 |
+| `request`: `friend` / `group` (`add` / `invite`) | 官方 N-API 支持 | 生成 `flag` 供审批动作消费；群请求 `flag` 为 `seq\|通知类型\|群号`，来自宿主可疑请求列表（`doubt`）时追加 `\|1`。桌面另监听 `onGroupNotifiesUpdatedV2`，`onGroupSingleScreenNotifiesV2` 取 seq 之后的第一个数组作为通知列表（参数顺序按手表内核签名推断） |
 
 ## 4. 动作支持矩阵
 
@@ -66,7 +66,7 @@
 | `set_msg_emoji_like` / `fetch_emoji_like` | 已实机验证 | 表情回应设置与拉取 |
 | `forward_friend_single_msg` / `forward_group_single_msg` | 已实机验证 | 单条消息转发（真实 `Map` 参数） |
 | `send_poke` / `group_poke` / `friend_poke` | 已实机验证 | 调用 `sendNudge(peer, 目标 UIN, 群号或好友 UIN)` |
-| `ocr_image` / `.ocr_image` | 已实机验证 | 经 `stage_single_file` 隔离校验后走 `rich_media.getScreenOCR` |
+| `ocr_image` / `.ocr_image` | 官方 N-API 支持 | 经 `stage_single_file` 隔离校验后走 `rich_media.getScreenOCR`；桌面在回包没有识别结果时等待 `onQQScreenOCRComplete`，10 秒内没有推送返回 `retcode = 1500`，宿主非零 `result` 同样返回 1500；推送等待与超时报错尚未实机验证 |
 | `set_input_status` | 官方 N-API 支持 | 调用 `sendShowInputStatusReq` |
 
 ### 4.2 媒体与群文件系统
@@ -76,7 +76,8 @@
 | `get_image` | 已实机验证 | 支持按真实 `file_name` / `md5` / `native_msg_id:element_id` 查询并返回 `/media` URL |
 | `get_record` / `get_file` | 已实机验证 | 按 `file` / `file_id` 查询，返回本地缓存路径、鉴权 `/media` URL 与元数据；`get_record` 输出 SILK 以外格式需 `ffmpeg` |
 | `upload_private_file` / `upload_group_file` | 已实机验证 | 按文件大小放宽发送确认等待，返回 `file_id`；`folder` / `folder_id` 指定群目录 |
-| `get_group_file_system_info` / `get_group_root_files` / `get_group_files_by_folder` | 已实机验证 | 走 `getRichMediaService()` + `onGroupFileInfoUpdate`（实测拉取真实群文件列表与容量计数） |
+| `get_group_file_system_info` | 已实机验证 | 走 `getRichMediaService()` 容量与文件计数 |
+| `get_group_root_files` / `get_group_files_by_folder` | 官方 N-API 支持 | 走 `getGroupFileList` + `onGroupFileInfoUpdate`（拉取真实群文件列表已实测）；桌面 8 秒内没有推送时返回 `retcode = 1500`，空目录时宿主是否推送尚未实机确认；每次最多 50 条，不翻页 |
 | `get_group_file_url` | 已实机验证 | 按 `file_id` 返回 `/media` URL；仅限以消息形式出现过的文件，只在群文件列表中出现的文件返回 `1404` |
 | `create_group_file_folder` / `delete_group_folder` / `rename_group_folder` | 官方 N-API 支持 | 群目录管理 |
 | `delete_group_file` / `rename_group_file` | 已实机验证 | 兼容 NapCat 参数名（`current_parent_directory` 等） |
@@ -88,13 +89,15 @@
 | :--- | :--- | :--- |
 | `get_group_list` | 已实机验证 | 身份缓存 + 实时刷新 |
 | `get_group_member_list` / `get_group_member_info` | 官方 N-API 支持 | 成员含 go-cqhttp 全字段（`join_time` / `last_sent_time` / `level` / `title` / `title_expire_time` / `shut_up_timestamp`）；`no_cache` 透传宿主 `getAllMemberList` forceFetch；宿主返回非零 `errCode` 时报错；`get_group_member_info` 缓存未命中时强制刷新重试一次，并合并陌生人资料的 `sex` / `age` / `area`；成员记录本身无性别/年龄/地区 |
-| `set_group_ban` / `set_group_kick` / `set_group_card` / `set_group_name` / `set_group_add_request` | 已实机验证 | 基础群管与加群审批 |
+| `set_group_ban` / `set_group_kick` / `set_group_card` / `set_group_name` | 已实机验证 | 基础群管 |
+| `set_group_add_request` | 官方 N-API 支持 | 两端调 `group.operateSysNotify(doubt, {operateType, targetMsg: {seq, type, groupCode, postscript}})`，`doubt` 取自 `flag` 末尾的 `\|1`，拒绝理由放 `postscript`（桌面为空时填一个空格）；缺通知类型与群号的旧 `flag` 直接报错 |
 | `get_group_info` / `get_group_info_ex` | 已实机验证 | 合并 `getGroupDetailInfo` 与群列表摘要并规范化输出 |
 | `set_group_whole_ban` / `set_group_admin` / `set_group_leave` / `set_group_remark` | 官方 N-API 支持 | 扩展群权限与备注管理 |
-| `get_group_at_all_remain` / `get_group_shut_list` / `get_group_system_msg` | 已实机验证 | 全员余量、禁言列表与单屏系统通知 |
+| `get_group_at_all_remain` / `get_group_shut_list` | 已实机验证 | 全员余量与禁言列表 |
+| `get_group_system_msg` | 官方 N-API 支持 | `getSingleScreenNotifies` 单屏 20 条，等待 `onGroupSingleScreenNotifies` / `V2` 推送；8 秒内没有推送或宿主非零 `result` 时返回 `retcode = 1500`，没有待处理通知时宿主是否推送尚未实机确认；`flag` 格式同群请求事件 |
 | `get_essence_msg_list` | 官方 N-API 支持 | 两端都走 `group.fetchGroupEssenceList(req, pskey)`，pskey 经 `helper.getPskey` 换取；每页 50 条，按页取到 `isEnd` 或没有新条目为止（最多 20 页）；输出 NapCat 字段（`msg_seq`、`msg_random`、`sender_*`、`operator_*`、`content`，`content` 只含文本、表情、图片三类）；宿主能经 `getMsgsBySeqAndCount` 找回原消息时 `message_id` 为本地 id（原消息顺带入库），找不到或回查总耗时超过 20 秒时为 0。桌面回包结构与 `pageStart` 语义按开源实现推断 |
 | `set_essence_msg` / `delete_essence_msg` | 官方 N-API 支持 | 先经 `msg.getMsgsByMsgId` 取原消息的 `msgSeq` / `msgRandom`，再调 `group.addGroupEssence` / `removeGroupEssence`；宿主找不到原消息时返回 `retcode = 1404`，宿主拒绝时返回其 `wording` |
-| `_get_group_notice` | 已实机验证 | 自动换取群服务 `p_skey` 并等待 `onGetGroupBulletinListResult` |
+| `_get_group_notice` | 官方 N-API 支持 | 自动换取群服务 `p_skey` 并等待 `onGetGroupBulletinListResult`（拉取已实测）；桌面宿主没给 `p_skey` 或 8 秒内没有推送时返回 `retcode = 1500` |
 | `_send_group_notice` / `_del_group_notice` | 官方 N-API 支持 | 群公告发布（配图经 `stage_single_file` 校验）与删除 |
 
 ### 4.4 账号、好友与系统
@@ -105,8 +108,12 @@
 | `get_friend_list` / `get_friends_with_category` | 已实机验证 | 好友列表与分组规范化输出 |
 | `get_stranger_info` | 官方 N-API 支持 | 陌生人无 uid 时按 uin 走 `getUserDetailInfoByUin`；`level` 按 crown*64+sun*16+moon*4+star 计算；附 `remark` / `long_nick` / `reg_time` / `area`；宿主无年龄时按出生年估算（忽略月日）；`login_days` 无宿主来源，固定为 0 |
 | `set_friend_add_request` / `send_like` / `delete_friend` / `set_friend_remark` | 官方 N-API 支持 | 好友申请审批、点赞与维护；`set_friend_add_request` 的 `remark` 在同意后调 `setBuddyRemark` 生效，备注失败时报错并注明申请已同意 |
-| `get_cookies` / `get_csrf_token` / `get_credentials` / `get_online_clients` / `set_restart` | 已实机验证 | `tip_off.getPskey` + DJB `bkn`、`msg.getOnLineDev` 与 `engine` 优雅重启（宿主 PID 不变） |
-| `clean_cache` / `set_qq_profile` / `set_qq_avatar` | 官方 N-API 支持 | 媒体缓存清理、资料修改与受限头像上传 |
+| `get_cookies` / `get_credentials` | 官方 N-API 支持 | cookie 为 `uin=o<QQ>; skey=…; p_uin=o<QQ>; p_skey=…`，`bkn` / `csrf_token` 由 skey 按 DJB 计算。桌面 pskey 来自 `tip_off.getPskey`，skey 由 `ticket.forceFetchClientKey` 取 clientkey 后在宿主进程内请求 `ssl.ptlogin2.qq.com/jump` 换取（只跟随 https `*.qq.com` 跳转）；任一票据缺失或为空时返回错误。clientkey 字段名按开源实现推断，宿主能否连通 ptlogin 尚未实机验证 |
+| `get_csrf_token` | 官方 N-API 支持 | 由 skey 计算，与 `domain` 无关；skey 取不到时返回错误 |
+| `get_online_clients` | 官方 N-API 支持 | 桌面调 `msg.getOnLineDev` 后等待 `onLineDev` 推送，8 秒内没有推送返回 `retcode = 1500`；宿主是否每次调用都推送尚未实机确认 |
+| `set_restart` | 已实机验证 | `engine` 优雅重启（宿主 PID 不变） |
+| `clean_cache` / `set_qq_avatar` | 官方 N-API 支持 | 媒体缓存清理与受限头像上传 |
+| `set_qq_profile` | 官方 N-API 支持 | 桌面：改昵称走 `modifyDesktopMiniProfile`（签名、性别、生日沿用 `getCoreAndBaseInfo` 读到的当前值），只改签名走 `setLongNick`；空字段视为不修改；带 `company`、`college` 或 `email` 时整个调用返回 1501，不做任何修改。生日字段是否随资料读回尚未实机确认 |
 
 ### 4.5 架构边界外动作（显式拒绝 `retcode = 1501`）
 
@@ -116,6 +123,7 @@
 | `nc_get_packet_status` | 架构边界外不提供 | 私有发包通道状态查询 |
 | `get_rkey` | 架构边界外不提供 | 依赖非官方协议签名通道 |
 | `get_group_honor_info` | 架构边界外不提供 | 两端宿主内核都没有群荣誉榜接口；`getGroupHonorList` 只返回本账号在各群佩戴的荣誉 id，榜单只能抓 qun.qq.com 网页 |
+| 带 `company`、`college` 或 `email` 的 `set_qq_profile`（桌面版） | 架构边界外不提供 | 桌面内核的改资料接口 `modifyDesktopMiniProfile` 没有这三个字段，整个调用返回 1501，不做任何修改 |
 
 ### 4.6 手表版（`host.kind = "watch"`）额外拒绝的动作（`retcode = 1501`）
 
@@ -131,7 +139,7 @@
 
 | 动作 | 手表版实现 |
 | :--- | :--- |
-| `get_cookies` / `get_csrf_token` / `get_credentials` | `ITicketRuntimeService.getPskey` 换取 pskey，过期时等待宿主刷新，刷新失败时返回宿主给出的错误 |
+| `get_cookies` / `get_csrf_token` / `get_credentials` | `ITicketRuntimeService.getPskey` 换取 pskey，过期时等待宿主刷新，刷新失败时返回宿主给出的错误；skey 取 `ITicketRuntimeService.getLocalTicket(account, 4096)` 的本地缓存票据，宿主没有时返回错误 |
 | `_get_group_notice` / `_send_group_notice` / `_del_group_notice` | 内核群公告接口带 pskey 调用，配图先中转到宿主再上传 |
 | `ocr_image` | `rich_media.getScreenOCR`，图片先中转到宿主 |
 | `set_qq_profile` | 昵称 `setNickName`，签名 `setLongNick`，邮箱改写宿主资料记录后 `modifySelfProfile` |

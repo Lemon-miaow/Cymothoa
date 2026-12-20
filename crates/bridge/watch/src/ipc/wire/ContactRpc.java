@@ -167,7 +167,7 @@ final class ContactRpc {
             case "set_name":
                 return services.callTree("group", "modifyGroupName", group, Trees.string(p, "group_name"), false);
             case "approve_group_add":
-                return services.callTree("group", "operateSysNotify", false, groupNotifyOperation(p));
+                return services.callTree("group", "operateSysNotify", Trees.flag(p, "doubt"), groupNotifyOperation(p));
             case "approve_friend_add":
                 return services.callTree("buddy", "approvalFriendRequest", jsonObject(
                         "friendUid", Trees.string(p, "friend_uid"),

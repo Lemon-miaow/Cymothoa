@@ -124,13 +124,14 @@ pub fn spawn_group_notify(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let doubt = raw.get("doubt").and_then(Value::as_bool).unwrap_or(false);
         for item in items {
             let key = group_notify_dedup_key(&item);
             if !mark_dedup(&dedup, key) {
                 continue;
             }
             if let Some(ev) = decode_group_notify(&store, &bridge, &item).await {
-                let _ = tx.send(ev);
+                let _ = tx.send(mark_doubtful(ev, doubt));
             }
         }
     });
@@ -886,6 +887,15 @@ fn build_group_request(item: &Value, group_id: u64, user_id: u64, is_invite: boo
     })
 }
 
+// Requests from the host's doubtful list must be answered with the doubt flag set.
+fn mark_doubtful(mut ev: ControlEvent, doubt: bool) -> ControlEvent {
+    if let (true, ControlEvent::Request(RequestEvent::Group { flag, .. })) = (doubt, &mut ev) {
+        flag.push(FRIEND_FLAG_SEP);
+        flag.push('1');
+    }
+    ev
+}
+
 async fn decode_group_upload(
     store: &EngineStore,
     bridge: &BridgeHandle,
@@ -1521,6 +1531,34 @@ mod tests {
                 .is_none()
         );
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn mark_doubtful_appends_only_to_group_requests() {
+        let request = |flag: &str| {
+            ControlEvent::Request(RequestEvent::Group {
+                group_id: 555,
+                user_id: 1,
+                comment: String::new(),
+                flag: flag.into(),
+                sub_type: "add".into(),
+            })
+        };
+        let flag_of = |ev: ControlEvent| match ev {
+            ControlEvent::Request(RequestEvent::Group { flag, .. }) => flag,
+            other => panic!("not a group request: {other:?}"),
+        };
+        assert_eq!(
+            flag_of(mark_doubtful(request("1|7|555"), true)),
+            "1|7|555|1"
+        );
+        assert_eq!(flag_of(mark_doubtful(request("1|7|555"), false)), "1|7|555");
+        let admin = ControlEvent::Notice(NoticeEvent::GroupAdmin {
+            group_id: 555,
+            user_id: 1,
+            set: true,
+        });
+        assert_eq!(mark_doubtful(admin.clone(), true), admin);
     }
 
     async fn admin_change(

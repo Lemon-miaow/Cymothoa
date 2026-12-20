@@ -1565,6 +1565,23 @@ pub(crate) mod tests {
         .await;
     }
 
+    pub(crate) type ReplyScript = fn(&str, &[Value]) -> RpcReply;
+
+    /// Fake host answering each service call with the whole reply `answer` picks, failures included.
+    pub(crate) async fn reply_bridge(
+        label: &str,
+        answer: ReplyScript,
+    ) -> (BridgeHandle, Vec<JoinHandle<()>>) {
+        let (handle, server_task, (r, w)) = connect_fake_host(label).await;
+        let host_task = tokio::spawn(serve_calls(r, w, move |call| match call {
+            RpcCall::ServiceCall { fn_name, args, .. } => answer(&fn_name, &args),
+            other => RpcReply::Err {
+                message: format!("unscripted call {other:?}"),
+            },
+        }));
+        (handle, vec![server_task, host_task])
+    }
+
     pub(crate) type RpcLog = Arc<Mutex<Vec<RpcCall>>>;
 
     pub(crate) type RpcScript = fn(&RpcCall) -> Value;

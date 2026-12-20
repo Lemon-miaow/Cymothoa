@@ -1220,14 +1220,15 @@ fn try_encode_stateless_admin(action: &GroupAdminAction) -> Option<(&'static str
     Some(pair)
 }
 
-// Flags carry `seq|notify type|group`; a bare seq from older events still approves on hosts that only need it.
+// Flags carry `seq|notify type|group`, with `|1` appended when the request came from the host's doubtful list.
 fn group_approval_payload(flag: &str, sub_type: &str, approve: bool, reason: &str) -> Value {
-    let mut parts = flag.splitn(3, FRIEND_FLAG_SEP);
+    let mut parts = flag.splitn(4, FRIEND_FLAG_SEP);
     let seq = parts.next().unwrap_or_default();
     let notify_type = parts.next().and_then(|t| t.parse::<u64>().ok());
     let group_id = parts.next().and_then(|g| g.parse::<u64>().ok());
+    let doubt = parts.next() == Some("1");
     serde_json::json!({
-        "flag": seq, "notify_type": notify_type, "group_id": group_id,
+        "flag": seq, "notify_type": notify_type, "group_id": group_id, "doubt": doubt,
         "sub_type": sub_type, "approve": approve, "reason": reason,
     })
 }
@@ -1914,6 +1915,10 @@ mod tests {
         assert_eq!(params["notify_type"], 7);
         assert_eq!(params["group_id"], 123_456);
         assert_eq!(params["reason"], "no");
+        assert_eq!(params["doubt"], false);
+        let doubtful = group_approval_payload("1700000000123456|7|123456|1", "add", false, "no");
+        assert_eq!(doubtful["group_id"], 123_456);
+        assert_eq!(doubtful["doubt"], true);
         let bare = group_approval_payload("1700000000123456", "add", true, "");
         assert_eq!(bare["flag"], "1700000000123456");
         assert!(bare["notify_type"].is_null() && bare["group_id"].is_null());

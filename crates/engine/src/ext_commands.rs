@@ -22,7 +22,7 @@ use crate::store::{EngineStore, NewMessage};
 const EXT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_COOKIE_DOMAIN: &str = "qun.qq.com";
 
-/// Computes the DJB CSRF token (`bkn`) from `skey` or `p_skey`.
+/// Computes the DJB CSRF token (`bkn`) from `skey`.
 pub fn compute_bkn(skey: &str) -> i32 {
     let mut hash: i32 = 5381;
     for byte in skey.bytes() {
@@ -289,7 +289,7 @@ async fn execute_self_account_action(
             execute_set_avatar(bridge, media_cfg, &path_or_url).await
         }
         AccountAction::GetCookies { domain } => execute_cookies(bridge, &domain).await,
-        AccountAction::GetCsrfToken { domain } => execute_csrf_token(bridge, &domain).await,
+        AccountAction::GetCsrfToken { .. } => execute_csrf_token(bridge).await,
         AccountAction::GetOnlineClients => {
             svc_map(bridge, "msg", "getOnLineDev", vec![], |v| {
                 normalize_online_clients(&v)
@@ -808,50 +808,53 @@ async fn execute_forward_single(
 }
 
 async fn execute_cookies(bridge: &BridgeHandle, domain: &str) -> ControlReply {
-    let target = if domain.trim().is_empty() {
-        DEFAULT_COOKIE_DOMAIN
-    } else {
-        domain.trim()
+    let target = match domain.trim() {
+        "" => DEFAULT_COOKIE_DOMAIN,
+        trimmed => trimmed,
     };
-    match call_svc(bridge, "helper", "getPskey", vec![json!([target])]).await {
-        Ok(val) => {
-            let pskey = val
-                .get("domainPskeyMap")
-                .and_then(|m| m.get(target))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let uin = val.get("uin").and_then(Value::as_str).unwrap_or_default();
-            let cookie_str = if pskey.is_empty() {
-                String::new()
-            } else {
-                format!("p_uin=o{uin}; p_skey={pskey}")
-            };
-            ControlReply::Ok(ControlData::Json {
-                value: json!({ "cookies": cookie_str, "bkn": compute_bkn(pskey) }),
-            })
-        }
-        Err(e) => bridge_err(&e),
+    let (uin, skey) = match fetch_skey(bridge).await {
+        Ok(pair) => pair,
+        Err(reply) => return reply,
+    };
+    let pskey = match fetch_pskey(bridge, target).await {
+        Ok(pskey) => pskey,
+        Err(reply) => return reply,
+    };
+    let cookies = format!("uin=o{uin}; skey={skey}; p_uin=o{uin}; p_skey={pskey}");
+    ControlReply::Ok(ControlData::Json {
+        value: json!({ "cookies": cookies, "bkn": compute_bkn(&skey) }),
+    })
+}
+
+async fn execute_csrf_token(bridge: &BridgeHandle) -> ControlReply {
+    match fetch_skey(bridge).await {
+        Ok((_, skey)) => ControlReply::Ok(ControlData::Json {
+            value: json!({ "token": compute_bkn(&skey) }),
+        }),
+        Err(reply) => reply,
     }
 }
 
-async fn execute_csrf_token(bridge: &BridgeHandle, domain: &str) -> ControlReply {
-    let target = if domain.trim().is_empty() {
-        DEFAULT_COOKIE_DOMAIN
-    } else {
-        domain.trim()
-    };
-    match call_svc(bridge, "helper", "getPskey", vec![json!([target])]).await {
-        Ok(val) => {
-            let skey = val
-                .get("domainPskeyMap")
-                .and_then(|m| m.get(target))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            ControlReply::Ok(ControlData::Json {
-                value: json!({ "token": compute_bkn(skey) }),
-            })
-        }
-        Err(e) => bridge_err(&e),
+async fn fetch_skey(bridge: &BridgeHandle) -> Result<(String, String), ControlReply> {
+    let raw = svc_value(bridge, "helper", "getSkey", vec![]).await?;
+    let text = |key: &str| raw.get(key).and_then(Value::as_str).unwrap_or_default();
+    let (uin, skey) = (text("uin"), text("skey"));
+    if uin.is_empty() || skey.is_empty() {
+        return Err(err(ErrorCode::HostRejected, "host returned no skey"));
+    }
+    Ok((uin.to_owned(), skey.to_owned()))
+}
+
+async fn fetch_pskey(bridge: &BridgeHandle, domain: &str) -> Result<String, ControlReply> {
+    let raw = svc_value(bridge, "helper", "getPskey", vec![json!([domain])]).await?;
+    let keys = raw.get("domainPskeyMap");
+    let pskey = keys.and_then(|m| m.get(domain)).and_then(Value::as_str);
+    match pskey.filter(|p| !p.is_empty()) {
+        Some(pskey) => Ok(pskey.to_owned()),
+        None => Err(err(
+            ErrorCode::HostRejected,
+            format!("host returned no p_skey for {domain}"),
+        )),
     }
 }
 
@@ -924,13 +927,24 @@ async fn svc_checked(
     args: Vec<Value>,
     reply: impl FnOnce(Value) -> ControlData,
 ) -> ControlReply {
-    let raw = match call_svc(bridge, service, method, args).await {
-        Ok(raw) => raw,
-        Err(e) => return bridge_err(&e),
-    };
+    match svc_value(bridge, service, method, args).await {
+        Ok(raw) => ControlReply::Ok(reply(raw)),
+        Err(failure) => failure,
+    }
+}
+
+async fn svc_value(
+    bridge: &BridgeHandle,
+    service: &str,
+    method: &str,
+    args: Vec<Value>,
+) -> Result<Value, ControlReply> {
+    let raw = call_svc(bridge, service, method, args)
+        .await
+        .map_err(|e| bridge_err(&e))?;
     match host_rejection(&raw) {
-        Some(reason) => err(ErrorCode::HostRejected, reason),
-        None => ControlReply::Ok(reply(raw)),
+        Some(reason) => Err(err(ErrorCode::HostRejected, reason)),
+        None => Ok(raw),
     }
 }
 
@@ -962,13 +976,142 @@ pub(crate) fn err(code: ErrorCode, msg: impl Into<String>) -> ControlReply {
 mod tests {
     use std::sync::Arc;
 
+    use bridge::RpcReply;
+    use tokio::task::JoinHandle;
+
     use super::*;
-    use crate::media::tests::{RemoteFiles, remote_bridge, split_dirs};
+    use crate::media::tests::{RemoteFiles, ReplyScript, remote_bridge, reply_bridge, split_dirs};
 
     #[test]
     fn computes_standard_djb_bkn_csrf_token() {
         assert_eq!(compute_bkn(""), 5381);
         assert_eq!(compute_bkn("@123456789"), 2_080_594_018);
+    }
+
+    fn host_ok(data: Value) -> RpcReply {
+        RpcReply::Ok { data }
+    }
+
+    fn skey_ok() -> RpcReply {
+        host_ok(json!({ "uin": "10001", "skey": "@123456789" }))
+    }
+
+    fn pskey_ok() -> RpcReply {
+        host_ok(json!({ "domainPskeyMap": { "qun.qq.com": "pk" }, "uin": "10001" }))
+    }
+
+    fn ticket_host(fn_name: &str, _args: &[Value]) -> RpcReply {
+        if fn_name == "getSkey" {
+            skey_ok()
+        } else {
+            pskey_ok()
+        }
+    }
+
+    fn empty_pskey_host(fn_name: &str, _args: &[Value]) -> RpcReply {
+        if fn_name == "getSkey" {
+            skey_ok()
+        } else {
+            host_ok(json!({ "domainPskeyMap": { "qun.qq.com": "" }, "uin": "10001" }))
+        }
+    }
+
+    fn absent_pskey_host(fn_name: &str, _args: &[Value]) -> RpcReply {
+        if fn_name == "getSkey" {
+            skey_ok()
+        } else {
+            host_ok(json!({ "domainPskeyMap": {}, "uin": "10001" }))
+        }
+    }
+
+    fn empty_skey_host(fn_name: &str, _args: &[Value]) -> RpcReply {
+        if fn_name == "getSkey" {
+            host_ok(json!({ "uin": "10001", "skey": "" }))
+        } else {
+            pskey_ok()
+        }
+    }
+
+    fn failing_skey_host(fn_name: &str, _args: &[Value]) -> RpcReply {
+        if fn_name == "getSkey" {
+            RpcReply::Err {
+                message: "forceFetchClientKey failed: 3".into(),
+            }
+        } else {
+            pskey_ok()
+        }
+    }
+
+    fn unsupported_skey_host(fn_name: &str, _args: &[Value]) -> RpcReply {
+        if fn_name == "getSkey" {
+            RpcReply::Unsupported {
+                message: "skey".into(),
+            }
+        } else {
+            pskey_ok()
+        }
+    }
+
+    fn failure_code(reply: &ControlReply) -> Option<ErrorCode> {
+        match reply {
+            ControlReply::Err { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
+
+    fn json_of(reply: ControlReply) -> Value {
+        match reply {
+            ControlReply::Ok(ControlData::Json { value }) => value,
+            other => panic!("expected a json reply: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cookies_join_skey_and_pskey_and_sign_with_skey() {
+        let (bridge, tasks) = reply_bridge("ext_cookies", ticket_host).await;
+        let cookies = json_of(execute_cookies(&bridge, " ").await);
+        assert_eq!(
+            cookies["cookies"],
+            "uin=o10001; skey=@123456789; p_uin=o10001; p_skey=pk"
+        );
+        assert_eq!(cookies["bkn"], 2_080_594_018);
+        let csrf = json_of(execute_csrf_token(&bridge).await);
+        assert_eq!(csrf["token"], 2_080_594_018);
+        tasks.iter().for_each(JoinHandle::abort);
+    }
+
+    #[tokio::test]
+    async fn missing_tickets_are_errors_not_empty_success() {
+        let rejected = ErrorCode::HostRejected;
+        let cases: [(&str, ReplyScript, ErrorCode, Option<ErrorCode>); 5] = [
+            ("empty_pskey", empty_pskey_host, rejected, None),
+            ("absent_pskey", absent_pskey_host, rejected, None),
+            ("empty_skey", empty_skey_host, rejected, Some(rejected)),
+            (
+                "failing_skey",
+                failing_skey_host,
+                ErrorCode::BridgeFailed,
+                Some(ErrorCode::BridgeFailed),
+            ),
+            (
+                "unsupported_skey",
+                unsupported_skey_host,
+                ErrorCode::Unsupported,
+                Some(ErrorCode::Unsupported),
+            ),
+        ];
+        for (label, host, cookies_code, csrf_code) in cases {
+            let (bridge, tasks) = reply_bridge(label, host).await;
+            let cookies = execute_cookies(&bridge, "qun.qq.com").await;
+            assert_eq!(
+                failure_code(&cookies),
+                Some(cookies_code),
+                "{label}: {cookies:?}"
+            );
+            let csrf = execute_csrf_token(&bridge).await;
+            assert_eq!(failure_code(&csrf), csrf_code, "{label}: {csrf:?}");
+            tasks.iter().for_each(JoinHandle::abort);
+        }
     }
 
     #[tokio::test]

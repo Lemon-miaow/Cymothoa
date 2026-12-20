@@ -3,6 +3,7 @@
   const fs = process.getBuiltinModule('node:fs');
   const path = process.getBuiltinModule('node:path');
   const crypto = process.getBuiltinModule('node:crypto');
+  const https = process.getBuiltinModule('node:https');
   const { Buffer } = process.getBuiltinModule('node:buffer');
 
   const INITIAL_BACKOFF_MS = 500;
@@ -11,6 +12,10 @@
   const MEDIA_WAIT_MS = 30000;
   const GROUP_LIST_WAIT_MS = 5000;
   const MAX_RECV_BUF_BYTES = 4 * 1024 * 1024;
+  const PUSH_WAIT_MS = 8000;
+  const OCR_WAIT_MS = 10000;
+  const PTLOGIN_JUMP = 'https://ssl.ptlogin2.qq.com/jump';
+  const MAX_JUMP_HOPS = 5;
 
   let session = null;
   let loginService = null;
@@ -48,6 +53,7 @@
   const groupFileWaiters = [];
   const userDetailWaiters = [];
   const ocrWaiters = [];
+  const onlineDevWaiters = [];
   const mediaWaiters = new Map();
 
   function safeStringify(value) {
@@ -246,6 +252,14 @@
         if (!info) return;
         resolveMatchingWaiter(ocrWaiters, () => true, info);
       },
+      onLineDev: (devs) => {
+        const list = Array.isArray(devs) ? devs : [];
+        while (onlineDevWaiters.length > 0) {
+          const w = onlineDevWaiters.shift();
+          if (w.timer) clearTimeout(w.timer);
+          w.resolve(list);
+        }
+      },
       onInputStatusPush: (info) => {
         if (info) sendEvent({ event: 'input_status', raw: info });
       },
@@ -273,13 +287,17 @@
       onGroupNotifiesUpdated: (doubt, notifies) => {
         sendEvent({ event: 'group_notify', raw: { doubt: Boolean(doubt), notifies: notifies || [] } });
       },
+      // V2 pushes put scalars before the notify list, so take the first array after seq.
+      onGroupNotifiesUpdatedV2: (doubt, _seq, ...rest) => {
+        sendEvent({ event: 'group_notify', raw: { doubt: Boolean(doubt), notifies: rest.find(Array.isArray) || [] } });
+      },
       onGroupSingleScreenNotifies: (doubt, seq, notifies) => {
         const payload = { doubt: Boolean(doubt), seq: String(seq ?? ''), notifies: notifies || [] };
         resolveMatchingWaiter(sysNotifyWaiters, () => true, payload);
         sendEvent({ event: 'group_notify', raw: payload });
       },
-      onGroupSingleScreenNotifiesV2: (doubt, seq, notifies) => {
-        const payload = { doubt: Boolean(doubt), seq: String(seq ?? ''), notifies: notifies || [] };
+      onGroupSingleScreenNotifiesV2: (doubt, seq, ...rest) => {
+        const payload = { doubt: Boolean(doubt), seq: String(seq ?? ''), notifies: rest.find(Array.isArray) || [] };
         resolveMatchingWaiter(sysNotifyWaiters, () => true, payload);
         sendEvent({ event: 'group_notify', raw: payload });
       },
@@ -915,20 +933,71 @@
   }
 
   async function helperGetPskey(domains) {
-    const sess = requireSession();
-    const list = Array.isArray(domains) && domains.length > 0 ? domains : ['qun.qq.com'];
-    const tipOff = sess.getTipOffService?.();
-    if (tipOff && typeof tipOff.getPskey === 'function') {
-      const res = await tipOff.getPskey(list, true);
-      const mapObj = Object.fromEntries(mapToEntries(res?.domainPskeyMap));
-      return { domainPskeyMap: mapObj, uin: loginState.uin || '' };
+    const list = Array.isArray(domains) && domains.length > 0 ? domains.map(String) : ['qun.qq.com'];
+    const tipOff = requireSession().getTipOffService?.();
+    if (!tipOff || typeof tipOff.getPskey !== 'function') throw new Error('tip_off.getPskey unavailable');
+    const res = await tipOff.getPskey(list, true);
+    if (typeof res?.result === 'number' && res.result !== 0) {
+      throw new Error(`getPskey failed: ${res.result} ${res.errMsg || ''}`);
     }
-    throw new Error('tip_off.getPskey unavailable');
+    const mapObj = Object.fromEntries(mapToEntries(res?.domainPskeyMap));
+    const missing = list.filter((d) => !mapObj[d]);
+    if (missing.length > 0) throw new Error(`host returned no pskey for ${missing.join(', ')}`);
+    return { domainPskeyMap: mapObj, uin: loginState.uin || '' };
   }
 
   async function fetchPskeyValue(domain) {
     const res = await helperGetPskey([domain]);
     return String(res?.domainPskeyMap?.[domain] ?? '');
+  }
+
+  // Redirects are followed only to https *.qq.com hosts.
+  function nextJump(res, url) {
+    const loc = res.statusCode >= 300 && res.statusCode < 400 ? res.headers.location : null;
+    if (!loc) return null;
+    try {
+      const next = new URL(loc, url);
+      return next.protocol === 'https:' && next.hostname.endsWith('.qq.com') ? next.href : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function collectCookies(res, cookies) {
+    for (const line of res.headers['set-cookie'] || []) {
+      const pair = String(line).split(';')[0];
+      const eq = pair.indexOf('=');
+      if (eq > 0 && eq < pair.length - 1) cookies[pair.slice(0, eq).trim()] = pair.slice(eq + 1);
+    }
+  }
+
+  function jumpCookies(url, cookies, hopsLeft) {
+    return new Promise((resolve, reject) => {
+      const req = https.get(url, { timeout: PUSH_WAIT_MS }, (res) => {
+        res.resume();
+        collectCookies(res, cookies);
+        const next = hopsLeft > 0 ? nextJump(res, url) : null;
+        if (!next) return resolve(cookies);
+        jumpCookies(next, cookies, hopsLeft - 1).then(resolve, reject);
+      });
+      req.on('timeout', () => req.destroy(new Error('ptlogin jump timed out')));
+      req.on('error', (e) => reject(new Error(`ptlogin jump failed: ${e?.code || e?.message || e}`)));
+    });
+  }
+
+  async function helperGetSkey() {
+    const uin = String(loginState.uin || '');
+    if (!uin) throw new Error('not logged in');
+    const key = await requireSession().getTicketService().forceFetchClientKey('');
+    if (!key?.clientKey || Number(key.result ?? 0) !== 0) {
+      throw new Error(`forceFetchClientKey failed: ${key?.result ?? 'no reply'} ${key?.errMsg || ''}`);
+    }
+    const u1 = encodeURIComponent(`https://qun.qq.com/${uin}/infocenter`);
+    const keyIndex = encodeURIComponent(String(key.keyIndex || 19));
+    const url = `${PTLOGIN_JUMP}?ptlang=1033&clientuin=${uin}&clientkey=${encodeURIComponent(String(key.clientKey))}&u1=${u1}&keyindex=${keyIndex}`;
+    const cookies = await jumpCookies(url, {}, MAX_JUMP_HOPS);
+    if (!cookies.skey) throw new Error('ptlogin jump returned no skey');
+    return { uin, skey: cookies.skey };
   }
 
   async function helperGetFriendsWithCategory() {
@@ -1025,12 +1094,19 @@
       .filter((m) => Number(m?.shutUpTime ?? 0) > nowSec);
   }
 
+  function pushTimeout(what, waitMs) {
+    return (_res, reject) => reject(new Error(`${what} did not arrive from the host within ${waitMs} ms`));
+  }
+
   async function helperGetSystemMsg() {
     const grp = getGroupService();
-    const { entry, promise } = addTimedWaiter(sysNotifyWaiters, {}, 3000, (res) => res({ notifies: [] }));
+    const { entry, promise } = addTimedWaiter(sysNotifyWaiters, {}, PUSH_WAIT_MS, pushTimeout('group system messages', PUSH_WAIT_MS));
     try {
       const ret = await grp.getSingleScreenNotifies(false, '0', 20);
       if (Array.isArray(ret?.notifies)) return ret;
+      if (typeof ret?.result === 'number' && ret.result !== 0) {
+        throw new Error(`getSingleScreenNotifies failed: ${ret.result} ${ret.errMsg || ''}`);
+      }
       return await promise;
     } finally {
       removeWaiter(sysNotifyWaiters, entry);
@@ -1041,7 +1117,7 @@
     const code = String(groupCode);
     const grp = getGroupService();
     const pskey = await fetchPskeyValue('qun.qq.com');
-    const { entry, promise } = addTimedWaiter(bulletinWaiters, { groupCode: code }, 4000, (res) => res({ result: null }));
+    const { entry, promise } = addTimedWaiter(bulletinWaiters, { groupCode: code }, PUSH_WAIT_MS, pushTimeout('group notices', PUSH_WAIT_MS));
     try {
       await grp.getGroupBulletinList(code, pskey, '', {
         startIndex: -1,
@@ -1104,7 +1180,7 @@
     };
     if (req?.folderId) form.folderId = String(req.folderId);
     const waiter = { reqId: '' };
-    const { entry, promise } = addTimedWaiter(groupFileWaiters, waiter, 5000, (res) => res({ item: [] }));
+    const { entry, promise } = addTimedWaiter(groupFileWaiters, waiter, PUSH_WAIT_MS, pushTimeout('group file list', PUSH_WAIT_MS));
     try {
       const reqId = await rm.getGroupFileList(code, form);
       if (typeof reqId === 'string' && reqId.length > 0) entry.reqId = reqId;
@@ -1122,15 +1198,67 @@
 
   async function helperOcrImage(imagePath) {
     const rm = requireSession().getRichMediaService();
-    const { entry, promise } = addTimedWaiter(ocrWaiters, {}, 10000, (res) => res(null));
+    const { entry, promise } = addTimedWaiter(ocrWaiters, {}, OCR_WAIT_MS, pushTimeout('OCR result', OCR_WAIT_MS));
     try {
       const ret = await rm.getScreenOCR(String(imagePath));
-      if (ret && (ret.ocrResult || ret.texts || ret.result !== 0)) return ret;
-      const ev = await promise;
-      return ev || ret;
+      const rejected = typeof ret?.result === 'number' && ret.result !== 0;
+      const lines = [ret?.ocrResult, ret?.texts, ret?.result].some(Array.isArray);
+      if (rejected || lines) return ret;
+      return await promise;
     } finally {
       removeWaiter(ocrWaiters, entry);
     }
+  }
+
+  async function helperOnlineDevices() {
+    const { entry, promise } = addTimedWaiter(onlineDevWaiters, {}, PUSH_WAIT_MS, pushTimeout('online device list', PUSH_WAIT_MS));
+    try {
+      const ret = await getMsgService().getOnLineDev();
+      if (typeof ret?.result === 'number' && ret.result !== 0) {
+        throw new Error(`getOnLineDev failed: ${ret.result} ${ret.errMsg || ''}`);
+      }
+      return { result: 0, onLineDev: await promise };
+    } finally {
+      removeWaiter(onlineDevWaiters, entry);
+    }
+  }
+
+  function unsupported(what, reason) {
+    const e = new Error(`${what} is not supported by the desktop host: ${reason}`);
+    e.unsupported = true;
+    return e;
+  }
+
+  async function ownMiniProfile(prof, nick, longNick) {
+    const uid = String(loginState.uid || '');
+    const raw = uid ? await prof.getCoreAndBaseInfo('nodeStore', [uid]) : null;
+    const base = (raw instanceof Map ? raw.get(uid) : raw?.[uid])?.baseInfo;
+    if (!base) throw new Error('own profile not available from the host');
+    return {
+      nick,
+      longNick: longNick || String(base.longNick ?? ''),
+      sex: Number(base.sex ?? 0),
+      birthday: {
+        birthday_year: String(base.birthday_year ?? 0),
+        birthday_month: String(base.birthday_month ?? 0),
+        birthday_day: String(base.birthday_day ?? 0),
+      },
+      location: undefined,
+    };
+  }
+
+  // Empty fields mean unchanged; unsupported fields are refused before anything is written.
+  async function helperEditProfile(profile) {
+    const p = profile || {};
+    for (const field of ['company', 'college', 'email']) {
+      if (String(p[field] || '')) throw unsupported(`setting the profile ${field}`, 'modifyDesktopMiniProfile has no such field');
+    }
+    const nick = String(p.nick || '');
+    const longNick = String(p.longNick || '');
+    const prof = profileService || requireSession().getProfileService();
+    if (nick) return await prof.modifyDesktopMiniProfile(await ownMiniProfile(prof, nick, longNick));
+    if (longNick) return await prof.setLongNick(longNick);
+    return { result: 0 };
   }
 
   async function helperForwardSingle(msgId, srcPeer, dstPeer) {
@@ -1147,6 +1275,7 @@
 
   const helperService = {
     getPskey: helperGetPskey,
+    getSkey: helperGetSkey,
     getFriendsWithCategory: helperGetFriendsWithCategory,
     getUserDetail: helperGetUserDetail,
     getGroupDetail: helperGetGroupDetail,
@@ -1161,6 +1290,27 @@
     forwardSingle: helperForwardSingle,
     sendPoke: helperSendPoke,
   };
+
+  // Desktop counterparts for host calls whose kernel API differs from what the engine sends.
+  const serviceSubstitutes = {
+    'msg.getOnLineDev': helperOnlineDevices,
+    'profile.modifySelfProfile': helperEditProfile,
+  };
+
+  function groupNotifyOperation(p) {
+    if (p.notify_type == null || p.group_id == null) {
+      throw new Error('group request flag lacks its type and group; take a fresh flag from the request event');
+    }
+    return {
+      operateType: p.approve ? 1 : 2,
+      targetMsg: {
+        seq: String(p.flag || ''),
+        type: Number(p.notify_type),
+        groupCode: String(p.group_id),
+        postscript: String(p.reason || ' '),
+      },
+    };
+  }
 
   async function rpcUidToUin(uids) {
     const sess = requireSession();
@@ -1263,7 +1413,7 @@
           case 'set_name':
             return await grp.modifyGroupName(String(p.group_id), String(p.group_name || ''), false);
           case 'approve_group_add':
-            return await grp.operateSysNotify(false, { operateType: p.approve ? 1 : 2, targetMsg: { seq: String(p.flag || '') }, refuseReason: String(p.reason || '') });
+            return await grp.operateSysNotify(Boolean(p.doubt), groupNotifyOperation(p));
           case 'approve_friend_add':
             return await buddy.approvalFriendRequest({ friendUid: String(p.friend_uid || ''), reqTime: String(p.req_time || ''), accept: Boolean(p.approve) });
           default:
@@ -1271,6 +1421,9 @@
         }
       }
       case 'service_call': {
+        const args = Array.isArray(call.args) ? call.args : [];
+        const substitute = serviceSubstitutes[`${call.service}.${call.fn_name}`];
+        if (substitute) return await substitute(...args);
         const sess = requireSession();
         const svcMap = {
           helper: () => helperService,
@@ -1290,7 +1443,7 @@
         if (!svc || typeof svc[call.fn_name] !== 'function') {
           throw new Error(`host method unavailable: ${call.service}.${call.fn_name}`);
         }
-        return await svc[call.fn_name](...(Array.isArray(call.args) ? call.args : []));
+        return await svc[call.fn_name](...args);
       }
       default:
         throw new Error('unimplemented: ' + String(method));
@@ -1320,7 +1473,9 @@
           sendFrame({
             kind: 'reply',
             id: frame.id,
-            reply: { status: 'err', message: String(err?.message || err) },
+            reply: err?.unsupported
+              ? { status: 'unsupported', message: String(err.message) }
+              : { status: 'err', message: String(err?.message || err) },
           });
         },
       );

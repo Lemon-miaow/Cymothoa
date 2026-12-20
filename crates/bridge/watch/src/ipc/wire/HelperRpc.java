@@ -46,6 +46,7 @@ final class HelperRpc {
             case "getGroupFileList": return groupFileList(text(args, 0), Trees.object(arg(args, 1)));
             case "forwardSingle": return forwardSingle(args);
             case "getPskey": return tickets.pskeys(Trees.list(arg(args, 0)));
+            case "getSkey": return tickets.skey();
             case "getGroupBulletins": return groupBulletins(text(args, 0));
             case "publishGroupBulletin": return publishBulletin(text(args, 0), text(args, 1), text(args, 2));
             case "deleteGroupBulletin": return deleteBulletin(text(args, 0), text(args, 1));
