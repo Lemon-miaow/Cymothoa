@@ -71,6 +71,10 @@ final class OutboundMediaTest {
         equal(2, out.get("voiceType"), "voice type");
         check(!((List<?>) out.get("waveAmplitudes")).isEmpty(), "waveform present");
         check(!new File(src).exists(), "upload discarded");
+        String amr = f.upload("amr", "#!AMR\n0000");
+        Map<String, Object> amrOut = inner(f.media.prepare(element(4, "pttElement",
+                Collections.<String, Object>singletonMap("filePath", amr))), "pttElement");
+        equal(0, amrOut.get("formatType"), "amr");
     }
 
     private static void videoThumbFollowsTheVideoKey(File root) throws Exception {

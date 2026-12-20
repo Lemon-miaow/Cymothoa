@@ -1200,10 +1200,11 @@ async fn download_via_bridge(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use bridge::{BridgeEvent, BridgeFrame, BridgeServer, RpcReply};
+    use futures_util::future::join_all;
     use tokio::io::AsyncBufReadExt;
     use tokio::net::UnixStream;
     use tokio::task::JoinHandle;
@@ -1499,7 +1500,12 @@ mod tests {
 
     const REMOTE_READ_CAP: usize = 100;
 
-    async fn remote_bridge(label: &str, files: RemoteFiles) -> (BridgeHandle, Vec<JoinHandle<()>>) {
+    type HostSocket = (
+        tokio::net::unix::OwnedReadHalf,
+        tokio::net::unix::OwnedWriteHalf,
+    );
+
+    async fn connect_fake_host(label: &str) -> (BridgeHandle, JoinHandle<()>, HostSocket) {
         let sock = temp_path(label, "sock");
         let (server, handle, mut events) = BridgeServer::bind(&sock).expect("bind");
         let server_task = tokio::spawn(async move {
@@ -1513,8 +1519,46 @@ mod tests {
             .await
             .expect("hello");
         let _ = events.recv().await;
+        (handle.with_remote_files(), server_task, (r, w))
+    }
+
+    async fn remote_bridge(label: &str, files: RemoteFiles) -> (BridgeHandle, Vec<JoinHandle<()>>) {
+        let (handle, server_task, (r, w)) = connect_fake_host(label).await;
         let host_task = tokio::spawn(serve_remote_files(r, w, files));
-        (handle.with_remote_files(), vec![server_task, host_task])
+        (handle, vec![server_task, host_task])
+    }
+
+    // Holds every call for a while before failing it, recording the most calls ever pending at once.
+    async fn serve_slow_failures(socket: HostSocket, peak: Arc<AtomicUsize>) {
+        let (r, mut w) = socket;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let writer = tokio::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                let _ = w.write_all(line.as_bytes()).await;
+            }
+        });
+        let pending = Arc::new(AtomicUsize::new(0));
+        let mut reader = tokio::io::BufReader::new(r);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let frame: BridgeFrame = serde_json::from_str(line.trim()).expect("frame");
+            line.clear();
+            let BridgeFrame::Call { id, .. } = frame else {
+                continue;
+            };
+            peak.fetch_max(pending.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            let (tx, pending) = (tx.clone(), Arc::clone(&pending));
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                pending.fetch_sub(1, Ordering::SeqCst);
+                let reply = RpcReply::Err {
+                    message: "host offline".into(),
+                };
+                let out = serde_json::to_string(&BridgeFrame::Reply { id, reply }).expect("json");
+                let _ = tx.send(format!("{out}\n"));
+            });
+        }
+        writer.abort();
     }
 
     async fn serve_remote_files(
@@ -1707,6 +1751,28 @@ mod tests {
         let cache = fs::read_dir(base.join("cache")).expect("cache").count();
         assert_eq!(cache, 0);
         tasks.iter().for_each(JoinHandle::abort);
+        let _ = fs::remove_file(&db);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn caps_concurrent_remote_downloads() {
+        let db = temp_path("pullcap", "redb");
+        let (base, cfg) = split_dirs("pullcap");
+        let store = EngineStore::open(&db).expect("open store");
+        let (bridge, server_task, socket) = connect_fake_host("pullcap_host").await;
+        let peak = Arc::new(AtomicUsize::new(0));
+        let host_task = tokio::spawn(serve_slow_failures(socket, Arc::clone(&peak)));
+        let msg = file_message(None, 10);
+
+        let fetches = (0..12).map(|_| fetch_media(&store, &bridge, &cfg, &msg, "e1"));
+        let results = join_all(fetches).await;
+
+        assert!(results.iter().all(Result::is_err));
+        let peak = peak.load(Ordering::SeqCst);
+        assert!((2..=8).contains(&peak), "peak pending downloads {peak}");
+        server_task.abort();
+        host_task.abort();
         let _ = fs::remove_file(&db);
         let _ = fs::remove_dir_all(&base);
     }
