@@ -72,17 +72,14 @@ docker compose logs -f cymothoa
 
 ## 手表版宿主（实验性）
 
-宿主也可以换成安卓手表版客户端 `com.tencent.qqlite` 9.0.7。客户端原样运行在 [redroid](https://github.com/remote-android/redroid-doc) 容器里，supervisor 经 adb 安装并拉起它，再用 `am attach-agent` 载入一个 JVMTI agent；agent 从 engine 取回内存中的 dex 桥，之后的协议与桌面宿主一致。APK 与设备上的文件保持原样。手表版只提供容器部署，数据目录不能与桌面版共用。
+宿主也可以换成同一 IM 的安卓手表版客户端。客户端原样运行在 [redroid](https://github.com/remote-android/redroid-doc) 容器里，supervisor 经 adb 安装并拉起它，再用 `am attach-agent` 载入一个 JVMTI agent；agent 从 engine 取回内存中的 dex 桥，之后的协议与桌面宿主一致。APK 与设备上的文件保持原样。手表版只提供容器部署，数据目录不能与桌面版共用。
 
 [`compose.watch.yaml`](compose.watch.yaml) 启动两个容器：`redroid` 运行安卓 11 与手表版客户端，`cymothoa` 是协议端（与桌面版同一镜像，`CYMOTHOA_HOST=watch`）。已在 x86_64 Linux 上实测；arm64 主机的 CPU 需支持 32 位用户态，尚未实测。在仓库根目录执行以下步骤，`data/`、`home/`、`android/` 会建在这里：
 
 1. 加载 binder：`sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"`。
-2. 准备客户端安装包 `data/qqlite.apk`。supervisor 安装前核对签名：APK 必须带 v2 或 v3 签名，且签名块里每个签名者的证书都是腾讯的（证书 SHA-256 `ea6e97ad6c34f7039a9c6daba732c97d0e098e83ede2b4d52c76eb0184ac7a38`），签名本身由安卓安装器校验。改动过或重新签名的包会被拒绝，所以从任何渠道拿到的官方包都能用。获取方式任选其一：
-   - 从装有手表 QQ 的安卓设备导出：`adb shell pm path com.tencent.qqlite` 查到路径后，`adb pull <路径> data/qqlite.apk`。
-   - 从第三方手表论坛 HiWear 的 [QQ手表版页面](https://bbs.hiwear.net/resources/2594/) 下载，存为 `data/qqlite.apk`。腾讯官方渠道已不提供这个版本。
-   - 什么都不放：入口脚本启动时从同一页面的附件自动下载，同样的签名核对通过后才保存，之后不再重复下载；可用 `WATCH_APK_URL` 换成其他地址。
+2. 准备客户端安装包，放在 `data/` 下，文件名见 [`deploy/docker/config.watch.toml`](deploy/docker/config.watch.toml) 的 `apk_path`。supervisor 安装前核对签名，只接受发行方原始签名的包，改动过或重新签名的包会被拒绝。可以从已安装该客户端的安卓设备用 `adb pull` 导出；什么都不放时，入口脚本启动时自动下载，同样核对签名后才保存，之后不再重复下载，可用 `WATCH_APK_URL` 换成其他地址。
 
-   已验证的版本是 9.0.7（versionCode 2564）。其他版本同样能安装，日志会给出未验证警告，部分功能可能不可用。
+   已验证的版本是 versionCode 2564。其他版本同样能安装，日志会给出未验证警告，部分功能可能不可用。
 3. 拉取镜像并启动。手表支持从 v0.2.0 起包含在镜像里，先 `pull` 可避免沿用本机旧的 `latest`；本地构建 redroid 镜像需要 Docker Engine 25 或更新版本：
 
    ```sh
@@ -92,7 +89,7 @@ docker compose logs -f cymothoa
    ```
 
    需要自动下载安装包时，协议端等下载完成才启动。日志输出 `generated console password`（控制台密码）与 `generated onebot access token`（访问令牌）后进行下一步。
-4. 打开 <http://127.0.0.1:3000> 登录控制台，在「会话登录」页点「获取二维码」，用手机 QQ 扫码确认即可登录。点击获取即表示同意手表 QQ 的隐私政策，协议端会代为完成客户端里的同意步骤；二维码过期后会自动换新，最多连续 3 次。
+4. 打开 <http://127.0.0.1:3000> 登录控制台，在「会话登录」页点「获取二维码」，用手机客户端扫码确认即可登录。点击获取即表示同意该客户端的隐私政策，协议端会代为完成客户端里的同意步骤；二维码过期后会自动换新，最多连续 3 次。
 5. 机器人框架的连接方式与桌面版相同：`http://127.0.0.1:5700` 或 `ws://127.0.0.1:6700`，并填写访问令牌。
 
 手表版的 compose 命令都要带 `-f compose.watch.yaml`，更新执行 `docker compose -f compose.watch.yaml pull cymothoa && docker compose -f compose.watch.yaml up -d --build`。「配置与更新」里不带 `-f` 的命令读取桌面版 `compose.yaml`，会把手表版容器重建成桌面版。
