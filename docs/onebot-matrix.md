@@ -24,15 +24,15 @@
 | 消息段 | 收 | 发 | 状态 | 说明 |
 | :--- | :---: | :---: | :--- | :--- |
 | `text` | 是 | 是 | 已实机验证 | 原生文本段与 CQ 编解码 |
-| `at` (`qq` / `all`) | 是 | 是 | 已实机验证 | 群成员 UIN 与全体成员 |
-| `reply` | 是 | 是 | 官方 N-API 支持 | 自动映射 `onebot_id` 与原生 `msgSeq`（基础映射已实测）；入站 `replayMsgId` 为 0 时改用 `sourceMsgIdInRecords`，库里查不到原消息且带 `replayMsgSeq` 时，群聊经 `msg.getSingleMsg` 按 seq 回查（回包 `msgSeq` 必须一致，命中的原消息顺带入库，不上报事件），私聊不做 seq 回查；回退路径尚未实机验证 |
+| `at` (`qq` / `all`) | 是 | 是 | 已实机验证 | 群成员 UIN 与全体成员；入站一条消息里的所有 @ 合并成一次 uid→UIN 查询 |
+| `reply` | 是 | 是 | 官方 N-API 支持 | 自动映射 `onebot_id` 与原生 `msgSeq`（基础映射已实测）；入站 `replayMsgId` 为 0 时改用 `sourceMsgIdInRecords`，库里查不到原消息且带 `replayMsgSeq` 时，群聊经 `msg.getSingleMsg` 按 seq 回查（回包 `msgSeq` 必须一致，命中的原消息顺带入库，不上报事件），每条入站消息最多回查一次，私聊不做 seq 回查；回退路径尚未实机验证 |
 | `image` (`summary` / `sub_type`) | 是 | 是 | 已实机验证 | 支持本地文件、`http(s)://`、`base64://` 与 `/media` 代理；入站 `file` 只在文件名为宿主 `<md5>.<扩展名>` 时保留原名，其余图片、语音、视频、文件一律为 `<native_msg_id>:<element_id>`（数组格式与 `raw_message` 一致），文件原名放 `name` |
 | `face` | 是 | 是 | 已实机验证 | 系统表情 `id` 双向映射（含 CQ 码） |
 | `mface` | 是 | 是 | 官方 N-API 支持 | 商城表情 `emoji_id` / `emoji_package_id` / `key` / `summary` |
 | `record` | 是 | 是 | 已实机验证 | 内置 SILK 编解码（进程外运行），按 SILK 帧数计算时长；MP3 / WAV / OGG 等需 `ffmpeg` |
 | `video` | 是 | 是 | 已实机验证 | 支持本地/URL 发送与 MP4 `mvhd` 时长探测；无 `ffmpeg` 时使用内置缩略图 |
 | `file` | 是 | 是 | 已实机验证 | 收发均带 `file_id`（群文件即群文件系统 ID）与 `file_size` |
-| `forward` / `node` | 是 | 是 | 官方 N-API 支持 | 收：入站时经 `getMultiMsg` 展开，`data.id` 为引擎生成的转发 ID，`data.content` 内联节点（嵌套最多 8 层、单卡最多 300 节点、15 秒预算，超出或宿主拒绝时该层只给 `id`）；发：<=100 节点自定义合并转发（含事务回滚），节点 `name` / `uin` 暂被忽略，统一以 Bot 身份显示 |
+| `forward` / `node` | 是 | 是 | 官方 N-API 支持 | 收：入站时经 `getMultiMsg` 展开，`data.id` 为引擎生成的转发 ID，`data.content` 内联节点（嵌套最多 8 层；同一条消息的所有卡片共用 300 节点、15 秒与 1 MiB 预算，同时最多展开 2 条消息，库里已内联过的 `resId` 不再展开；超出、闸门已满或宿主拒绝时该卡只给 `id`，可再经 `get_forward_msg` 实时拉取）；发：<=100 节点自定义合并转发（含事务回滚），节点 `name` / `uin` 暂被忽略，统一以 Bot 身份显示 |
 | `json` | 是 | 是 | 官方 N-API 支持 | 与合并转发卡片自动分流 |
 
 ## 3. 事件上报支持

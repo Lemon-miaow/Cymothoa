@@ -8,18 +8,21 @@ use serde_json::json;
 
 use crate::decode::{decode_raw_message, is_chat_record};
 use crate::host_result::host_rejection;
-use crate::identity::resolve_uid_to_uin;
+use crate::identity::{resolve_uid_to_uin, resolve_uids_to_uins};
 use crate::store::EngineStore;
 
 /// Bounds the inbound pipeline's wait on a reply target lookup.
 const SEQ_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Resolves all mentions in one batched lookup and lets at most one reply fall back to a host seq query.
 pub(crate) async fn resolve_segment_refs(
     store: &EngineStore,
     bridge: &BridgeHandle,
     conversation: ConversationId,
     segments: &mut [MessageSegment],
 ) {
+    let uins = resolve_uids_to_uins(store, bridge, &unresolved_mentions(segments)).await;
+    let mut seq_query_left = true;
     for seg in segments {
         match seg {
             MessageSegment::At {
@@ -27,36 +30,56 @@ pub(crate) async fn resolve_segment_refs(
                 uid: Some(uid),
                 all: false,
             } if uin.is_none() => {
-                *uin = resolve_uid_to_uin(store, bridge, uid).await;
+                *uin = uins.get(uid.as_str()).copied();
             }
             MessageSegment::Reply {
                 native_msg_id,
                 onebot_id,
                 seq,
             } if onebot_id.is_none() => {
-                *onebot_id = resolve_reply(store, bridge, conversation, *native_msg_id, *seq).await;
+                *onebot_id = stored_reply(store, *native_msg_id);
+                if onebot_id.is_none() {
+                    *onebot_id =
+                        reply_by_seq(store, bridge, conversation, *seq, &mut seq_query_left).await;
+                }
             }
             _ => {}
         }
     }
 }
 
-async fn resolve_reply(
+fn unresolved_mentions(segments: &[MessageSegment]) -> Vec<String> {
+    segments
+        .iter()
+        .filter_map(|seg| match seg {
+            MessageSegment::At {
+                uin: None,
+                uid: Some(uid),
+                all: false,
+            } => Some(uid.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn stored_reply(store: &EngineStore, native_msg_id: u64) -> Option<i32> {
+    (native_msg_id != 0)
+        .then(|| store.messages().onebot_id_for_native(native_msg_id))
+        .and_then(|found| found.ok().flatten())
+}
+
+async fn reply_by_seq(
     store: &EngineStore,
     bridge: &BridgeHandle,
     conversation: ConversationId,
-    native_msg_id: u64,
     seq: Option<u64>,
+    query_left: &mut bool,
 ) -> Option<i32> {
-    let stored = (native_msg_id != 0)
-        .then(|| store.messages().onebot_id_for_native(native_msg_id))
-        .and_then(|found| found.ok().flatten());
-    if stored.is_some() {
-        return stored;
-    }
-    let (ConversationId::Group { group_id }, Some(seq)) = (conversation, seq) else {
+    let (ConversationId::Group { group_id }, Some(seq), true) = (conversation, seq, *query_left)
+    else {
         return None;
     };
+    *query_left = false;
     persist_group_msg_by_seq(store, bridge, group_id, seq).await
 }
 
@@ -104,7 +127,7 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::*;
-    use crate::media::tests::{scripted_bridge, split_dirs};
+    use crate::media::tests::{rpc_bridge, scripted_bridge, split_dirs};
     use crate::store::NewMessage;
 
     const GROUP: ConversationId = ConversationId::Group { group_id: 900 };
@@ -195,6 +218,7 @@ mod tests {
         assert_eq!(onebot_id_of(&segs[0]), fetched);
         assert_eq!(onebot_id_of(&segs[1]), None);
         let calls = log.lock().expect("log").clone();
+        assert_eq!(calls.len(), 1);
         assert_eq!(
             calls[0].1,
             vec![
@@ -202,6 +226,38 @@ mod tests {
                 json!("55")
             ]
         );
+        tasks.iter().for_each(JoinHandle::abort);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn uid_host(call: &RpcCall) -> Value {
+        match call {
+            RpcCall::UidToUin { .. } => json!({ "u_a": "1001", "u_b": 1002 }),
+            _ => json!({}),
+        }
+    }
+
+    #[tokio::test]
+    async fn mentions_resolve_in_one_batched_lookup() {
+        let (base, _cfg) = split_dirs("refs_batch");
+        let store = EngineStore::open(&base.join("engine.redb")).expect("open");
+        let (bridge, log, tasks) = rpc_bridge("refs_batch", uid_host).await;
+        let at = |uid: &str| MessageSegment::At {
+            uin: None,
+            uid: Some(uid.into()),
+            all: false,
+        };
+        let mut segs = vec![at("u_a"), at("u_b"), at("u_a"), at("u_ghost")];
+        resolve_segment_refs(&store, &bridge, GROUP, &mut segs).await;
+        let uins: Vec<Option<u64>> = segs
+            .iter()
+            .map(|seg| match seg {
+                MessageSegment::At { uin, .. } => *uin,
+                other => panic!("expected a mention: {other:?}"),
+            })
+            .collect();
+        assert_eq!(uins, vec![Some(1001), Some(1002), Some(1001), None]);
+        assert_eq!(log.lock().expect("log").len(), 1);
         tasks.iter().for_each(JoinHandle::abort);
         let _ = fs::remove_dir_all(&base);
     }

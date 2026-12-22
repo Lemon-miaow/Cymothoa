@@ -27,8 +27,11 @@ pub const MAX_FORWARD_TREE_NODES: usize = 300;
 /// Hard cap on custom nodes per multi-forward request.
 pub const MAX_CUSTOM_FORWARD_NODES: usize = 100;
 
-/// Time allowed to expand cards before an inbound message is published.
+/// Time allowed to expand all cards of an inbound message before it is published.
 pub const INLINE_FORWARD_BUDGET: Duration = Duration::from_secs(15);
+
+/// Largest serialized size of all cards inlined into one stored message.
+pub const MAX_INLINE_FORWARD_BYTES: usize = 1024 * 1024;
 
 const FORWARD_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -47,20 +50,11 @@ pub async fn expand_forward_tree(
     source: &ForwardSource,
     budget: Duration,
 ) -> Result<Vec<ForwardNodeView>, EngineError> {
-    let mut walk = TreeWalk {
-        store,
-        bridge,
-        peer: &source.peer,
-        root: source.root_msg_id.to_string(),
-        deadline: Instant::now() + budget,
-        nodes_left: MAX_FORWARD_TREE_NODES,
-        visited: HashSet::new(),
-        uins: HashMap::new(),
-    };
+    let mut walk = TreeWalk::new(store, bridge, &source.peer, source.root_msg_id, budget);
     walk.level(source.parent_msg_id, 0).await
 }
 
-/// Expands the top-level cards of a message that is about to be stored, leaving failed cards unexpanded.
+/// Expands a new message's top-level cards under one shared time, node and size budget, skipping cards stored inline elsewhere.
 pub async fn expand_inline_forwards(
     store: &EngineStore,
     bridge: &BridgeHandle,
@@ -68,24 +62,39 @@ pub async fn expand_inline_forwards(
     native_msg_id: u64,
     segments: &mut [MessageSegment],
 ) {
+    let mut walk = TreeWalk::new(store, bridge, peer, native_msg_id, INLINE_FORWARD_BUDGET);
+    let mut bytes_left = MAX_INLINE_FORWARD_BYTES;
     for seg in segments {
         let MessageSegment::Forward {
-            root_msg_id, nodes, ..
+            res_id,
+            root_msg_id,
+            nodes,
+            ..
         } = seg
         else {
             continue;
         };
-        let source = ForwardSource {
-            peer: peer.clone(),
-            root_msg_id: native_msg_id,
-            parent_msg_id: *root_msg_id,
+        if walk.exhausted(*root_msg_id) || res_already_inlined(store, res_id) {
+            continue;
+        }
+        let Ok(expanded) = walk.level(*root_msg_id, 0).await else {
+            continue;
         };
-        if let Ok(expanded) =
-            expand_forward_tree(store, bridge, &source, INLINE_FORWARD_BUDGET).await
-        {
+        let size = serde_json::to_vec(&expanded).map_or(usize::MAX, |b| b.len());
+        if size <= bytes_left {
+            bytes_left -= size;
             *nodes = Some(expanded);
         }
     }
+}
+
+fn res_already_inlined(store: &EngineStore, res_id: &str) -> bool {
+    let Ok(Some(owner)) = store.messages().get_by_forward_res_id(res_id) else {
+        return false;
+    };
+    forward_cards(&owner.segments)
+        .iter()
+        .any(|card| card.res_id == res_id && card.nodes.is_some())
 }
 
 /// A forward card inside a message; `top` marks cards that are not nested in another card.
@@ -154,7 +163,30 @@ struct TreeWalk<'a> {
     uins: HashMap<String, Option<u64>>,
 }
 
-impl TreeWalk<'_> {
+impl<'a> TreeWalk<'a> {
+    fn new(
+        store: &'a EngineStore,
+        bridge: &'a BridgeHandle,
+        peer: &'a Peer,
+        root_msg_id: u64,
+        budget: Duration,
+    ) -> Self {
+        Self {
+            store,
+            bridge,
+            peer,
+            root: root_msg_id.to_string(),
+            deadline: Instant::now() + budget,
+            nodes_left: MAX_FORWARD_TREE_NODES,
+            visited: HashSet::new(),
+            uins: HashMap::new(),
+        }
+    }
+
+    fn exhausted(&self, parent_msg_id: u64) -> bool {
+        self.nodes_left == 0 || self.visited.contains(&parent_msg_id)
+    }
+
     fn level(&mut self, parent_msg_id: u64, depth: usize) -> LevelFuture<'_> {
         Box::pin(async move {
             self.visited.insert(parent_msg_id);
@@ -213,10 +245,7 @@ impl TreeWalk<'_> {
             else {
                 continue;
             };
-            if depth >= MAX_FORWARD_DEPTH
-                || self.nodes_left == 0
-                || self.visited.contains(root_msg_id)
-            {
+            if depth >= MAX_FORWARD_DEPTH || self.exhausted(*root_msg_id) {
                 continue;
             }
             if let Ok(children) = self.level(*root_msg_id, depth).await {
@@ -593,6 +622,101 @@ mod tests {
         mock_host.abort();
         srv_task.abort();
         let _ = std::fs::remove_file(&db);
+    }
+
+    fn text_record(msg_id: &str, text: String) -> Value {
+        json!({ "msgId": msg_id, "chatType": 2, "senderUid": "u1", "senderUin": "10001",
+            "msgTime": "1700000000",
+            "elements": [{ "elementType": 1, "elementId": "e1",
+                "textElement": { "content": text, "atType": 0 } }] })
+    }
+
+    fn inline_host(call: &RpcCall) -> Value {
+        let RpcCall::GetMultiMsg { parent_msg_id, .. } = call else {
+            return json!({});
+        };
+        let text = match parent_msg_id.as_str() {
+            "102" => "x".repeat(MAX_INLINE_FORWARD_BYTES + 1),
+            other => format!("node of {other}"),
+        };
+        json!({ "msgList": [text_record("9001", text)] })
+    }
+
+    fn card(res_id: &str, root_msg_id: u64, nodes: Option<Vec<ForwardNodeView>>) -> MessageSegment {
+        MessageSegment::Forward {
+            res_id: res_id.into(),
+            root_msg_id,
+            summary: vec![],
+            nodes,
+        }
+    }
+
+    fn owner_of(native_msg_id: u64, segments: Vec<MessageSegment>) -> crate::store::NewMessage {
+        crate::store::NewMessage {
+            native_msg_id,
+            conversation: control::ConversationId::Group { group_id: 1 },
+            peer_uid: "1".into(),
+            peer_name: String::new(),
+            sender_uin: Some(10001),
+            sender_uid: "u1".into(),
+            sender_name: "a".into(),
+            sender_card: None,
+            sender_role: None,
+            msg_seq: None,
+            temp_group_id: None,
+            msg_time_ms: 0,
+            segments,
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_cards_share_one_budget_and_skip_known_or_oversized() {
+        let (base, _cfg) = crate::media::tests::split_dirs("fwd_inline");
+        let store = EngineStore::open(&base.join("engine.redb")).expect("open");
+        let stored_node = ForwardNodeView {
+            native_msg_id: 1,
+            sender_uin: None,
+            sender_name: String::new(),
+            msg_time_ms: 0,
+            segments: vec![],
+        };
+        let owners = [
+            owner_of(50, vec![card("r_known", 50, Some(vec![stored_node]))]),
+            owner_of(51, vec![card("r_bare", 51, None)]),
+        ];
+        for owner in &owners {
+            store.messages().save(owner).expect("save owner");
+        }
+        let (bridge, log, tasks) = crate::media::tests::rpc_bridge("fwd_inline", inline_host).await;
+        let mut segments = vec![
+            card("r_a", 100, None),
+            card("r_dup", 100, None),
+            card("r_known", 101, None),
+            card("r_big", 102, None),
+            card("r_bare", 103, None),
+        ];
+        let peer = source(1).peer;
+        expand_inline_forwards(&store, &bridge, &peer, 60, &mut segments).await;
+        let expanded: Vec<Option<usize>> = segments
+            .iter()
+            .map(|seg| match seg {
+                MessageSegment::Forward { nodes, .. } => nodes.as_ref().map(Vec::len),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(expanded, vec![Some(1), None, None, None, Some(1)]);
+        let parents: Vec<String> = log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter_map(|call| match call {
+                RpcCall::GetMultiMsg { parent_msg_id, .. } => Some(parent_msg_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(parents, ["100", "102", "103"]);
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

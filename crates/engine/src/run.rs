@@ -16,7 +16,7 @@ use control::{
     OutboxConfig,
 };
 use serde_json::Value;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 
 use crate::control_server::{ControlServer, IncomingCommand};
 use crate::decode::{DecodedMessage, decode_raw_message, encode_out_elements, is_chat_record};
@@ -46,6 +46,7 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const FORWARD_QUERY_BUDGET: Duration = Duration::from_secs(30);
 const OUTBOX_TICK: Duration = Duration::from_millis(100);
 const MAX_CONCURRENT_ASYNC_COMMANDS: usize = 32;
+const MAX_CONCURRENT_INBOUND_EXPANSIONS: usize = 2;
 const FORCED_MEMBER_PULL_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_QR_PNG_BYTES: usize = 64 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -75,8 +76,9 @@ struct EngineRuntime {
     send_done_tx: mpsc::Sender<SendOutcome>,
     nick_tx: mpsc::Sender<String>,
     send_waiters: HashMap<u64, oneshot::Sender<ControlReply>>,
-    inbound_sem: Arc<tokio::sync::Semaphore>,
-    async_cmd_sem: Arc<tokio::sync::Semaphore>,
+    inbound_sem: Arc<Semaphore>,
+    forward_gate: Arc<Semaphore>,
+    async_cmd_sem: Arc<Semaphore>,
     notice_dedup: Arc<StdMutex<NoticeDedup>>,
     request_dedup: Arc<StdMutex<NoticeDedup>>,
     skeys: Arc<SkeyCache>,
@@ -171,8 +173,9 @@ impl EngineRuntime {
             send_done_tx,
             nick_tx,
             send_waiters: HashMap::new(),
-            inbound_sem: Arc::new(tokio::sync::Semaphore::new(16)),
-            async_cmd_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ASYNC_COMMANDS)),
+            inbound_sem: Arc::new(Semaphore::new(16)),
+            forward_gate: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_EXPANSIONS)),
+            async_cmd_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_ASYNC_COMMANDS)),
             notice_dedup: Arc::new(StdMutex::new(NoticeDedup::default())),
             request_dedup: Arc::new(StdMutex::new(NoticeDedup::default())),
             skeys: Arc::default(),
@@ -352,12 +355,13 @@ fn spawn_inbound_message(rt: &EngineRuntime, raw: Value) {
     let bridge = rt.bridge.clone();
     let event_tx = rt.event_tx.clone();
     let sem = Arc::clone(&rt.inbound_sem);
+    let forward_gate = Arc::clone(&rt.forward_gate);
     let dropped = Arc::clone(&rt.dropped_unresolved);
     tokio::spawn(async move {
         let Ok(_permit) = sem.acquire_owned().await else {
             return;
         };
-        persist_inbound(&store, &bridge, &event_tx, &raw, &dropped).await;
+        persist_inbound(&store, &bridge, &event_tx, &raw, &dropped, &forward_gate).await;
     });
 }
 
@@ -368,19 +372,22 @@ async fn persist_inbound(
     event_tx: &broadcast::Sender<ControlEvent>,
     raw: &Value,
     dropped: &AtomicU64,
+    forward_gate: &Semaphore,
 ) {
-    let view = persist_raw_message(store, bridge, event_tx, raw, None).await;
+    let view = persist_raw_message(store, bridge, event_tx, raw, None, Some(forward_gate)).await;
     if view.is_some_and(|v| v.sender_uin.is_none()) {
         dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
+/// `forward_gate` caps concurrent card expansions; a message that finds it full is stored unexpanded.
 async fn persist_raw_message(
     store: &EngineStore,
     bridge: &BridgeHandle,
     event_tx: &broadcast::Sender<ControlEvent>,
     raw: &Value,
     fallback_sender_uin: Option<u64>,
+    forward_gate: Option<&Semaphore>,
 ) -> Option<MessageView> {
     if !is_chat_record(raw) {
         return None;
@@ -400,7 +407,7 @@ async fn persist_raw_message(
             .or(fallback_sender_uin);
     }
     resolve_segment_refs(store, bridge, conversation, &mut decoded.segments).await;
-    expand_cards_of_new_message(store, bridge, conversation, &mut decoded).await;
+    expand_cards_of_new_message(store, bridge, conversation, &mut decoded, forward_gate).await;
     let new_msg = decoded.into_new_message(conversation);
     let (view, is_new) = store.messages().save_if_new(&new_msg).ok()?;
     if is_new {
@@ -414,6 +421,7 @@ async fn expand_cards_of_new_message(
     bridge: &BridgeHandle,
     conversation: ConversationId,
     decoded: &mut DecodedMessage,
+    forward_gate: Option<&Semaphore>,
 ) {
     let has_card = decoded
         .segments
@@ -428,6 +436,10 @@ async fn expand_cards_of_new_message(
     if !has_card || stored() {
         return;
     }
+    let _permit = match forward_gate.map(Semaphore::try_acquire) {
+        Some(Err(_)) => return,
+        permit => permit,
+    };
     let Some(peer) = conversation_peer(store, bridge, conversation).await else {
         return;
     };
@@ -956,7 +968,15 @@ async fn execute_upload_file(ctx: &AsyncCtx, upload: FileUpload) -> ControlReply
         Err(e) => return err_reply(ErrorCode::BridgeFailed, e.to_string()),
     };
     let raw = data.get("raw").cloned().unwrap_or(Value::Null);
-    persist_raw_message(&ctx.store, &ctx.bridge, &ctx.event_tx, &raw, ctx.self_uin).await;
+    persist_raw_message(
+        &ctx.store,
+        &ctx.bridge,
+        &ctx.event_tx,
+        &raw,
+        ctx.self_uin,
+        None,
+    )
+    .await;
     ControlReply::Ok(ControlData::Json {
         value: serde_json::json!({ "file_id": sent_file_uuid(&raw) }),
     })
@@ -1062,7 +1082,8 @@ async fn finish_send_forward(
         Ok(raw) => {
             let onebot_id = match raw {
                 Some(ref val) => {
-                    persist_raw_message(&ctx.store, &ctx.bridge, &ctx.event_tx, val, ctx.self_uin)
+                    let (store, bridge, events) = (&ctx.store, &ctx.bridge, &ctx.event_tx);
+                    persist_raw_message(store, bridge, events, val, ctx.self_uin, None)
                         .await
                         .map(|v| v.onebot_id)
                 }
@@ -1483,7 +1504,7 @@ async fn send_outbox_payload(
     prepared.cleanup();
     let (native_id, raw) = validate_send_reply(&data)?;
     let onebot_id = match raw {
-        Some(ref val) => persist_raw_message(store, bridge, event_tx, val, self_uin)
+        Some(ref val) => persist_raw_message(store, bridge, event_tx, val, self_uin, None)
             .await
             .map(|v| v.onebot_id),
         None => native_id.and_then(|n| store.messages().onebot_id_for_native(n).ok().flatten()),
@@ -1800,15 +1821,107 @@ mod tests {
                 "msgTime": "1700000000",
                 "elements": [{ "elementType": 1, "textElement": { "content": "hi" } }] })
         };
-        let view = persist_raw_message(&store, &bridge, &event_tx, &msg("880", "u_a"), None)
+        let view = persist_raw_message(&store, &bridge, &event_tx, &msg("880", "u_a"), None, None)
             .await
             .expect("stored");
         assert_eq!(view.sender_uin, Some(1001));
         let dropped = AtomicU64::new(0);
-        persist_inbound(&store, &bridge, &event_tx, &msg("881", "u_b"), &dropped).await;
+        let gate = Semaphore::new(1);
+        persist_inbound(
+            &store,
+            &bridge,
+            &event_tx,
+            &msg("881", "u_b"),
+            &dropped,
+            &gate,
+        )
+        .await;
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
-        persist_inbound(&store, &bridge, &event_tx, &msg("882", "u_gone"), &dropped).await;
+        persist_inbound(
+            &store,
+            &bridge,
+            &event_tx,
+            &msg("882", "u_gone"),
+            &dropped,
+            &gate,
+        )
+        .await;
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    fn card_host(call: &RpcCall) -> Value {
+        match call {
+            RpcCall::GetMultiMsg { .. } => json!({ "msgList": [{ "msgId": "9001", "chatType": 2,
+                "senderUid": "u1", "senderUin": "10001", "msgTime": "1700000000",
+                "elements": [{ "elementType": 1, "elementId": "e1",
+                    "textElement": { "content": "inner", "atType": 0 } }] }] }),
+            _ => json!({}),
+        }
+    }
+
+    fn card_msg(id: &str) -> Value {
+        json!({ "msgId": id, "chatType": 2, "peerUid": "900", "senderUid": "u1",
+            "senderUin": "10001", "msgTime": "1700000000",
+            "elements": [{ "elementType": 16, "elementId": "e1",
+                "multiForwardMsgElement": { "resId": format!("r{id}") } }] })
+    }
+
+    fn stored_card_nodes(store: &EngineStore, native: u64) -> Option<usize> {
+        let messages = store.messages();
+        let id = messages
+            .onebot_id_for_native(native)
+            .expect("id")
+            .expect("stored");
+        let view = messages.get_by_onebot_id(id).expect("get").expect("view");
+        match &view.segments[0] {
+            MessageSegment::Forward { nodes, .. } => nodes.as_ref().map(Vec::len),
+            other => panic!("expected a card: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn full_forward_gate_stores_cards_unexpanded() {
+        let db = std::env::temp_dir().join(format!("cym_run_gate_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let store = EngineStore::open(&db).expect("open");
+        let (bridge, log, tasks) = rpc_bridge("run_gate", card_host).await;
+        let (event_tx, _events) = broadcast::channel(8);
+        let gate = Semaphore::new(1);
+        let dropped = AtomicU64::new(0);
+        let held = gate.try_acquire().expect("permit");
+        persist_inbound(
+            &store,
+            &bridge,
+            &event_tx,
+            &card_msg("700"),
+            &dropped,
+            &gate,
+        )
+        .await;
+        drop(held);
+        persist_inbound(
+            &store,
+            &bridge,
+            &event_tx,
+            &card_msg("701"),
+            &dropped,
+            &gate,
+        )
+        .await;
+        let nodes = (
+            stored_card_nodes(&store, 700),
+            stored_card_nodes(&store, 701),
+        );
+        assert_eq!(nodes, (None, Some(1)));
+        let pulls = log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|call| matches!(call, RpcCall::GetMultiMsg { .. }))
+            .count();
+        assert_eq!(pulls, 1);
         tasks.iter().for_each(tokio::task::JoinHandle::abort);
         let _ = std::fs::remove_file(&db);
     }
