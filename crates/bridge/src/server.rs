@@ -374,7 +374,7 @@ async fn read_session_loop(
             Ok(Some(line)) if line.trim().is_empty() => continue,
             Ok(Some(line)) => {
                 let Ok(frame) = serde_json::from_str::<BridgeFrame>(&line) else {
-                    break;
+                    continue;
                 };
                 if msg_tx
                     .send(SessionMsg::Frame(generation, frame))
@@ -550,6 +550,30 @@ mod tests {
             .await
             .expect_err("unanswered RPC must time out");
         assert!(matches!(err, BridgeError::Timeout));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn malformed_frame_is_dropped_without_closing_session() {
+        let sock = temp_sock_path("malformed");
+        let (server, handle, mut events) = BridgeServer::bind(&sock).expect("bind server");
+        let task = tokio::spawn(server.run());
+        let (mut reader, mut w) = connect_hello(&sock, &mut events).await;
+        let junk = b"not json\n{\"kind\":\"event\",\"event\":\"no_such_event\"}\n";
+        w.write_all(junk).await.expect("write junk");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let call = tokio::spawn(async move {
+            handle
+                .call(RpcCall::GetLoginState, Duration::from_secs(2))
+                .await
+        });
+        let BridgeFrame::Call { id, .. } = read_frame(&mut reader).await else {
+            panic!("expected a Call frame");
+        };
+        reply_ok(&mut w, id, json!({"alive": true})).await;
+        let reply = call.await.expect("join").expect("session survives junk");
+        assert_eq!(reply, json!({"alive": true}));
         task.abort();
     }
 
