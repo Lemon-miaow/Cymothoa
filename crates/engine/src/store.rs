@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use control::{
@@ -92,6 +92,8 @@ pub struct EngineStore {
     db: Database,
     /// In-memory, never persisted: last full member-list pull per group.
     member_pulls: Mutex<HashMap<u64, Instant>>,
+    forced_member_pulls: Mutex<HashMap<u64, Instant>>,
+    member_pull_gates: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl EngineStore {
@@ -107,6 +109,8 @@ impl EngineStore {
         Ok(Self {
             db,
             member_pulls: Mutex::new(HashMap::new()),
+            forced_member_pulls: Mutex::new(HashMap::new()),
+            member_pull_gates: Mutex::new(HashMap::new()),
         })
     }
 
@@ -136,17 +140,45 @@ impl EngineStore {
 
     /// Claims a group's member-list pull unless another one started within `cooldown`.
     pub fn claim_member_pull(&self, group_id: u64, now: Instant, cooldown: Duration) -> bool {
-        let Ok(mut pulls) = self.member_pulls.lock() else {
-            return false;
-        };
-        let cooling = |at: &Instant| now.saturating_duration_since(*at) < cooldown;
-        if pulls.get(&group_id).is_some_and(cooling) {
-            return false;
-        }
-        pulls.retain(|_, at| cooling(at));
-        pulls.insert(group_id, now);
-        true
+        claim_slot(&self.member_pulls, group_id, now, cooldown)
     }
+
+    /// Claims a caller-requested forced member refresh, tracked apart from identity fallbacks.
+    pub fn claim_forced_member_pull(
+        &self,
+        group_id: u64,
+        now: Instant,
+        cooldown: Duration,
+    ) -> bool {
+        claim_slot(&self.forced_member_pulls, group_id, now, cooldown)
+    }
+
+    /// Serializes member-list fallbacks within one group so later callers reuse the first pull.
+    pub fn member_pull_gate(&self, group_id: u64) -> Arc<tokio::sync::Mutex<()>> {
+        let Ok(mut gates) = self.member_pull_gates.lock() else {
+            return Arc::default();
+        };
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+        Arc::clone(gates.entry(group_id).or_default())
+    }
+}
+
+fn claim_slot(
+    slots: &Mutex<HashMap<u64, Instant>>,
+    group_id: u64,
+    now: Instant,
+    cooldown: Duration,
+) -> bool {
+    let Ok(mut pulls) = slots.lock() else {
+        return false;
+    };
+    let cooling = |at: &Instant| now.saturating_duration_since(*at) < cooldown;
+    if pulls.get(&group_id).is_some_and(cooling) {
+        return false;
+    }
+    pulls.retain(|_, at| cooling(at));
+    pulls.insert(group_id, now);
+    true
 }
 
 pub struct MessageRepo<'a> {
@@ -1253,6 +1285,11 @@ mod tests {
         assert!(!store.claim_member_pull(555, t0 + Duration::from_secs(59), cooldown));
         assert!(store.claim_member_pull(556, t0, cooldown));
         assert!(store.claim_member_pull(555, t0 + Duration::from_secs(61), cooldown));
+
+        let t1 = t0 + Duration::from_secs(200);
+        assert!(store.claim_forced_member_pull(555, t1, cooldown));
+        assert!(!store.claim_forced_member_pull(555, t1, cooldown));
+        assert!(store.claim_member_pull(555, t1, cooldown));
         let _ = std::fs::remove_file(&path);
     }
 

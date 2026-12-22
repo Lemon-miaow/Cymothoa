@@ -48,7 +48,15 @@ pub async fn resolve_group_member_uin(
     if let Some(uin) = resolve_uid_to_uin(store, bridge, uid).await {
         return Some(uin);
     }
-    if uid.is_empty() || !store.claim_member_pull(group_id, Instant::now(), MEMBER_PULL_COOLDOWN) {
+    if uid.is_empty() {
+        return None;
+    }
+    let gate = store.member_pull_gate(group_id);
+    let _pulling = gate.lock().await;
+    if let Ok(Some(uin)) = store.identities().lookup_uin(uid) {
+        return Some(uin);
+    }
+    if !store.claim_member_pull(group_id, Instant::now(), MEMBER_PULL_COOLDOWN) {
         return None;
     }
     let call = RpcCall::GetGroupMembers {
@@ -173,6 +181,21 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(log.lock().expect("log").len(), calls_before);
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn concurrent_fallbacks_in_one_group_share_the_pull() {
+        let db = tmp("group_single_flight");
+        let store = EngineStore::open(&db).expect("open");
+        let (bridge, log, tasks) = rpc_bridge("ident_single_flight", member_list_host).await;
+        let (a, b) = tokio::join!(
+            resolve_group_member_uin(&store, &bridge, 555, "u_a"),
+            resolve_group_member_uin(&store, &bridge, 555, "u_b"),
+        );
+        assert_eq!((a, b), (Some(1001), Some(2002)));
+        assert_eq!(member_pulls(&log), 1);
         tasks.iter().for_each(tokio::task::JoinHandle::abort);
         let _ = std::fs::remove_file(&db);
     }

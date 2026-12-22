@@ -90,7 +90,7 @@
 | 动作 | 状态 | 说明 |
 | :--- | :--- | :--- |
 | `get_group_list` | 已实机验证 | 身份缓存 + 实时刷新 |
-| `get_group_member_list` / `get_group_member_info` | 官方 N-API 支持 | 成员含 go-cqhttp 全字段（`join_time` / `last_sent_time` / `level` / `title` / `title_expire_time` / `shut_up_timestamp`）；`no_cache` 透传宿主 `getAllMemberList` forceFetch；宿主返回非零 `errCode` 时报错；`get_group_member_info` 缓存未命中时强制刷新重试一次，并合并陌生人资料的 `sex` / `age` / `area`；成员记录本身无性别/年龄/地区 |
+| `get_group_member_list` / `get_group_member_info` | 官方 N-API 支持 | 成员含 go-cqhttp 全字段（`join_time` / `last_sent_time` / `level` / `title` / `title_expire_time` / `shut_up_timestamp`）；`no_cache` 透传宿主 `getAllMemberList` forceFetch，每群 60 秒内最多强刷一次，冷却期内返回宿主缓存；宿主返回非零 `errCode` 时报错；`get_group_member_info` 缓存未命中时强制刷新重试一次（同样受上述冷却限制），并合并陌生人资料的 `sex` / `age` / `area`；成员记录本身无性别/年龄/地区 |
 | `set_group_ban` / `set_group_kick` / `set_group_card` / `set_group_name` | 已实机验证 | 基础群管 |
 | `set_group_add_request` | 官方 N-API 支持 | 两端调 `group.operateSysNotify(doubt, {operateType, targetMsg: {seq, type, groupCode, postscript}})`，`doubt` 取自 `flag` 末尾的 `\|1`，拒绝理由放 `postscript`（桌面为空时填一个空格）；缺通知类型与群号的旧 `flag` 直接报错 |
 | `get_group_info` / `get_group_info_ex` | 已实机验证 | 合并 `getGroupDetailInfo` 与群列表摘要并规范化输出 |

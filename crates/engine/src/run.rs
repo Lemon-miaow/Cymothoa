@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -45,6 +45,7 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const FORWARD_QUERY_BUDGET: Duration = Duration::from_secs(30);
 const OUTBOX_TICK: Duration = Duration::from_millis(100);
 const MAX_CONCURRENT_ASYNC_COMMANDS: usize = 32;
+const FORCED_MEMBER_PULL_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_QR_PNG_BYTES: usize = 64 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -604,7 +605,7 @@ async fn execute_async_command(ctx: &AsyncCtx, cmd: ControlCommand) -> ControlRe
         ControlCommand::GetFriends => fetch_friends(&ctx.bridge).await,
         ControlCommand::GetGroups => fetch_groups(&ctx.bridge).await,
         ControlCommand::GetGroupMembers { group_id, no_cache } => {
-            fetch_group_members(&ctx.bridge, group_id, no_cache).await
+            fetch_group_members(&ctx.store, &ctx.bridge, group_id, no_cache).await
         }
         ControlCommand::GroupAdmin(action) => {
             execute_group_admin(&ctx.store, &ctx.bridge, action).await
@@ -1334,10 +1335,17 @@ async fn fetch_groups(bridge: &BridgeHandle) -> ControlReply {
     }
 }
 
-async fn fetch_group_members(bridge: &BridgeHandle, group_id: u64, no_cache: bool) -> ControlReply {
+async fn fetch_group_members(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    group_id: u64,
+    no_cache: bool,
+) -> ControlReply {
+    let force = no_cache
+        && store.claim_forced_member_pull(group_id, Instant::now(), FORCED_MEMBER_PULL_COOLDOWN);
     let call = RpcCall::GetGroupMembers {
         group_code: group_id.to_string(),
-        force: no_cache,
+        force,
     };
     let val = match bridge.call(call, RPC_TIMEOUT).await {
         Ok(val) => val,
@@ -1779,6 +1787,30 @@ mod tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
         persist_inbound(&store, &bridge, &event_tx, &msg("882", "u_gone"), &dropped).await;
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn forced_member_pull_is_throttled_per_group() {
+        let db = std::env::temp_dir().join(format!("cym_run_force_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let store = EngineStore::open(&db).expect("open");
+        let (bridge, log, tasks) = rpc_bridge("run_force", member_list_host).await;
+        for group in [555, 555, 556] {
+            let reply = fetch_group_members(&store, &bridge, group, true).await;
+            assert!(matches!(reply, ControlReply::Ok(_)), "{reply:?}");
+        }
+        let forces: Vec<bool> = log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter_map(|c| match c {
+                RpcCall::GetGroupMembers { force, .. } => Some(*force),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(forces, [true, false, true]);
         tasks.iter().for_each(tokio::task::JoinHandle::abort);
         let _ = std::fs::remove_file(&db);
     }

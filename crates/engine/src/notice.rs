@@ -445,8 +445,8 @@ async fn decode_revoke_gray_tip(
     rev: &Value,
 ) -> Option<ControlEvent> {
     let native_id = parse_u64_field(raw, "msgId")?;
-    let view = store.messages().mark_recalled(native_id).ok().flatten();
-    let onebot_id = view.as_ref().map(|v| v.onebot_id)?;
+    let view = store.messages().mark_recalled(native_id).ok().flatten()?;
+    let onebot_id = view.onebot_id;
     let orig_uid = rev
         .get("origMsgSenderUid")
         .and_then(Value::as_str)
@@ -455,8 +455,13 @@ async fn decode_revoke_gray_tip(
         .get("operatorUid")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let fallback_user = view.as_ref().and_then(|v| v.sender_uin);
-    let user_id = resolve_user(store, bridge, fallback_user, orig_uid).await?;
+    let Some(user_id) = resolve_user(store, bridge, view.sender_uin, orig_uid).await else {
+        return Some(ControlEvent::Recall {
+            onebot_id,
+            native_msg_id: view.native_msg_id,
+            conversation: view.conversation,
+        });
+    };
     let operator_id = resolve_user(store, bridge, None, op_uid)
         .await
         .unwrap_or(user_id);
@@ -1481,6 +1486,27 @@ mod tests {
         assert_eq!(
             decode_recall_event(&fx.store, &fx.bridge, &fallback).await,
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn gray_recall_with_unknown_sender_still_reports() {
+        let fx = Fixture::new("recall_unknown", &[]).await;
+        let saved = fx
+            .store
+            .messages()
+            .save(&group_text(778, None, None))
+            .expect("save");
+        let raw = json!({ "msgId": "778" });
+        let rev = json!({ "origMsgSenderUid": "u_unknown", "operatorUid": "" });
+        let gray = decode_revoke_gray_tip(&fx.store, &fx.bridge, &raw, Some(555), &rev).await;
+        assert_eq!(
+            gray,
+            Some(ControlEvent::Recall {
+                onebot_id: saved.onebot_id,
+                native_msg_id: 778,
+                conversation: saved.conversation,
+            })
         );
     }
 
