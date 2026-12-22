@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use control::{CymothoaConfig, HostKind};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
@@ -23,6 +23,10 @@ const SOCKET_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAUNCH_ADOPT_WINDOW: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
+
+/// Environment variable through which the supervisor hands the engine its bridge socket path.
+pub const BRIDGE_SOCK_ENV: &str = "APP_BRIDGE_SOCK";
 
 pub struct SupervisorRuntime {
     pub config: CymothoaConfig,
@@ -267,15 +271,20 @@ pub(crate) fn spawn_engine(
     rt: &SupervisorRuntime,
     slot: &RuntimeSlot,
 ) -> Result<Child, SupervisorError> {
-    let db_path = rt.config.data_dir.join("engine.redb");
+    let mut child = engine_command(rt, &slot.ipc_sock).spawn()?;
+    pipe_child_logs(&mut child, "engine", &rt.logs);
+    Ok(child)
+}
+
+/// Passes the bridge socket through the environment, which other users cannot read the way they read argv.
+fn engine_command(rt: &SupervisorRuntime, bridge_sock: &Path) -> Command {
     let mut cmd = Command::new(&rt.self_bin);
     cmd.arg("engine")
         .arg("--db")
-        .arg(db_path)
-        .arg("--bridge-sock")
-        .arg(&slot.ipc_sock)
+        .arg(rt.config.data_dir.join("engine.redb"))
         .arg("--control-sock")
         .arg(&rt.control_sock)
+        .env(BRIDGE_SOCK_ENV, bridge_sock)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -283,9 +292,7 @@ pub(crate) fn spawn_engine(
     if let Some(cfg_path) = &rt.config_path {
         cmd.arg("--config").arg(cfg_path);
     }
-    let mut child = cmd.spawn()?;
-    pipe_child_logs(&mut child, "engine", &rt.logs);
-    Ok(child)
+    cmd
 }
 
 fn spawn_host(
@@ -324,11 +331,35 @@ fn spawn_log_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     logs: LogRing,
 ) {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            logs.push(format!("[{tag}] {line}"));
-        }
+        drain_log_lines(reader, |line| logs.push(format!("[{tag}] {line}"))).await;
     });
+}
+
+/// Reads to EOF so the child never blocks on a full pipe, truncating long lines and replacing invalid UTF-8.
+async fn drain_log_lines<R: AsyncRead + Unpin>(reader: R, mut emit: impl FnMut(String)) {
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    let flush = |line: &mut Vec<u8>, emit: &mut dyn FnMut(String)| {
+        let text = line.strip_suffix(b"\r").unwrap_or(line);
+        emit(String::from_utf8_lossy(text).into_owned());
+        line.clear();
+    };
+    while let Ok(chunk) = reader.fill_buf().await {
+        if chunk.is_empty() {
+            break;
+        }
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let take = newline.unwrap_or(chunk.len());
+        let room = MAX_LOG_LINE_BYTES.saturating_sub(line.len());
+        line.extend_from_slice(&chunk[..take.min(room)]);
+        reader.consume(take + usize::from(newline.is_some()));
+        if newline.is_some() {
+            flush(&mut line, &mut emit);
+        }
+    }
+    if !line.is_empty() {
+        flush(&mut line, &mut emit);
+    }
 }
 
 async fn terminate_host(host: &mut HostProcess) {
@@ -374,6 +405,45 @@ pub(crate) async fn terminate_child_gracefully(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_command_keeps_bridge_socket_out_of_argv() {
+        let rt = SupervisorRuntime {
+            config: CymothoaConfig::default(),
+            config_path: Some(PathBuf::from("/etc/app.toml")),
+            self_bin: PathBuf::from("/usr/bin/app"),
+            control_sock: PathBuf::from("/run/app/control.sock"),
+            logs: LogRing::new(4),
+        };
+        let sock = Path::new("/srv/share/rt_a/ipc_b.sock");
+        let cmd = engine_command(&rt, sock);
+        let std = cmd.as_std();
+        assert!(std.get_args().all(|arg| arg != sock.as_os_str()));
+        assert!(std.get_args().all(|arg| arg != "--bridge-sock"));
+        let env = std.get_envs().find(|(key, _)| *key == BRIDGE_SOCK_ENV);
+        assert_eq!(
+            env,
+            Some((BRIDGE_SOCK_ENV.as_ref(), Some(sock.as_os_str())))
+        );
+    }
+
+    #[tokio::test]
+    async fn log_reader_survives_invalid_utf8_and_caps_line_length() {
+        let long = "x".repeat(MAX_LOG_LINE_BYTES + 100);
+        let input = [
+            b"ok\r\n\xff\xfebad\n".as_slice(),
+            long.as_bytes(),
+            b"\nlast",
+        ]
+        .concat();
+        let mut lines = Vec::new();
+        drain_log_lines(input.as_slice(), |line| lines.push(line)).await;
+        let capped = "x".repeat(MAX_LOG_LINE_BYTES);
+        assert_eq!(
+            lines,
+            ["ok", "\u{fffd}\u{fffd}bad", capped.as_str(), "last"]
+        );
+    }
 
     #[test]
     fn distinguishes_main_host_from_subprocesses() {

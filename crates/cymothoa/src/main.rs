@@ -12,8 +12,8 @@ use engine::silk::{SilkMode, convert_silk};
 use engine::{AlertFilter, EngineOptions, EngineStore, SocketAccess, run_engine};
 use onebot::AdapterManager;
 use supervisor::{
-    LogRing, SupervisorRuntime, WATCH_BRIDGE_DEX, ensure_signed_by, load_or_create_secrets,
-    run_supervisor,
+    BRIDGE_SOCK_ENV, LogRing, SupervisorRuntime, WATCH_BRIDGE_DEX, ensure_signed_by,
+    load_or_create_secrets, run_supervisor,
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -107,6 +107,7 @@ async fn run_engine_cmd(args: &[String]) -> ExitCode {
     let opts = EngineOptions {
         db_path: flag_value(args, "--db").unwrap_or_else(|| cfg.data_dir.join("engine.redb")),
         bridge_sock: flag_value(args, "--bridge-sock")
+            .or_else(|| std::env::var_os(BRIDGE_SOCK_ENV).map(PathBuf::from))
             .unwrap_or_else(|| cfg.data_dir.join("bridge.sock")),
         bridge_payload,
         bridge_access,

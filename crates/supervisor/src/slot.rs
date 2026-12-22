@@ -35,6 +35,13 @@ impl SlotAccess {
             Self::DeviceReadable => (0o711, 0o644),
         }
     }
+
+    const fn base_mode(self) -> Option<u32> {
+        match self {
+            Self::OwnerOnly => None,
+            Self::DeviceReadable => Some(0o711),
+        }
+    }
 }
 
 /// Materialized neutral runtime paths passed to the host process.
@@ -82,12 +89,16 @@ pub fn assemble_runtime_slot(
         return Err(SupervisorError::SlotNotFound(src.display().to_string()));
     }
 
-    let token = random_hex_token()?;
+    let tokens = [
+        random_hex_token()?,
+        random_hex_token()?,
+        random_hex_token()?,
+    ];
     let RuntimeSlot {
         runtime_dir,
         so_path,
         ipc_sock,
-    } = slot_paths(base_runtime_dir, &token);
+    } = slot_paths(base_runtime_dir, tokens.each_ref().map(String::as_str));
 
     for path in [&runtime_dir, &so_path, &ipc_sock] {
         if contains_forbidden_keyword(path) {
@@ -99,6 +110,9 @@ pub fn assemble_runtime_slot(
 
     let (dir_mode, so_mode) = access.modes();
     fs::create_dir_all(base_runtime_dir)?;
+    if let Some(mode) = access.base_mode() {
+        fs::set_permissions(base_runtime_dir, Permissions::from_mode(mode))?;
+    }
     DirBuilder::new().mode(dir_mode).create(&runtime_dir)?;
     fs::set_permissions(&runtime_dir, Permissions::from_mode(dir_mode))?;
     fs::copy(&src, &so_path)?;
@@ -114,17 +128,18 @@ pub fn assemble_runtime_slot(
 /// Byte length of the bridge socket path a slot under `base_runtime_dir` will use.
 pub fn slot_socket_path_len(base_runtime_dir: &Path) -> usize {
     let token = "0".repeat(TOKEN_BYTES * 2);
-    slot_paths(base_runtime_dir, &token)
+    slot_paths(base_runtime_dir, [token.as_str(); 3])
         .ipc_sock
         .as_os_str()
         .len()
 }
 
-fn slot_paths(base_runtime_dir: &Path, token: &str) -> RuntimeSlot {
-    let runtime_dir = base_runtime_dir.join(format!("rt_{token}"));
+/// Uses separate tokens so a visible directory name never reveals the object or socket name.
+fn slot_paths(base_runtime_dir: &Path, [dir, so, sock]: [&str; 3]) -> RuntimeSlot {
+    let runtime_dir = base_runtime_dir.join(format!("rt_{dir}"));
     RuntimeSlot {
-        so_path: runtime_dir.join(format!("libm_{token}.so")),
-        ipc_sock: runtime_dir.join(format!("ipc_{token}.sock")),
+        so_path: runtime_dir.join(format!("libm_{so}.so")),
+        ipc_sock: runtime_dir.join(format!("ipc_{sock}.sock")),
         runtime_dir,
     }
 }
@@ -166,23 +181,33 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    fn file_token<'p>(path: &'p Path, prefix: &str, suffix: &str) -> &'p str {
+        let name = path.file_name().and_then(|n| n.to_str()).expect("name");
+        let token = name
+            .strip_prefix(prefix)
+            .and_then(|n| n.strip_suffix(suffix));
+        token.expect("token")
+    }
+
     #[test]
-    fn device_readable_slot_allows_traversal_and_read_only() {
+    fn device_readable_slot_socket_name_is_independent_of_dir() {
         let base = std::env::temp_dir().join(format!("rt_dev_{}", std::process::id()));
         let src_dir = base.join("src");
         fs::create_dir_all(&src_dir).expect("mkdir src");
         fs::write(src_dir.join("jvmti_attach.so"), b"ELF").expect("write dummy so");
 
-        let slot = assemble_runtime_slot(
-            &src_dir,
-            "jvmti_attach",
-            &base.join("share"),
-            SlotAccess::DeviceReadable,
-        )
-        .expect("assemble");
+        let share = base.join("share");
+        let slot =
+            assemble_runtime_slot(&src_dir, "jvmti_attach", &share, SlotAccess::DeviceReadable)
+                .expect("assemble");
         let mode = |p: &Path| fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode(&share), 0o711);
         assert_eq!(mode(&slot.runtime_dir), 0o711);
         assert_eq!(mode(&slot.so_path), 0o644);
+        let dir = file_token(&slot.runtime_dir, "rt_", "");
+        let so = file_token(&slot.so_path, "libm_", ".so");
+        let sock = file_token(&slot.ipc_sock, "ipc_", ".sock");
+        assert!(dir != so && dir != sock && so != sock);
 
         slot.cleanup();
         let _ = fs::remove_dir_all(&base);
