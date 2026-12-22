@@ -1,4 +1,4 @@
-# Watch-host container defaults; the entrypoint downloads the client to apk_path when missing, and only a Tencent-signed package is installed.
+# Watch-host container defaults; the entrypoint downloads the client to apk_path when missing, and only a package matching apk_signer_sha256 is installed.
 data_dir = "/var/lib/cymothoa"
 
 [host]
@@ -6,7 +6,7 @@ kind = "watch"
 
 [watch]
 adb_serial = "redroid:5555"
-apk_path = "/var/lib/cymothoa/qqlite.apk"
+apk_path = "/var/lib/cymothoa/client.apk"
 shared_dir = "/srv/share"
 device_dir = "/data/local/tmp/share"
 

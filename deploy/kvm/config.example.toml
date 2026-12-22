@@ -13,7 +13,7 @@ home_dir = "/home/desktop"
 # Used only when host.kind = "watch"; shared_dir and device_dir must each stay within 29 bytes.
 # [watch]
 # adb_serial = "redroid:5555"
-# apk_path = "/var/lib/cymothoa/qqlite.apk"
+# apk_path = "/var/lib/cymothoa/client.apk"
 # apk_signer_sha256 = "ea6e97ad6c34f7039a9c6daba732c97d0e098e83ede2b4d52c76eb0184ac7a38"
 # shared_dir = "/srv/share"
 # device_dir = "/data/local/tmp/share"
