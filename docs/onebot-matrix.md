@@ -89,7 +89,7 @@
 
 | 动作 | 状态 | 说明 |
 | :--- | :--- | :--- |
-| `get_group_list` | 已实机验证 | 身份缓存 + 实时刷新 |
+| `get_group_list` | 已实机验证 | 身份缓存 + 实时刷新；宿主登录后从未推送过群列表且等待超时时报错 |
 | `get_group_member_list` / `get_group_member_info` | 官方 N-API 支持 | 成员含 go-cqhttp 全字段（`join_time` / `last_sent_time` / `level` / `title` / `title_expire_time` / `shut_up_timestamp`）；`no_cache` 透传宿主 `getAllMemberList` forceFetch，每群 60 秒内最多强刷一次，冷却期内返回宿主缓存；宿主返回非零 `errCode` 时报错；`get_group_member_info` 缓存未命中时强制刷新重试一次（同样受上述冷却限制），并合并陌生人资料的 `sex` / `age` / `area`；成员记录本身无性别/年龄/地区 |
 | `set_group_ban` / `set_group_kick` / `set_group_card` / `set_group_name` | 已实机验证 | 基础群管 |
 | `set_group_add_request` | 官方 N-API 支持 | 两端调 `group.operateSysNotify(doubt, {operateType, targetMsg: {seq, type, groupCode, postscript}})`，`doubt` 取自 `flag` 末尾的 `\|1`，拒绝理由放 `postscript`（桌面为空时填一个空格）；缺通知类型与群号的旧 `flag` 直接报错 |
@@ -149,7 +149,7 @@
 | `get_cookies` / `get_csrf_token` / `get_credentials` | `ITicketRuntimeService.getPskey` 换取 pskey，过期时等待宿主刷新，刷新失败时返回宿主给出的错误；skey 取 `ITicketRuntimeService.getLocalTicket(account, 4096)` 的本地缓存票据，宿主没有时返回错误 |
 | `_get_group_notice` / `_send_group_notice` / `_del_group_notice` | 内核群公告接口带 pskey 调用，配图先中转到宿主再上传；`pinned` 写入 `GroupBulletinPublishReq.pinned` 生效，发布请求没有 `confirmRequired` 字段，`confirm_required` 在手表版不生效 |
 | `ocr_image` | `rich_media.getScreenOCR`，图片先中转到宿主 |
-| `set_qq_profile` | 昵称 `setNickName`，签名 `setLongNick`，邮箱改写宿主资料记录后 `modifySelfProfile` |
+| `set_qq_profile` | 按邮箱、昵称、签名顺序依次调用：邮箱改写宿主资料记录后 `modifySelfProfile`，昵称 `setNickName`，签名 `setLongNick`；中途某步失败时报错信息列出已生效的字段 |
 | 快捷登录（WebUI） | 列出手表应用保存过的账号，未登录时按应用自己的「以该账号登录」路径恢复仍有效的会话；已登录其他账号时先登出再切换 |
 
 以上手表版路径尚待真实账号验证。

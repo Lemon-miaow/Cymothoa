@@ -114,18 +114,28 @@ final class HelperRpc {
                 throw HostException.unsupported("setting the profile " + field, "the watch kernel has no setter for it");
             }
         }
-        String email = Trees.string(profile, "email");
-        // Goes first: it writes back a cached copy of the whole record, which could undo the setters below.
-        if (!email.isEmpty()) {
-            setEmail(email);
-        }
-        String nick = Trees.string(profile, "nick");
-        if (!nick.isEmpty()) {
-            failIfRejected(services.callArgs("profile", "setNickName", nick), "setNickName");
-        }
-        String longNick = Trees.string(profile, "longNick");
-        if (!longNick.isEmpty()) {
-            failIfRejected(services.callArgs("profile", "setLongNick", longNick), "setLongNick");
+        List<String> applied = new ArrayList<>();
+        try {
+            String email = Trees.string(profile, "email");
+            // Goes first: it writes back a cached copy of the whole record, which could undo the setters below.
+            if (!email.isEmpty()) {
+                setEmail(email);
+                applied.add("email");
+            }
+            String nick = Trees.string(profile, "nick");
+            if (!nick.isEmpty()) {
+                failIfRejected(services.callArgs("profile", "setNickName", nick), "setNickName");
+                applied.add("nick");
+            }
+            String longNick = Trees.string(profile, "longNick");
+            if (!longNick.isEmpty()) {
+                failIfRejected(services.callArgs("profile", "setLongNick", longNick), "setLongNick");
+            }
+        } catch (Exception e) {
+            if (applied.isEmpty()) {
+                throw e;
+            }
+            throw new HostException(e.getMessage() + "; already applied: " + String.join(", ", applied));
         }
         return Collections.singletonMap("result", 0);
     }
@@ -181,9 +191,15 @@ final class HelperRpc {
         return out;
     }
 
-    private Object cachedGroup(String groupCode) throws Exception {
-        Object cached = bridge.groups.latest();
-        Object groups = cached != null ? Marshal.toTree(cached) : contacts.groups();
+    // A group list that never loaded only drops the summary, so the detail lookup still runs.
+    private Object cachedGroup(String groupCode) {
+        Object groups;
+        try {
+            Object cached = bridge.groups.latest();
+            groups = cached != null ? Marshal.toTree(cached) : contacts.groups();
+        } catch (Exception e) {
+            return null;
+        }
         for (Object group : Trees.list(groups)) {
             if (groupCode.equals(Trees.string(Trees.object(group), "groupCode"))) {
                 return group;

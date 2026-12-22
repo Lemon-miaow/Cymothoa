@@ -27,6 +27,7 @@
   let recvBuf = '';
   let backoffMs = INITIAL_BACKOFF_MS;
   let cachedGroups = [];
+  let groupListSeen = false;
   const loginState = {
     connected: false,
     qrUrl: null,
@@ -277,6 +278,7 @@
       onGroupListUpdate: (_updateType, groupList) => {
         if (!Array.isArray(groupList)) return;
         cachedGroups = groupList;
+        groupListSeen = true;
         while (groupListWaiters.length > 0) {
           const w = groupListWaiters.shift();
           if (w.timer) clearTimeout(w.timer);
@@ -529,6 +531,7 @@
       buddyService = null;
       profileService = null;
       cachedGroups = [];
+      groupListSeen = false;
       sessionReady = false;
     }
     if (sessionProxies.has(sess)) return sessionProxies.get(sess);
@@ -888,7 +891,7 @@
       entry = { resolve, timer: null };
       entry.timer = setTimeout(() => {
         removeWaiter(groupListWaiters, entry);
-        resolve(cachedGroups);
+        resolve(groupListSeen ? cachedGroups : null);
       }, GROUP_LIST_WAIT_MS);
       groupListWaiters.push(entry);
     });
@@ -897,9 +900,12 @@
       if (Array.isArray(ret) && ret.length > 0) {
         removeWaiter(groupListWaiters, entry);
         cachedGroups = ret;
+        groupListSeen = true;
         return ret;
       }
-      return await waitPromise;
+      const listed = await waitPromise;
+      if (listed === null) throw new Error('group list has not loaded from the host yet');
+      return listed;
     } finally {
       removeWaiter(groupListWaiters, entry);
     }

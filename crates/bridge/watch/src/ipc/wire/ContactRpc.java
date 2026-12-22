@@ -143,7 +143,10 @@ final class ContactRpc {
             return Marshal.toTree(list);
         } catch (TimeoutException e) {
             Object cached = bridge.groups.latest();
-            return cached == null ? Collections.emptyList() : Marshal.toTree(cached);
+            if (cached == null) {
+                throw new HostException("group list has not loaded from the host yet");
+            }
+            return Marshal.toTree(cached);
         } finally {
             bridge.groups.forget(next);
         }
