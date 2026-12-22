@@ -13,6 +13,7 @@ pub mod media;
 pub mod notice;
 pub mod outbox;
 mod refs;
+mod retention;
 pub mod run;
 pub mod silk;
 pub mod store;

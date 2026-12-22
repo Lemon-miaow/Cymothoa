@@ -59,7 +59,7 @@
 | 动作 | 状态 | 说明 |
 | :--- | :--- | :--- |
 | `send_private_msg` / `send_group_msg` / `send_msg` | 已实机验证 | 兼容消息段数组、CQ 字符串与 `auto_escape` |
-| `delete_msg` / `get_msg` | 已实机验证 | 基于 `redb` 持久映射与原生拉取 |
+| `delete_msg` / `get_msg` | 已实机验证 | 基于 `redb` 持久映射与原生拉取；配置 `[storage] retain_days` 后，超过天数的消息连同索引与媒体缓存每小时清理一次，之后按其 `message_id` 查询返回未找到（默认不清理） |
 | `get_forward_msg` | 官方 N-API 支持 | `id` 接受转发段的 `id`（`<message_id>` 或嵌套的 `<message_id>_<节点 msgId>`）、所在消息的 `message_id` 与宿主 `resId`；已入站展开的卡片直接从库返回，否则实时拉取，宿主拒绝时返回 `retcode = 1500` 并带宿主错误信息。每个节点含 `time`、`user_id`、`sender{user_id,nickname}`、`message`（嵌套转发内联）、`content`（嵌套转发只给 `id`）、`raw_message`；节点内媒体带 `/media` URL，经 `downloadRichMedia` 按节点 msgId 取回 |
 | `send_group_forward_msg` / `send_private_forward_msg` / `send_forward_msg` | 已实机验证 | 自定义节点上限 100 |
 | `get_group_msg_history` / `get_friend_msg_history` | 官方 N-API 支持 | 缺省 `message_seq` 走 `getAioFirstViewLatestMsgs`，带锚点走 `getMsgsBySeqAndCount` 并回填 `onebot_id`（基础拉取已实测）；历史消息里的 `at` 与 `reply` 同入站一样解析出 QQ 号与 `message_id`，同批消息按 `msgSeq` 升序入库，批内被引用的消息先入库，返回顺序不变；引用解析尚未实机验证 |

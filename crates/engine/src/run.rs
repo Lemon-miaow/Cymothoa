@@ -40,6 +40,7 @@ use crate::notice::{
 };
 use crate::outbox::{OutboxScheduler, QueuedSend};
 use crate::refs::resolve_segment_refs;
+use crate::retention::{RetentionTask, spawn_retention};
 use crate::store::{AlertFilter, EngineStore};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -61,6 +62,8 @@ pub struct EngineOptions {
     pub control_sock: PathBuf,
     pub outbox_config: OutboxConfig,
     pub media_config: MediaConfig,
+    /// Age after which stored messages are pruned hourly; `None` keeps everything.
+    pub retention: Option<Duration>,
 }
 
 struct SendOutcome {
@@ -94,7 +97,7 @@ pub async fn run_engine(
     opts: EngineOptions,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), EngineError> {
-    let store = Arc::new(EngineStore::open(&opts.db_path)?);
+    let (store, _retention) = open_store(&opts)?;
     let (_, queued_jobs) = store.outbox().recover_on_start(now_ms())?;
     let payload = load_bridge_payload(opts.bridge_payload.as_deref())?;
     let (bridge_server, bridge_handle, mut bridge_events) =
@@ -147,6 +150,12 @@ pub async fn run_engine(
     bridge_task.abort();
     ctrl_task.abort();
     Ok(())
+}
+
+fn open_store(opts: &EngineOptions) -> Result<(Arc<EngineStore>, RetentionTask), EngineError> {
+    let store = Arc::new(EngineStore::open(&opts.db_path)?);
+    let retention = spawn_retention(Arc::clone(&store), &opts.media_config, opts.retention);
+    Ok((store, retention))
 }
 
 fn load_bridge_payload(path: Option<&Path>) -> Result<Vec<u8>, EngineError> {
@@ -2234,6 +2243,7 @@ mod tests {
             control_sock: base.join("control.sock"),
             outbox_config: OutboxConfig::default(),
             media_config: MediaConfig::default(),
+            retention: None,
         }
     }
 

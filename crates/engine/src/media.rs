@@ -830,7 +830,7 @@ fn is_regular_non_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
 }
 
-fn is_confined_regular_file(path: &Path, cache_root: &Path) -> bool {
+pub(crate) fn is_confined_regular_file(path: &Path, cache_root: &Path) -> bool {
     is_regular_non_symlink(path)
         && fs::canonicalize(path).is_ok_and(|canon| canon.starts_with(cache_root))
 }

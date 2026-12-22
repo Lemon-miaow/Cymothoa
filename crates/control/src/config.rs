@@ -73,6 +73,7 @@ pub struct CymothoaConfig {
     pub watch: WatchConfig,
     pub outbox: OutboxConfig,
     pub media: MediaConfig,
+    pub storage: StorageConfig,
     pub onebot: OneBotConfig,
     pub webui: WebUiConfig,
 }
@@ -86,9 +87,25 @@ impl Default for CymothoaConfig {
             watch: WatchConfig::default(),
             outbox: OutboxConfig::default(),
             media: MediaConfig::default(),
+            storage: StorageConfig::default(),
             onebot: OneBotConfig::default(),
             webui: WebUiConfig::default(),
         }
+    }
+}
+
+/// Message database limits; `retain_days` unset or 0 keeps every message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    pub retain_days: Option<u32>,
+}
+
+impl StorageConfig {
+    /// Returns the retention window when pruning is enabled.
+    pub fn retention(&self) -> Option<std::time::Duration> {
+        let days = self.retain_days.filter(|d| *d > 0)?;
+        Some(std::time::Duration::from_secs(u64::from(days) * 86_400))
     }
 }
 
@@ -706,6 +723,22 @@ mod tests {
         let text = toml::to_string(&cfg).expect("serialize");
         let again: CymothoaConfig = toml::from_str(&text).expect("reparse");
         assert_eq!(again, cfg);
+    }
+
+    #[test]
+    fn retention_is_off_unless_a_positive_day_count_is_set() {
+        let parse = |raw: &str| {
+            toml::from_str::<CymothoaConfig>(raw)
+                .expect("parse")
+                .storage
+                .retention()
+        };
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("[storage]\nretain_days = 0\n"), None);
+        assert_eq!(
+            parse("[storage]\nretain_days = 2\n"),
+            Some(std::time::Duration::from_secs(2 * 86_400))
+        );
     }
 
     #[test]

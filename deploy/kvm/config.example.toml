@@ -27,6 +27,10 @@ send_timeout_ms = 15000
 [media]
 max_file_bytes = 52428800
 
+# Unset or 0 keeps every message; otherwise messages older than this many days, their indexes and cached media are deleted hourly.
+# [storage]
+# retain_days = 30
+
 [onebot]
 http_bind = "127.0.0.1:5700"
 ws_bind = "127.0.0.1:6700"

@@ -17,6 +17,7 @@ async fn selftest_suite_passes_against_live_engine() {
         control_sock: base.join("control.sock"),
         outbox_config: OutboxConfig::default(),
         media_config: MediaConfig::default(),
+        retention: None,
     };
     let ctrl_sock = opts.control_sock.clone();
     let (tx, rx) = watch::channel(false);

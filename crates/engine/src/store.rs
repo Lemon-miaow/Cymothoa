@@ -296,6 +296,30 @@ impl MessageRepo<'_> {
         let tbl = rx.open_table(ONEBOT_IDS)?;
         Ok(tbl.len()?)
     }
+
+    /// Deletes up to `limit` messages older than `cutoff_ms` with the index and media rows they own.
+    pub fn prune_before(&self, cutoff_ms: i64, limit: usize) -> Result<PruneReport, EngineError> {
+        let tx = self.db.begin_write()?;
+        let (removed, victims) = take_old_messages_tx(&tx, cutoff_ms, limit)?;
+        let mut media_paths = Vec::new();
+        for view in &victims {
+            for (holder, segments) in unindex_message_tx(&tx, view)? {
+                media_paths.extend(drop_media_rows_tx(&tx, holder, segments)?);
+            }
+        }
+        tx.commit()?;
+        Ok(PruneReport {
+            messages: removed,
+            media_paths,
+        })
+    }
+}
+
+/// One prune batch: removed message rows and the cache files their media rows pointed at.
+#[derive(Debug, Default)]
+pub struct PruneReport {
+    pub messages: usize,
+    pub media_paths: Vec<String>,
 }
 
 pub struct IdentityRepo<'a> {
@@ -639,6 +663,105 @@ fn index_forward_segments_tx(
         }
     }
     Ok(())
+}
+
+fn take_old_messages_tx(
+    tx: &redb::WriteTransaction,
+    cutoff_ms: i64,
+    limit: usize,
+) -> Result<(usize, Vec<MessageView>), EngineError> {
+    let conv_keys = tx
+        .open_table(CONVERSATIONS)?
+        .iter()?
+        .map(|entry| entry.map(|(key, _)| key.value().to_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut msgs = tx.open_table(MESSAGES)?;
+    let (mut removed, mut views) = (0, Vec::new());
+    for conv in &conv_keys {
+        let range = (conv.as_str(), i64::MIN, 0u64)..(conv.as_str(), cutoff_ms, 0u64);
+        let old = msgs
+            .range(range)?
+            .take(limit - removed)
+            .map(|entry| {
+                entry.map(|(key, raw)| {
+                    let (_, time, native) = key.value();
+                    (time, native, raw.value().to_vec())
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (time, native, raw) in old {
+            msgs.remove((conv.as_str(), time, native))?;
+            removed += 1;
+            views.extend(serde_json::from_slice::<MessageView>(&raw).ok());
+        }
+        if removed >= limit {
+            break;
+        }
+    }
+    Ok((removed, views))
+}
+
+/// Drops a message's id and forward index rows, returning itself and the forward nodes it owned as media holders.
+fn unindex_message_tx<'v>(
+    tx: &redb::WriteTransaction,
+    view: &'v MessageView,
+) -> Result<Vec<(u64, &'v [MessageSegment])>, EngineError> {
+    let native = view.native_msg_id;
+    tx.open_table(MSG_BY_NATIVE)?.remove(native)?;
+    tx.open_table(ONEBOT_IDS)?.remove(view.onebot_id)?;
+    tx.open_table(NATIVE_BY_ONEBOT)?.remove(native)?;
+    let mut by_res = tx.open_table(FORWARD_INDEX)?;
+    let mut by_node = tx.open_table(FORWARD_NODES)?;
+    let mut holders = vec![(native, view.segments.as_slice())];
+    for card in forward_cards(&view.segments) {
+        if by_res
+            .get(card.res_id)?
+            .is_some_and(|o| o.value() == native)
+        {
+            by_res.remove(card.res_id)?;
+        }
+        for node in card.nodes.unwrap_or_default() {
+            if by_node
+                .get(node.native_msg_id)?
+                .is_some_and(|o| o.value() == native)
+            {
+                by_node.remove(node.native_msg_id)?;
+                holders.push((node.native_msg_id, node.segments.as_slice()));
+            }
+        }
+    }
+    Ok(holders)
+}
+
+fn drop_media_rows_tx(
+    tx: &redb::WriteTransaction,
+    holder: u64,
+    segments: &[MessageSegment],
+) -> Result<Vec<String>, EngineError> {
+    let mut by_name = tx.open_table(MEDIA_BY_NAME)?;
+    for (_, keys) in segments.iter().filter_map(media_lookup_keys) {
+        for key in keys.into_iter().flatten() {
+            let points_here = by_name
+                .get(key)?
+                .and_then(|raw| serde_json::from_slice::<MediaPointer>(raw.value()).ok())
+                .is_some_and(|ptr| ptr.native_msg_id == holder);
+            if points_here {
+                by_name.remove(key)?;
+            }
+        }
+    }
+    let mut media = tx.open_table(MEDIA)?;
+    let (start, end) = (format!("{holder}:"), format!("{holder};"));
+    let rows = media
+        .range(start.as_str()..end.as_str())?
+        .map(|entry| entry.map(|(key, raw)| (key.value().to_owned(), raw.value().to_vec())))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut paths = Vec::new();
+    for (key, raw) in rows {
+        media.remove(key.as_str())?;
+        paths.extend(serde_json::from_slice::<MediaView>(&raw).map(|m| m.local_path));
+    }
+    Ok(paths)
 }
 
 fn index_node_media_tx(
@@ -1115,6 +1238,89 @@ mod tests {
             messages.lookup_media_by_name("node_md5").expect("media"),
             Some((7001, "e_img".to_string()))
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn image(element_id: &str, md5: &str) -> MessageSegment {
+        MessageSegment::Image {
+            element_id: element_id.into(),
+            file_name: format!("{md5}.png"),
+            path: None,
+            md5: Some(md5.into()),
+            size: 1,
+            is_gif: false,
+            summary: None,
+            sub_type: None,
+        }
+    }
+
+    fn cached(native_msg_id: u64, element_id: &str) -> MediaView {
+        MediaView {
+            native_msg_id,
+            element_id: element_id.into(),
+            file_name: String::new(),
+            local_path: format!("/cache/{native_msg_id}"),
+            size: 1,
+            sha256: None,
+            md5: None,
+        }
+    }
+
+    fn save_prune_fixture(store: &EngineStore) {
+        let node = forward_node(7001, vec![image("e_img", "node_md5")]);
+        let top = vec![image("e_top", "shared"), card("res_top", 5001, vec![node])];
+        let private = |native: u64| NewMessage {
+            conversation: ConversationId::Private { uin: 7 },
+            ..group_message(native, vec![image("e_p", "private")])
+        };
+        let mut fresh = group_message(5003, vec![image("e_c", "shared")]);
+        fresh.msg_time_ms += 10_000;
+        for msg in [
+            group_message(5001, top),
+            private(5002),
+            private(5004),
+            fresh,
+        ] {
+            store.messages().save(&msg).expect("save");
+        }
+        for (native, el) in [(5001, "e_top"), (7001, "e_img"), (5003, "e_c")] {
+            store.media().save(&cached(native, el)).expect("media");
+        }
+    }
+
+    #[test]
+    fn prune_drops_old_rows_in_batches_and_keeps_keys_owned_by_newer_messages() {
+        let path = temp_db("prune");
+        let store = EngineStore::open(&path).expect("open");
+        save_prune_fixture(&store);
+        let messages = store.messages();
+        let cutoff = 1_700_000_005_000;
+        let first = messages.prune_before(cutoff, 1).expect("prune");
+        let rest = messages.prune_before(cutoff, 10).expect("prune");
+        assert_eq!((first.messages, rest.messages), (1, 2));
+        assert_eq!(messages.prune_before(cutoff, 10).expect("idle").messages, 0);
+        let mut paths = [first.media_paths, rest.media_paths].concat();
+        paths.sort();
+        assert_eq!(paths, ["/cache/5001", "/cache/7001"]);
+        assert_eq!(messages.count().expect("count"), 1);
+        assert_eq!(messages.onebot_id_for_native(5001).expect("id"), None);
+        assert!(
+            messages
+                .get_by_forward_res_id("res_top")
+                .expect("res")
+                .is_none()
+        );
+        assert!(messages.forward_node_owner(7001).expect("node").is_none());
+        assert_eq!(
+            messages.lookup_media_by_name("node_md5").expect("name"),
+            None
+        );
+        assert_eq!(
+            messages.lookup_media_by_name("shared").expect("name"),
+            Some((5003, "e_c".to_string()))
+        );
+        assert!(store.media().get(7001, "e_img").expect("media").is_none());
+        assert!(store.media().get(5003, "e_c").expect("media").is_some());
         let _ = std::fs::remove_file(&path);
     }
 

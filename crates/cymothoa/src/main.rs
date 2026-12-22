@@ -115,6 +115,7 @@ async fn run_engine_cmd(args: &[String]) -> ExitCode {
             .unwrap_or_else(|| cfg.data_dir.join("control.sock")),
         outbox_config: cfg.outbox,
         media_config: media_cfg,
+        retention: cfg.storage.retention(),
     };
     if let Some(parent) = opts.db_path.parent()
         && let Err(err) = ensure_private_data_dir(parent)
