@@ -227,11 +227,9 @@
           sendEvent({ event: 'msg_update', raw });
         }
       },
-      onMsgRecall: (msgList) => {
-        const items = Array.isArray(msgList) ? msgList : [msgList];
-        for (const raw of items) {
-          if (raw) sendEvent({ event: 'msg_recall', raw });
-        }
+      onMsgRecall: (chatType, peerUid, msgId) => {
+        if (msgId == null) return;
+        sendEvent({ event: 'msg_recall', raw: { chatType, peerUid: String(peerUid ?? ''), msgId: String(msgId) } });
       },
       onRichMediaDownloadComplete: (info) => {
         if (!info) return;

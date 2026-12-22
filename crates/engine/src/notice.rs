@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -43,10 +43,11 @@ const NOTIFY_ADMIN_REMOVED_ADMIN: u64 = 13;
 /// Joins the requester uid and request time inside a friend request flag.
 pub const FRIEND_FLAG_SEP: char = '|';
 
-/// Bounded in-memory deduplicator preventing host snapshot notify replays.
+/// Bounded in-memory deduplicator preventing host snapshot notify replays; evicts oldest first.
 #[derive(Default)]
 pub struct NoticeDedup {
     seen: HashSet<String>,
+    order: VecDeque<String>,
 }
 
 impl NoticeDedup {
@@ -54,9 +55,13 @@ impl NoticeDedup {
         if self.seen.contains(&key) {
             return false;
         }
-        if self.seen.len() >= MAX_DEDUP_KEYS {
-            self.seen.clear();
+        while self.seen.len() >= MAX_DEDUP_KEYS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.seen.remove(&oldest);
         }
+        self.order.push_back(key.clone());
         self.seen.insert(key)
     }
 }
@@ -305,6 +310,7 @@ pub fn spawn_message_notices(
     bridge: &BridgeHandle,
     event_tx: &broadcast::Sender<ControlEvent>,
     dedup: &Arc<StdMutex<NoticeDedup>>,
+    self_uin: Option<u64>,
     raw: Value,
 ) {
     let store = Arc::clone(store);
@@ -312,7 +318,7 @@ pub fn spawn_message_notices(
     let tx = event_tx.clone();
     let dedup = Arc::clone(dedup);
     tokio::spawn(async move {
-        emit_gray_tip_notices(&store, &bridge, &tx, &dedup, &raw).await;
+        emit_gray_tip_notices(&store, &bridge, &tx, &dedup, self_uin, &raw).await;
         emit_file_upload_notice(&store, &bridge, &tx, &dedup, &raw).await;
         for ev in message_card_events(&store, &bridge, &raw).await {
             let _ = tx.send(ev);
@@ -355,6 +361,7 @@ async fn emit_gray_tip_notices(
     bridge: &BridgeHandle,
     tx: &broadcast::Sender<ControlEvent>,
     dedup: &Arc<StdMutex<NoticeDedup>>,
+    self_uin: Option<u64>,
     raw: &Value,
 ) {
     let Some(elements) = raw.get("elements").and_then(Value::as_array) else {
@@ -375,7 +382,8 @@ async fn emit_gray_tip_notices(
         if !msg_id_str.is_empty() && !mark_dedup(dedup, key) {
             continue;
         }
-        if let Some(ev) = decode_gray_tip_event(store, bridge, raw, group_id, gray).await {
+        if let Some(ev) = decode_gray_tip_event(store, bridge, raw, group_id, gray, self_uin).await
+        {
             let _ = tx.send(ev);
         }
     }
@@ -387,6 +395,7 @@ async fn decode_gray_tip_event(
     raw: &Value,
     group_id: Option<u64>,
     gray: &Value,
+    self_uin: Option<u64>,
 ) -> Option<ControlEvent> {
     let sub = gray
         .get("subElementType")
@@ -394,7 +403,10 @@ async fn decode_gray_tip_event(
         .unwrap_or(0);
     match sub {
         1 => decode_revoke_gray_tip(store, bridge, raw, group_id, gray.get("revokeElement")?).await,
-        4 => decode_group_gray_tip(store, bridge, group_id?, gray.get("groupElement")?).await,
+        4 => {
+            let grp = gray.get("groupElement")?;
+            decode_group_gray_tip(store, bridge, group_id?, grp, self_uin).await
+        }
         7 => decode_essence_element(store, bridge, group_id?, gray.get("essenceElement")?).await,
         12 => decode_xml_gray_tip(store, group_id, gray.get("xmlElement")?),
         17 => {
@@ -484,9 +496,10 @@ async fn decode_group_gray_tip(
     bridge: &BridgeHandle,
     group_id: u64,
     grp: &Value,
+    self_uin: Option<u64>,
 ) -> Option<ControlEvent> {
     match grp.get("type").and_then(Value::as_u64).unwrap_or(0) {
-        1 => decode_member_add_gray_tip(store, bridge, group_id, grp).await,
+        1 => decode_member_add_gray_tip(store, bridge, group_id, grp, self_uin).await,
         8 => decode_group_ban_gray_tip(store, bridge, group_id, grp.get("shutUp")?).await,
         _ => None,
     }
@@ -497,6 +510,7 @@ async fn decode_member_add_gray_tip(
     bridge: &BridgeHandle,
     group_id: u64,
     grp: &Value,
+    self_uin: Option<u64>,
 ) -> Option<ControlEvent> {
     let show = grp
         .pointer("/memberAdd/showType")
@@ -505,28 +519,38 @@ async fn decode_member_add_gray_tip(
     if show == SHOW_TYPE_ALREADY_MEMBER {
         return None;
     }
-    let paths = member_add_invite_paths(show);
-    let (joiner_path, inviter_path) = paths.unwrap_or(("", ""));
+    let parties = member_add_invite_parties(show);
+    let (joiner, inviter) = parties.unwrap_or((Party::Path(""), Party::Path("")));
     let at = |path: &str| {
         grp.pointer(path)
             .and_then(Value::as_str)
             .unwrap_or_default()
     };
+    let uid_of = |party: Party| match party {
+        Party::Path(path) => at(path),
+        Party::SelfAccount => "",
+    };
+    let self_of = |party: Party| self_uin.filter(|_| party == Party::SelfAccount);
     let member_uid = match at("/memberUid") {
-        "" => at(joiner_path),
+        "" => uid_of(joiner),
         uid => uid,
     };
-    let op_uid = match at(inviter_path) {
+    let member_uin = parse_u64_field(grp, "memberUin")
+        .or_else(|| self_of(joiner).filter(|_| member_uid.is_empty()));
+    let user_id = resolve_member(store, bridge, group_id, member_uin, member_uid).await?;
+    let op_uid = match uid_of(inviter) {
         "" => at("/adminUid"),
         uid => uid,
     };
-    let member_uin = parse_u64_field(grp, "memberUin");
-    let user_id = resolve_member(store, bridge, group_id, member_uin, member_uid).await?;
-    let admin_uin = parse_u64_field(grp, "adminUin");
-    let operator_id = resolve_member(store, bridge, group_id, admin_uin, op_uid)
+    let op_uin = self_of(inviter).or_else(|| parse_u64_field(grp, "adminUin"));
+    let operator_id = resolve_member(store, bridge, group_id, op_uin, op_uid)
         .await
         .unwrap_or(user_id);
-    let sub_type = if paths.is_some() { "invite" } else { "approve" };
+    let sub_type = if parties.is_some() {
+        "invite"
+    } else {
+        "approve"
+    };
     Some(ControlEvent::Notice(NoticeEvent::GroupIncrease {
         group_id,
         user_id,
@@ -535,21 +559,29 @@ async fn decode_member_add_gray_tip(
     }))
 }
 
-/// JSON pointers to the joiner and inviter uids for invite-style MemberAddShowType ordinals.
-fn member_add_invite_paths(show_type: u64) -> Option<(&'static str, &'static str)> {
+/// Where a member-add gray tip names one party: a uid under a JSON pointer, or the logged-in account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Party {
+    Path(&'static str),
+    SelfAccount,
+}
+
+/// Joiner and inviter for invite-style MemberAddShowType ordinals.
+fn member_add_invite_parties(show_type: u64) -> Option<(Party, Party)> {
+    use Party::{Path, SelfAccount};
     match show_type {
         2 => Some((
-            "/memberAdd/otherAddByOtherQRCode/invited/uid",
-            "/memberAdd/otherAddByOtherQRCode/inviter/uid",
+            Path("/memberAdd/otherAddByOtherQRCode/invited/uid"),
+            Path("/memberAdd/otherAddByOtherQRCode/inviter/uid"),
         )),
-        3 => Some(("/memberAdd/otherAddByYourQRCode/uid", "")),
-        4 => Some(("", "/memberAdd/youAddByOtherQRCode/uid")),
+        3 => Some((Path("/memberAdd/otherAddByYourQRCode/uid"), SelfAccount)),
+        4 => Some((SelfAccount, Path("/memberAdd/youAddByOtherQRCode/uid"))),
         5 => Some((
-            "/memberAdd/otherInviteOther/invited/uid",
-            "/memberAdd/otherInviteOther/inviter/uid",
+            Path("/memberAdd/otherInviteOther/invited/uid"),
+            Path("/memberAdd/otherInviteOther/inviter/uid"),
         )),
-        6 => Some(("", "/memberAdd/otherInviteYou/uid")),
-        7 => Some(("/memberAdd/youInviteOther/uid", "")),
+        6 => Some((SelfAccount, Path("/memberAdd/otherInviteYou/uid"))),
+        7 => Some((Path("/memberAdd/youInviteOther/uid"), SelfAccount)),
         _ => None,
     }
 }
@@ -679,17 +711,21 @@ async fn decode_essence_element(
     el: &Value,
 ) -> Option<ControlEvent> {
     let seq = parse_u64_field(el, "msgSeq")?;
-    let sub_type = if parse_param_i64(el.get("isSetEssence")) == Some(0) {
-        ESSENCE_DELETE
-    } else {
-        ESSENCE_ADD
-    };
+    let sub_type = essence_sub_type(el.get("isSetEssence"))?;
     let link = EssenceLink {
         seq,
         random: None,
         user_uids: Vec::new(),
     };
     essence_notice(store, bridge, group_id, link, sub_type).await
+}
+
+fn essence_sub_type(flag: Option<&Value>) -> Option<&'static str> {
+    let set = match flag? {
+        Value::Bool(b) => *b,
+        other => parse_param_i64(Some(other))? != 0,
+    };
+    Some(if set { ESSENCE_ADD } else { ESSENCE_DELETE })
 }
 
 // Skips the notice when the host no longer returns the original message or its sender.
@@ -1115,7 +1151,7 @@ mod tests {
             .expect("put");
         let (bridge, log, tasks) = scripted_bridge(label, essence_host).await;
         let raw = json!({ "msgId": "900", "chatType": 2, "peerUid": "555" });
-        let ev = decode_gray_tip_event(&store, &bridge, &raw, Some(555), &gray).await;
+        let ev = decode_gray_tip_event(&store, &bridge, &raw, Some(555), &gray, None).await;
         let local = store.messages().onebot_id_for_native(88).expect("lookup");
         tasks.iter().for_each(tokio::task::JoinHandle::abort);
         let _ = std::fs::remove_file(&db);
@@ -1157,6 +1193,23 @@ mod tests {
                 .iter()
                 .all(|(name, _)| name != "fetchGroupEssenceList")
         );
+    }
+
+    #[tokio::test]
+    async fn watch_essence_element_reads_boolean_flag() {
+        let cases = [
+            ("essence_false", json!(false), 10001, "delete"),
+            ("essence_true", json!(true), 30003, "add"),
+        ];
+        for (label, flag, operator, want) in cases {
+            let gray = json!({ "subElementType": 7,
+                "essenceElement": { "isSetEssence": flag, "msgSeq": "1234", "tinyId": "0" } });
+            let (ev, _, local) = decode_essence(label, gray).await;
+            assert_eq!(ev, essence(operator, local, want));
+        }
+        assert_eq!(essence_sub_type(None), None);
+        assert_eq!(essence_sub_type(Some(&json!("x"))), None);
+        assert_eq!(essence_sub_type(Some(&json!("1"))), Some(ESSENCE_ADD));
     }
 
     #[tokio::test]
@@ -1217,6 +1270,19 @@ mod tests {
         let mut waiting = settled.clone();
         waiting["reqType"] = json!(REQ_ME_WAIT_PEER);
         assert!(is_pending_incoming_req(&waiting));
+    }
+
+    #[test]
+    fn dedup_evicts_only_the_oldest_key() {
+        let mut dedup = NoticeDedup::default();
+        for n in 0..MAX_DEDUP_KEYS {
+            assert!(dedup.record_new(format!("k{n}")));
+        }
+        assert!(dedup.record_new("overflow".into()));
+        assert!(dedup.record_new("k0".into()));
+        assert!(!dedup.record_new(format!("k{}", MAX_DEDUP_KEYS - 1)));
+        assert!(!dedup.record_new("overflow".into()));
+        assert_eq!(dedup.seen.len(), dedup.order.len());
     }
 
     #[test]
@@ -1356,7 +1422,7 @@ mod tests {
     }
 
     async fn increase(fx: &Fixture, grp: Value) -> Option<(String, u64, u64)> {
-        match decode_group_gray_tip(&fx.store, &fx.bridge, 555, &grp).await {
+        match decode_group_gray_tip(&fx.store, &fx.bridge, 555, &grp, Some(9009)).await {
             Some(ControlEvent::Notice(NoticeEvent::GroupIncrease {
                 sub_type,
                 user_id,
@@ -1391,6 +1457,15 @@ mod tests {
         assert_eq!(
             increase(&fx, add("u_j", invited_me)).await,
             row("invite", 4004, 5005)
+        );
+        let my_invite = json!({ "showType": 7, "youInviteOther": { "uid": "u_j" } });
+        let by_me =
+            json!({ "type": 1, "memberUid": "u_j", "adminUid": "", "memberAdd": my_invite });
+        assert_eq!(increase(&fx, by_me).await, row("invite", 4004, 9009));
+        let my_scan = json!({ "showType": 4, "youAddByOtherQRCode": { "uid": "u_i" } });
+        assert_eq!(
+            increase(&fx, add("", my_scan)).await,
+            row("invite", 9009, 5005)
         );
         let already = add("u_j", json!({ "showType": 8 }));
         assert_eq!(increase(&fx, already).await, None);
@@ -1487,6 +1562,27 @@ mod tests {
             decode_recall_event(&fx.store, &fx.bridge, &fallback).await,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn listener_recall_reports_unclaimed_message() {
+        let fx = Fixture::new("recall_listener", &[]).await;
+        let saved = fx
+            .store
+            .messages()
+            .save(&group_text(779, Some(1001), None))
+            .expect("save");
+        let raw = json!({ "chatType": 2, "peerUid": "555", "msgId": "779" });
+        let ev = decode_recall_event(&fx.store, &fx.bridge, &raw).await;
+        let Some(ControlEvent::Notice(NoticeEvent::GroupRecall {
+            user_id,
+            message_id,
+            ..
+        })) = ev
+        else {
+            panic!("listener recall, got {ev:?}");
+        };
+        assert_eq!((user_id, message_id), (1001, saved.onebot_id));
     }
 
     #[tokio::test]

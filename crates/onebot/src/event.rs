@@ -230,16 +230,10 @@ fn encode_notice_body_misc(notice: &NoticeEvent) -> Value {
             group_id,
             status_text,
             event_type,
-        } => {
-            let mut v = json!({
-                "notice_type": "notify", "sub_type": "input_status", "user_id": user_id,
-                "status_text": status_text, "event_type": event_type,
-            });
-            if let (Some(gid), Some(obj)) = (group_id, v.as_object_mut()) {
-                obj.insert("group_id".into(), json!(gid));
-            }
-            v
-        }
+        } => json!({
+            "notice_type": "notify", "sub_type": "input_status", "user_id": user_id,
+            "group_id": group_id.unwrap_or(0), "status_text": status_text, "event_type": event_type,
+        }),
         _ => json!({}),
     }
 }
@@ -451,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn encodes_input_status_without_group_and_whole_group_ban_duration() {
+    fn encodes_input_status_with_zero_group_and_whole_group_ban_duration() {
         let typing = encode_notice_event(
             &NoticeEvent::InputStatus {
                 user_id: 1001,
@@ -470,7 +464,7 @@ mod tests {
             (&typing["status_text"], &typing["event_type"]),
             (&json!("对方正在输入..."), &json!(1))
         );
-        assert!(typing.get("group_id").is_none());
+        assert_eq!(typing["group_id"], json!(0));
         let ban = encode_notice_event(
             &NoticeEvent::GroupBan {
                 group_id: 1,

@@ -77,6 +77,7 @@ struct EngineRuntime {
     inbound_sem: Arc<tokio::sync::Semaphore>,
     async_cmd_sem: Arc<tokio::sync::Semaphore>,
     notice_dedup: Arc<StdMutex<NoticeDedup>>,
+    request_dedup: Arc<StdMutex<NoticeDedup>>,
     outbox: OutboxScheduler,
     media_config: MediaConfig,
     login: LoginStateView,
@@ -171,6 +172,7 @@ impl EngineRuntime {
             inbound_sem: Arc::new(tokio::sync::Semaphore::new(16)),
             async_cmd_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ASYNC_COMMANDS)),
             notice_dedup: Arc::new(StdMutex::new(NoticeDedup::default())),
+            request_dedup: Arc::new(StdMutex::new(NoticeDedup::default())),
             outbox,
             media_config,
             login: LoginStateView::default(),
@@ -233,6 +235,7 @@ fn handle_bridge_message_or_notice(rt: &mut EngineRuntime, event: BridgeEvent) {
                 &rt.bridge,
                 &rt.event_tx,
                 &rt.notice_dedup,
+                rt.login.uin,
                 raw.clone(),
             );
             spawn_inbound_message(rt, raw);
@@ -246,6 +249,7 @@ fn handle_bridge_message_or_notice(rt: &mut EngineRuntime, event: BridgeEvent) {
                 &rt.bridge,
                 &rt.event_tx,
                 &rt.notice_dedup,
+                rt.login.uin,
                 raw.clone(),
             );
             if raw.get("sendStatus").and_then(Value::as_i64) == Some(2) {
@@ -253,10 +257,10 @@ fn handle_bridge_message_or_notice(rt: &mut EngineRuntime, event: BridgeEvent) {
             }
         }
         BridgeEvent::BuddyReq { raw } => {
-            spawn_buddy_req(&rt.store, &rt.bridge, &rt.event_tx, &rt.notice_dedup, raw);
+            spawn_buddy_req(&rt.store, &rt.bridge, &rt.event_tx, &rt.request_dedup, raw);
         }
         BridgeEvent::GroupNotify { raw } => {
-            spawn_group_notify(&rt.store, &rt.bridge, &rt.event_tx, &rt.notice_dedup, raw);
+            spawn_group_notify(&rt.store, &rt.bridge, &rt.event_tx, &rt.request_dedup, raw);
         }
         BridgeEvent::GroupMemberChange { raw } => {
             spawn_group_member_change(&rt.store, &rt.bridge, &rt.event_tx, raw);
