@@ -49,7 +49,7 @@ pub fn render_overview(status: &EngineStatusView, login: &LoginStateView) -> Mar
                             (badge(&state_badge))
                         }
                         div class="hero-meta" {
-                            "进程外 Rust 引擎 · 官方高层 N-API 桥接 · v" (env!("CARGO_PKG_VERSION"))
+                            "进程外 Rust 引擎 · 官方高层 N-API 桥接 · v" (control::VERSION)
                         }
                     }
                 }

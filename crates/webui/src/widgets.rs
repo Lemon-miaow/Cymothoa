@@ -187,7 +187,7 @@ fn render_sidebar(active: NavSection) -> Markup {
                 (brand_emblem())
                 div class="brand-text" {
                     span class="brand-name" { "Cymothoa" }
-                    span class="brand-sub" { "OneBot v11 · v" (env!("CARGO_PKG_VERSION")) }
+                    span class="brand-sub" { "OneBot v11 · v" (control::VERSION) }
                 }
             }
             (render_nav_group("核心运行", &CORE_NAV, active))

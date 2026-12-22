@@ -24,12 +24,16 @@ async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
         eprintln!(
-            "usage: cymothoa <supervisor|engine|db|selftest|bridge-probe|silk|check-package> [args]"
+            "usage: cymothoa <supervisor|engine|db|selftest|bridge-probe|silk|check-package|--version> [args]"
         );
         return ExitCode::FAILURE;
     };
 
     match cmd {
+        "--version" => {
+            println!("{}", control::VERSION);
+            ExitCode::SUCCESS
+        }
         "bridge-probe" => run_bridge_probe_cmd(args.get(1).cloned()).await,
         "engine" => run_engine_cmd(&args[1..]).await,
         "supervisor" => run_supervisor_cmd(&args[1..]).await,

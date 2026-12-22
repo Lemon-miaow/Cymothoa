@@ -11,7 +11,7 @@ pub async fn dispatch(
     let resp = match action {
         "get_version_info" => OneBotResponse::ok(json!({
             "app_name": "cymothoa",
-            "app_version": env!("CARGO_PKG_VERSION"),
+            "app_version": control::VERSION,
             "protocol_version": "v11"
         })),
         "can_send_image" | "can_send_record" => OneBotResponse::ok(json!({ "yes": true })),

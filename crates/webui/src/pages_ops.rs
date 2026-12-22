@@ -272,7 +272,7 @@ pub fn render_system(cfg: &CymothoaConfig) -> Markup {
             div class="table-wrap" {
                 table class="kv-table" {
                     tbody {
-                        tr { th { "版本" } td class="mono" { "v" (env!("CARGO_PKG_VERSION")) } }
+                        tr { th { "版本" } td class="mono" { "v" (control::VERSION) } }
                         tr { th { "数据目录" } td { code { (cfg.data_dir.display()) } } }
                         tr { th { "入口槽位" } td { code { (cfg.loader.slot) } } }
                         tr { th { "宿主程序" } td { code { (cfg.host.bin.display()) } } }

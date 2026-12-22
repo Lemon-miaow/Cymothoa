@@ -98,3 +98,10 @@ Run the relevant checks for every change:
 - **Keep tests intact during pure refactors**: Do not modify existing tests during structural refactors unless removing a brittle source-grep test or adapting an explicitly changed internal signature.
 - **Keep test volume proportional to real risk**: If new test code significantly exceeds implementation code, check for redundant coverage.
 - **Mutation check for critical logic**: Before finishing critical codec, state-machine, auth, or safety logic, temporarily introduce a compiling bug in that logic, verify a test catches it, then revert cleanly.
+
+---
+
+## 6. Releases
+
+- Push a signed `vX.Y.Z` tag; the release workflow builds the packages and image and injects the version from the tag through `CYMOTHOA_VERSION`, so no version-bump commit is needed.
+- Local builds report the `Cargo.toml` placeholder `0.0.0-dev` unless `CYMOTHOA_VERSION` is set.

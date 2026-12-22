@@ -32,3 +32,9 @@ pub use types::{
     LoginAccount, LoginStateView, MediaView, MessageOrder, MessageSegment, MessageView, NoticeKind,
     OutSegment, OutboxConfig, OutboxStatus, OutboxView,
 };
+
+/// Version shown to users: the release tag CI builds from, else the workspace placeholder.
+pub const VERSION: &str = match option_env!("CYMOTHOA_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};

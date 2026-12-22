@@ -37,13 +37,22 @@ jobs:
         with:
           version: 0.16.0
       - uses: ./.github/actions/watch-toolchain
-      - name: Tag matches crate version
-        if: env.IS_TAG == 'true'
+      - name: Version from tag
         run: |
-          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "cymothoa") | .version')"
-          test "v${version}" = "${GITHUB_REF_NAME}"
+          if [ "${IS_TAG}" = true ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="0.0.0-dev+${GITHUB_SHA::12}"
+          fi
+          if ! printf '%s\n' "${version}" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?'; then
+            echo "::error::${GITHUB_REF_NAME} is not a vMAJOR.MINOR.PATCH tag"
+            exit 1
+          fi
+          echo "CYMOTHOA_VERSION=${version}" >> "${GITHUB_ENV}"
       - run: cargo xtask check
       - run: cargo xtask dist --arch "${ARCH}"
+      - name: Binary reports the tag version
+        run: test "$("target/${ARCH}-unknown-linux-musl/release/cymothoa" --version)" = "${CYMOTHOA_VERSION}"
       - name: Package
         run: |
           name="cymothoa-${GITHUB_REF_NAME}-${ARCH}-linux"
