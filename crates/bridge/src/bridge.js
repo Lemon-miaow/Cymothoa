@@ -16,6 +16,7 @@
   const OCR_WAIT_MS = 10000;
   const PTLOGIN_JUMP = 'https://ssl.ptlogin2.qq.com/jump';
   const MAX_JUMP_HOPS = 5;
+  const JUMP_BUDGET_MS = 12000;
 
   let session = null;
   let loginService = null;
@@ -969,14 +970,16 @@
     }
   }
 
-  function jumpCookies(url, cookies, hopsLeft) {
+  function jumpCookies(url, cookies, hopsLeft, deadline) {
     return new Promise((resolve, reject) => {
-      const req = https.get(url, { timeout: PUSH_WAIT_MS }, (res) => {
+      const left = deadline - Date.now();
+      if (left <= 0) return reject(new Error('ptlogin jump timed out'));
+      const req = https.get(url, { timeout: left }, (res) => {
         res.resume();
         collectCookies(res, cookies);
         const next = hopsLeft > 0 ? nextJump(res, url) : null;
         if (!next) return resolve(cookies);
-        jumpCookies(next, cookies, hopsLeft - 1).then(resolve, reject);
+        jumpCookies(next, cookies, hopsLeft - 1, deadline).then(resolve, reject);
       });
       req.on('timeout', () => req.destroy(new Error('ptlogin jump timed out')));
       req.on('error', (e) => reject(new Error(`ptlogin jump failed: ${e?.code || e?.message || e}`)));
@@ -993,7 +996,7 @@
     const u1 = encodeURIComponent(`https://qun.qq.com/${uin}/infocenter`);
     const keyIndex = encodeURIComponent(String(key.keyIndex || 19));
     const url = `${PTLOGIN_JUMP}?ptlang=1033&clientuin=${uin}&clientkey=${encodeURIComponent(String(key.clientKey))}&u1=${u1}&keyindex=${keyIndex}`;
-    const cookies = await jumpCookies(url, {}, MAX_JUMP_HOPS);
+    const cookies = await jumpCookies(url, {}, MAX_JUMP_HOPS, Date.now() + JUMP_BUDGET_MS);
     if (!cookies.skey) throw new Error('ptlogin jump returned no skey');
     return { uin, skey: cookies.skey };
   }

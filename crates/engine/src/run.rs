@@ -21,6 +21,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use crate::control_server::{ControlServer, IncomingCommand};
 use crate::decode::{DecodedMessage, decode_raw_message, encode_out_elements, is_chat_record};
 use crate::error::EngineError;
+use crate::ext_commands::SkeyCache;
 use crate::ext_normalize::parse_group_members;
 use crate::forward::{
     CardRef, ForwardSource, MAX_CUSTOM_FORWARD_NODES, expand_forward_tree, expand_inline_forwards,
@@ -78,6 +79,7 @@ struct EngineRuntime {
     async_cmd_sem: Arc<tokio::sync::Semaphore>,
     notice_dedup: Arc<StdMutex<NoticeDedup>>,
     request_dedup: Arc<StdMutex<NoticeDedup>>,
+    skeys: Arc<SkeyCache>,
     outbox: OutboxScheduler,
     media_config: MediaConfig,
     login: LoginStateView,
@@ -173,6 +175,7 @@ impl EngineRuntime {
             async_cmd_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ASYNC_COMMANDS)),
             notice_dedup: Arc::new(StdMutex::new(NoticeDedup::default())),
             request_dedup: Arc::new(StdMutex::new(NoticeDedup::default())),
+            skeys: Arc::default(),
             outbox,
             media_config,
             login: LoginStateView::default(),
@@ -212,17 +215,24 @@ fn handle_bridge_event(rt: &mut EngineRuntime, event: BridgeEvent) {
             });
         }
         BridgeEvent::QrScanned => update_login_state(rt, |l| l.scanned = true),
-        BridgeEvent::LoginReady { uin, uid } => handle_login_ready(rt, &uin, uid),
+        BridgeEvent::LoginReady { uin, uid } => {
+            rt.skeys.clear();
+            handle_login_ready(rt, &uin, uid);
+        }
         BridgeEvent::SessionReady => {
             rt.login.session_ready = true;
             broadcast_status(rt);
             spawn_fetch_self_nick(rt);
         }
         BridgeEvent::SessionLost => {
+            rt.skeys.clear();
             rt.login.session_ready = false;
             broadcast_status(rt);
         }
-        BridgeEvent::KickedOffline { tips } => handle_kicked_offline(rt, tips),
+        BridgeEvent::KickedOffline { tips } => {
+            rt.skeys.clear();
+            handle_kicked_offline(rt, tips);
+        }
         other => handle_bridge_message_or_notice(rt, other),
     }
 }
@@ -554,6 +564,7 @@ struct AsyncCtx {
     bridge: BridgeHandle,
     event_tx: broadcast::Sender<ControlEvent>,
     media_cfg: MediaConfig,
+    skeys: Arc<SkeyCache>,
     self_uid: Option<String>,
     self_uin: Option<u64>,
 }
@@ -578,6 +589,7 @@ fn spawn_async_command(
         bridge: rt.bridge.clone(),
         event_tx: rt.event_tx.clone(),
         media_cfg: rt.media_config.clone(),
+        skeys: Arc::clone(&rt.skeys),
         self_uid: rt.login.uid.clone(),
         self_uin: rt.login.uin,
     };
@@ -671,8 +683,14 @@ async fn execute_ext_command(ctx: &AsyncCtx, cmd: ControlCommand) -> ControlRepl
                 .await
         }
         ControlCommand::Account(a) => {
-            crate::ext_commands::execute_account_action(&ctx.store, &ctx.bridge, &ctx.media_cfg, a)
-                .await
+            crate::ext_commands::execute_account_action(
+                &ctx.store,
+                &ctx.bridge,
+                &ctx.media_cfg,
+                &ctx.skeys,
+                a,
+            )
+            .await
         }
         ControlCommand::GroupExt(a) => {
             crate::ext_commands::execute_group_ext(&ctx.store, &ctx.bridge, &ctx.media_cfg, a).await

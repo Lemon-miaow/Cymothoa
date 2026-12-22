@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use control::GroupMemberInfo;
 use serde_json::{Value, json};
 
@@ -299,6 +301,7 @@ pub fn normalize_system_msg(raw: &Value) -> Value {
             "group_id": group_id,
             "group_name": group_name,
             "invitor_uid": nested_str(item, "user2", "uid"),
+            "invitor_nick": nested_str(item, "user2", "nickName"),
             "requester_uid": nested_str(item, "user1", "uid"),
             "requester_nick": nested_str(item, "user1", "nickName"),
             "message": str_field(item, "postscript"),
@@ -311,6 +314,44 @@ pub fn normalize_system_msg(raw: &Value) -> Value {
         }
     }
     json!({ "invited_requests": invited, "join_requests": join })
+}
+
+const SYSTEM_MSG_LISTS: [&str; 2] = ["invited_requests", "join_requests"];
+const SYSTEM_MSG_UIDS: [(&str, &str); 2] = [
+    ("requester_uid", "requester_uin"),
+    ("invitor_uid", "invitor_uin"),
+];
+
+/// Every non-empty requester and inviter uid named by normalized system messages.
+pub fn system_msg_uids(msgs: &Value) -> Vec<String> {
+    SYSTEM_MSG_LISTS
+        .iter()
+        .filter_map(|list| msgs.get(list).and_then(Value::as_array))
+        .flatten()
+        .flat_map(|entry| SYSTEM_MSG_UIDS.map(|(uid_key, _)| str_field(entry, uid_key)))
+        .filter(|uid| !uid.is_empty())
+        .collect()
+}
+
+/// Adds `requester_uin` / `invitor_uin` only where the uid resolved to a real number.
+pub fn attach_system_msg_uins(msgs: &mut Value, uins: &HashMap<String, u64>) {
+    for list in SYSTEM_MSG_LISTS {
+        let Some(entries) = msgs.get_mut(list).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        entries
+            .iter_mut()
+            .for_each(|entry| attach_entry_uins(entry, uins));
+    }
+}
+
+fn attach_entry_uins(entry: &mut Value, uins: &HashMap<String, u64>) {
+    for (uid_key, uin_key) in SYSTEM_MSG_UIDS {
+        let uin = uins.get(&str_field(entry, uid_key)).copied();
+        if let (Some(uin), Some(obj)) = (uin, entry.as_object_mut()) {
+            obj.insert(uin_key.into(), json!(uin));
+        }
+    }
 }
 
 /// Finds the essence `msgList` at the top level or one wrapper down, with its end-of-list flag.
@@ -611,10 +652,12 @@ mod tests {
         let raw = json!({ "notifies": [
             { "type": 7, "seq": "1700000000123", "status": 1, "group": { "groupCode": "555", "groupName": "g" } },
             { "type": 5, "seq": "9", "status": 2, "group": { "groupCode": "555" } },
-            { "type": 1, "seq": "8", "status": 1, "group": { "groupCode": "556" } },
+            { "type": 1, "seq": "8", "status": 1, "group": { "groupCode": "556" },
+              "user2": { "uid": "u_inv", "nickName": "邀请人" } },
             { "type": 8, "seq": "7", "group": { "groupCode": "555" } },
         ]});
         let out = normalize_system_msg(&raw);
+        assert_eq!(out["invited_requests"][0]["invitor_nick"], "邀请人");
         assert_eq!(out["join_requests"][0]["flag"], "1700000000123|7|555");
         assert_eq!(out["join_requests"][1]["checked"], true);
         assert_eq!(out["join_requests"].as_array().map(Vec::len), Some(2));

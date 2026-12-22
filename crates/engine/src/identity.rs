@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use bridge::{BridgeHandle, RpcCall};
@@ -36,6 +37,42 @@ pub async fn resolve_uid_to_uin(
     let uin = extract_mapped_u64(&reply, uid)?;
     let _ = store.identities().put(&[(uid.to_string(), uin)]);
     Some(uin)
+}
+
+/// Resolves many uids at once: cached pairs first, then one batched host lookup for the rest.
+pub async fn resolve_uids_to_uins(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    uids: &[String],
+) -> HashMap<String, u64> {
+    let mut found = HashMap::new();
+    let mut missing = BTreeSet::new();
+    for uid in uids.iter().filter(|uid| !uid.is_empty()) {
+        match store.identities().lookup_uin(uid) {
+            Ok(Some(uin)) => {
+                found.insert(uid.clone(), uin);
+            }
+            _ => {
+                missing.insert(uid.clone());
+            }
+        }
+    }
+    if missing.is_empty() {
+        return found;
+    }
+    let call = RpcCall::UidToUin {
+        uids: missing.iter().cloned().collect(),
+    };
+    let Ok(reply) = bridge.call(call, IDENTITY_RPC_TIMEOUT).await else {
+        return found;
+    };
+    let pairs: Vec<(String, u64)> = missing
+        .into_iter()
+        .filter_map(|uid| extract_mapped_u64(&reply, &uid).map(|uin| (uid, uin)))
+        .collect();
+    let _ = store.identities().put(&pairs);
+    found.extend(pairs);
+    found
 }
 
 /// Falls back to the group's member list, caching every pair; pulls are throttled per group.

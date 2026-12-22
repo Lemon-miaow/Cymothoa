@@ -93,11 +93,11 @@
 | `get_group_member_list` / `get_group_member_info` | 官方 N-API 支持 | 成员含 go-cqhttp 全字段（`join_time` / `last_sent_time` / `level` / `title` / `title_expire_time` / `shut_up_timestamp`）；`no_cache` 透传宿主 `getAllMemberList` forceFetch，每群 60 秒内最多强刷一次，冷却期内返回宿主缓存；宿主返回非零 `errCode` 时报错；`get_group_member_info` 缓存未命中时强制刷新重试一次（同样受上述冷却限制），并合并陌生人资料的 `sex` / `age` / `area`；成员记录本身无性别/年龄/地区 |
 | `set_group_ban` / `set_group_kick` / `set_group_card` / `set_group_name` | 已实机验证 | 基础群管 |
 | `set_group_add_request` | 官方 N-API 支持 | 两端调 `group.operateSysNotify(doubt, {operateType, targetMsg: {seq, type, groupCode, postscript}})`，`doubt` 取自 `flag` 末尾的 `\|1`，拒绝理由放 `postscript`（桌面为空时填一个空格）；缺通知类型与群号的旧 `flag` 直接报错 |
-| `get_group_info` / `get_group_info_ex` | 已实机验证 | 合并 `getGroupDetailInfo` 与群列表摘要并规范化输出 |
+| `get_group_info` / `get_group_info_ex` | 已实机验证 | 合并 `getGroupDetailInfo` 与群列表摘要并规范化输出；两者都取不到时返回 `retcode = 1404` |
 | `set_group_whole_ban` / `set_group_admin` / `set_group_leave` / `set_group_remark` | 官方 N-API 支持 | 扩展群权限与备注管理 |
 | `get_group_at_all_remain` / `get_group_shut_list` | 已实机验证 | 全员余量与禁言列表 |
-| `get_group_system_msg` | 官方 N-API 支持 | `getSingleScreenNotifies` 单屏 20 条，等待 `onGroupSingleScreenNotifies` / `V2` 推送；8 秒内没有推送或宿主非零 `result` 时返回 `retcode = 1500`，没有待处理通知时宿主是否推送尚未实机确认；`flag` 格式同群请求事件 |
-| `get_essence_msg_list` | 官方 N-API 支持 | 两端都走 `group.fetchGroupEssenceList(req, pskey)`，pskey 经 `helper.getPskey` 换取；每页 50 条，按页取到 `isEnd` 或没有新条目为止（最多 20 页）；输出 NapCat 字段（`msg_seq`、`msg_random`、`sender_*`、`operator_*`、`content`，`content` 只含文本、表情、图片三类）；宿主能经 `getMsgsBySeqAndCount` 找回原消息时 `message_id` 为本地 id（原消息顺带入库），找不到或回查总耗时超过 20 秒时为 0。桌面回包结构与 `pageStart` 语义按开源实现推断 |
+| `get_group_system_msg` | 官方 N-API 支持 | `getSingleScreenNotifies` 单屏 20 条，等待 `onGroupSingleScreenNotifies` / `V2` 推送；8 秒内没有推送或宿主非零 `result` 时返回 `retcode = 1500`，没有待处理通知时宿主是否推送尚未实机确认；`flag` 格式同群请求事件；条目带 `invitor_nick`，`requester_uid` / `invitor_uid` 能换到 QQ 号时附 `requester_uin` / `invitor_uin`（先查缓存，其余一次批量换取）；只拉普通通知列表，宿主折叠的可疑申请不在结果里 |
+| `get_essence_msg_list` | 官方 N-API 支持 | 两端都走 `group.fetchGroupEssenceList(req, pskey)`，pskey 经 `helper.getPskey` 换取；每页 50 条，按页取到 `isEnd` 或没有新条目为止（最多 20 页，首页之后 25 秒内才继续翻页）；输出 NapCat 字段（`msg_seq`、`msg_random`、`sender_*`、`operator_*`、`content`，`content` 只含文本、表情、图片三类）；宿主能经 `getMsgsBySeqAndCount` 找回原消息时 `message_id` 为本地 id（原消息顺带入库），找不到或整个请求已超过 25 秒时为 0。桌面回包结构与 `pageStart` 语义按开源实现推断 |
 | `set_essence_msg` / `delete_essence_msg` | 官方 N-API 支持 | 先经 `msg.getMsgsByMsgId` 取原消息的 `msgSeq` / `msgRandom`，再调 `group.addGroupEssence` / `removeGroupEssence`；宿主找不到原消息时返回 `retcode = 1404`，宿主拒绝时返回其 `wording` |
 | `_get_group_notice` | 官方 N-API 支持 | 自动换取群服务 `p_skey` 并等待 `onGetGroupBulletinListResult`（拉取已实测）；桌面宿主没给 `p_skey` 或 8 秒内没有推送时返回 `retcode = 1500` |
 | `_send_group_notice` / `_del_group_notice` | 官方 N-API 支持 | 群公告发布（配图经 `stage_single_file` 校验）与删除；`pinned`（默认否）与 `confirm_required`（默认是）接受布尔、0/1 与字符串，透传给 `publishGroupBulletin`；手表版见 4.6 |
@@ -108,10 +108,10 @@
 | :--- | :--- | :--- |
 | `get_login_info` / `get_status` / `get_version_info` / `can_send_image` / `can_send_record` | 已实机验证 | 基础元信息 |
 | `get_friend_list` / `get_friends_with_category` | 已实机验证 | 好友列表与分组规范化输出 |
-| `get_stranger_info` | 官方 N-API 支持 | 陌生人无 uid 时按 uin 走 `getUserDetailInfoByUin`；`level` 按 crown*64+sun*16+moon*4+star 计算；附 `remark` / `long_nick` / `reg_time` / `area`；宿主无年龄时按出生年估算（忽略月日）；`login_days` 无宿主来源，固定为 0 |
+| `get_stranger_info` | 官方 N-API 支持 | 陌生人无 uid 时按 uin 走 `getUserDetailInfoByUin`；`level` 按 crown*64+sun*16+moon*4+star 计算；附 `remark` / `long_nick` / `reg_time` / `area`；宿主无年龄时按出生年估算（忽略月日）；`login_days` 无宿主来源，固定为 0；宿主既无资料卡也无详情时返回 `retcode = 1404` |
 | `set_friend_add_request` / `send_like` / `delete_friend` / `set_friend_remark` | 官方 N-API 支持 | 好友申请审批、点赞与维护；`set_friend_add_request` 的 `remark` 在同意后调 `setBuddyRemark` 生效，备注失败时报错并注明申请已同意；`delete_friend` 接受 `friend_id` 别名，`temp_block`（拉黑）与 `temp_both_del`（双向删除）透传给 `delBuddy`，缺省均为否（同 NapCat，此前固定双向删除） |
 | `set_self_longnick` | 官方 N-API 支持 | 两端调原生 `profile.setLongNick`，读 `longNick`，别名 `long_nick`；宿主拒绝时返回其错误信息，签名长度上限与敏感词拒绝码尚未实机确认 |
-| `get_cookies` / `get_credentials` | 官方 N-API 支持 | cookie 为 `uin=o<QQ>; skey=…; p_uin=o<QQ>; p_skey=…`，`bkn` / `csrf_token` 由 skey 按 DJB 计算。桌面 pskey 来自 `tip_off.getPskey`，skey 由 `ticket.forceFetchClientKey` 取 clientkey 后在宿主进程内请求 `ssl.ptlogin2.qq.com/jump` 换取（只跟随 https `*.qq.com` 跳转）；任一票据缺失或为空时返回错误。clientkey 字段名按开源实现推断，宿主能否连通 ptlogin 尚未实机验证 |
+| `get_cookies` / `get_credentials` | 官方 N-API 支持 | cookie 为 `uin=o<QQ>; skey=…; p_uin=o<QQ>; p_skey=…`，`bkn` / `csrf_token` 由 skey 按 DJB 计算。桌面 pskey 来自 `tip_off.getPskey`，skey 由 `ticket.forceFetchClientKey` 取 clientkey 后在宿主进程内请求 `ssl.ptlogin2.qq.com/jump` 换取（只跟随 https `*.qq.com` 跳转，整条跳转链 12 秒内完成）；skey 缓存 10 分钟，登录、掉线或被踢时清空；任一票据缺失或为空时返回错误。clientkey 字段名按开源实现推断，宿主能否连通 ptlogin 尚未实机验证 |
 | `get_csrf_token` | 官方 N-API 支持 | 由 skey 计算，与 `domain` 无关；skey 取不到时返回错误 |
 | `get_online_clients` | 官方 N-API 支持 | 桌面调 `msg.getOnLineDev` 后等待 `onLineDev` 推送，8 秒内没有推送返回 `retcode = 1500`；宿主是否每次调用都推送尚未实机确认 |
 | `set_restart` | 已实机验证 | `engine` 优雅重启（宿主 PID 不变） |

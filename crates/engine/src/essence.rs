@@ -6,7 +6,7 @@ use std::time::Duration;
 use bridge::{BridgeHandle, RpcCall};
 use control::{ControlData, ControlReply, ConversationId, ErrorCode};
 use serde_json::{Value, json};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 
 use crate::ext_commands::{bridge_err, call_svc, err, persist_history_item, svc_ack};
 use crate::ext_normalize::{essence_key, essence_page, msg_random, normalize_essence_item};
@@ -17,8 +17,8 @@ const PSKEY_DOMAIN: &str = "qun.qq.com";
 const PAGE_LIMIT: u64 = 50;
 const MAX_PAGES: u64 = 20;
 const SEQ_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
-// Caps per-item message lookups so a long list still answers before the 45 s control timeout.
-const LOOKUP_BUDGET: Duration = Duration::from_secs(20);
+// No host request starts after this, so one 15 s call still answers inside the 45 s control timeout.
+const LIST_BUDGET: Duration = Duration::from_secs(25);
 
 type EssenceKey = (Option<u64>, Option<u64>);
 
@@ -77,15 +77,24 @@ pub async fn execute_essence_list(
     bridge: &BridgeHandle,
     group_id: u64,
 ) -> ControlReply {
-    let items = match fetch_essence_items(bridge, group_id).await {
+    essence_list_until(store, bridge, group_id, Instant::now() + LIST_BUDGET).await
+}
+
+async fn essence_list_until(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    group_id: u64,
+    deadline: Instant,
+) -> ControlReply {
+    let items = match fetch_essence_items(bridge, group_id, deadline).await {
         Ok(items) => items,
         Err(reply) => return reply,
     };
-    let deadline = Instant::now() + LOOKUP_BUDGET;
     let mut out = Vec::with_capacity(items.len());
     for item in &items {
         let message_id = if Instant::now() < deadline {
-            essence_message_id(store, bridge, group_id, item).await
+            let lookup = essence_message_id(store, bridge, group_id, item);
+            timeout_at(deadline, lookup).await.unwrap_or(0)
         } else {
             0
         };
@@ -96,14 +105,19 @@ pub async fn execute_essence_list(
     })
 }
 
+/// Always fetches the first page; later pages only start before `deadline`.
 async fn fetch_essence_items(
     bridge: &BridgeHandle,
     group_id: u64,
+    deadline: Instant,
 ) -> Result<Vec<Value>, ControlReply> {
     let pskey = qun_pskey(bridge).await?;
     let mut seen = HashSet::new();
     let mut items = Vec::new();
     for page in 0..MAX_PAGES {
+        if page > 0 && Instant::now() >= deadline {
+            break;
+        }
         let raw = fetch_essence_page(bridge, group_id, &pskey, page).await?;
         let (list, is_end) = essence_page(&raw);
         let fresh = append_unseen(&mut items, &mut seen, list);
@@ -460,6 +474,22 @@ mod tests {
                 .iter()
                 .all(|args| args[1] == "pk" && args[0]["pageLimit"] == 50)
         );
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn essence_list_stops_paging_and_lookups_past_deadline() {
+        let (store, db) = temp_store("list_deadline");
+        let (bridge, log, tasks) = scripted_bridge("essence_list_deadline", list_host).await;
+        let reply = essence_list_until(&store, &bridge, 555, Instant::now()).await;
+        let ControlReply::Ok(ControlData::Json { value }) = reply else {
+            panic!("essence list failed: {reply:?}");
+        };
+        assert_eq!(value.as_array().map(Vec::len), Some(1));
+        assert_eq!(value[0]["message_id"].as_i64(), Some(0));
+        assert_eq!(called(&log, "fetchGroupEssenceList").len(), 1);
+        assert!(called(&log, "getMsgsBySeqAndCount").is_empty());
         tasks.iter().for_each(tokio::task::JoinHandle::abort);
         let _ = std::fs::remove_file(&db);
     }

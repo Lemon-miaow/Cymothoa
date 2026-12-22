@@ -10,13 +10,13 @@ use serde_json::{Value, json};
 
 use crate::decode::{decode_raw_message, is_chat_record};
 use crate::ext_normalize::{
-    civil_year, group_file_items, next_file_page, normalize_at_all_remain,
+    attach_system_msg_uins, civil_year, group_file_items, next_file_page, normalize_at_all_remain,
     normalize_friends_with_category, normalize_fs_info, normalize_group_bulletins,
     normalize_group_files, normalize_group_info, normalize_online_clients, normalize_shut_list,
-    normalize_stranger_info, normalize_system_msg,
+    normalize_stranger_info, normalize_system_msg, system_msg_uids,
 };
 use crate::host_result::{bridge_error_code, host_rejection};
-use crate::identity::{resolve_uid_to_uin, resolve_uin_to_uid};
+use crate::identity::{resolve_uid_to_uin, resolve_uids_to_uins, resolve_uin_to_uid};
 use crate::media::{relay_staged_file, stage_single_file};
 use crate::refs::resolve_segment_refs;
 use crate::store::EngineStore;
@@ -255,6 +255,7 @@ pub async fn execute_account_action(
     store: &EngineStore,
     bridge: &BridgeHandle,
     media_cfg: &MediaConfig,
+    skeys: &SkeyCache,
     action: AccountAction,
 ) -> ControlReply {
     match action {
@@ -278,13 +279,14 @@ pub async fn execute_account_action(
             })
             .await
         }
-        other => execute_self_account_action(bridge, media_cfg, other).await,
+        other => execute_self_account_action(bridge, media_cfg, skeys, other).await,
     }
 }
 
 async fn execute_self_account_action(
     bridge: &BridgeHandle,
     media_cfg: &MediaConfig,
+    skeys: &SkeyCache,
     action: AccountAction,
 ) -> ControlReply {
     match action {
@@ -304,8 +306,8 @@ async fn execute_self_account_action(
         AccountAction::SetSelfAvatar { path_or_url } => {
             execute_set_avatar(bridge, media_cfg, &path_or_url).await
         }
-        AccountAction::GetCookies { domain } => execute_cookies(bridge, &domain).await,
-        AccountAction::GetCsrfToken { .. } => execute_csrf_token(bridge).await,
+        AccountAction::GetCookies { domain } => execute_cookies(bridge, skeys, &domain).await,
+        AccountAction::GetCsrfToken { .. } => execute_csrf_token(bridge, skeys).await,
         AccountAction::GetOnlineClients => {
             svc_map(bridge, "msg", "getOnLineDev", vec![], |v| {
                 normalize_online_clients(&v)
@@ -330,24 +332,49 @@ async fn execute_stranger_info(
         .unwrap_or_default();
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now_year = civil_year(now.map_or(0, |d| d.as_secs()));
-    let reply = svc_map(
-        bridge,
-        "helper",
-        "getUserDetail",
-        vec![json!(uid), json!(user_id.to_string())],
-        |v| normalize_stranger_info(user_id, &uid, &v, now_year),
-    )
-    .await;
-    match reply {
-        ControlReply::Err {
+    let args = vec![json!(uid), json!(user_id.to_string())];
+    let raw = match svc_value(bridge, "helper", "getUserDetail", args).await {
+        Ok(raw) => raw,
+        Err(ControlReply::Err {
             code: ErrorCode::BridgeFailed,
             message,
-        } if uid.is_empty() => err(
+        }) if uid.is_empty() => {
+            return err(
+                ErrorCode::NotFound,
+                format!("user {user_id} not found: {message}"),
+            );
+        }
+        Err(failure) => return failure,
+    };
+    if !has_object(&raw, &["core", "detail"]) {
+        return err(
             ErrorCode::NotFound,
-            format!("user {user_id} not found: {message}"),
-        ),
-        other => other,
+            format!("user {user_id} profile not available from the host"),
+        );
     }
+    ControlReply::Ok(ControlData::Json {
+        value: normalize_stranger_info(user_id, &uid, &raw, now_year),
+    })
+}
+
+/// True when the host reply carries at least one of `keys` as a JSON object.
+fn has_object(raw: &Value, keys: &[&str]) -> bool {
+    keys.iter()
+        .any(|k| raw.get(k).is_some_and(Value::is_object))
+}
+
+async fn execute_group_info(bridge: &BridgeHandle, group_id: u64) -> ControlReply {
+    let args = vec![json!(group_id.to_string())];
+    let raw = match svc_value(bridge, "helper", "getGroupDetail", args).await {
+        Ok(raw) => raw,
+        Err(failure) => return failure,
+    };
+    if !has_object(&raw, &["summary", "detail"]) {
+        return err(ErrorCode::NotFound, format!("group {group_id} not found"));
+    }
+    ControlReply::Ok(ControlData::Json {
+        value: normalize_group_info(group_id, &raw),
+    })
 }
 
 async fn execute_send_like(
@@ -445,16 +472,7 @@ pub async fn execute_group_ext(
     action: GroupExtAction,
 ) -> ControlReply {
     match action {
-        GroupExtAction::GetGroupInfo { group_id } => {
-            svc_map(
-                bridge,
-                "helper",
-                "getGroupDetail",
-                vec![json!(group_id.to_string())],
-                |v| normalize_group_info(group_id, &v),
-            )
-            .await
-        }
+        GroupExtAction::GetGroupInfo { group_id } => execute_group_info(bridge, group_id).await,
         GroupExtAction::SetWholeBan { group_id, enable } => {
             svc_ack(
                 bridge,
@@ -544,14 +562,20 @@ async fn execute_group_ext_queries(
             )
             .await
         }
-        GroupExtAction::GetSystemMsg => {
-            svc_map(bridge, "helper", "getSystemMsg", vec![], |v| {
-                normalize_system_msg(&v)
-            })
-            .await
-        }
+        GroupExtAction::GetSystemMsg => execute_system_msg(store, bridge).await,
         other => execute_group_essence_and_notice(store, bridge, media_cfg, other).await,
     }
+}
+
+async fn execute_system_msg(store: &EngineStore, bridge: &BridgeHandle) -> ControlReply {
+    let raw = match svc_value(bridge, "helper", "getSystemMsg", vec![]).await {
+        Ok(raw) => raw,
+        Err(failure) => return failure,
+    };
+    let mut value = normalize_system_msg(&raw);
+    let uins = resolve_uids_to_uins(store, bridge, &system_msg_uids(&value)).await;
+    attach_system_msg_uins(&mut value, &uins);
+    ControlReply::Ok(ControlData::Json { value })
 }
 
 async fn execute_group_essence_and_notice(
@@ -909,12 +933,12 @@ async fn execute_forward_single(
     .await
 }
 
-async fn execute_cookies(bridge: &BridgeHandle, domain: &str) -> ControlReply {
+async fn execute_cookies(bridge: &BridgeHandle, skeys: &SkeyCache, domain: &str) -> ControlReply {
     let target = match domain.trim() {
         "" => DEFAULT_COOKIE_DOMAIN,
         trimmed => trimmed,
     };
-    let (uin, skey) = match fetch_skey(bridge).await {
+    let (uin, skey) = match skeys.get_or_fetch(bridge).await {
         Ok(pair) => pair,
         Err(reply) => return reply,
     };
@@ -928,12 +952,69 @@ async fn execute_cookies(bridge: &BridgeHandle, domain: &str) -> ControlReply {
     })
 }
 
-async fn execute_csrf_token(bridge: &BridgeHandle) -> ControlReply {
-    match fetch_skey(bridge).await {
+async fn execute_csrf_token(bridge: &BridgeHandle, skeys: &SkeyCache) -> ControlReply {
+    match skeys.get_or_fetch(bridge).await {
         Ok((_, skey)) => ControlReply::Ok(ControlData::Json {
             value: json!({ "token": compute_bkn(&skey) }),
         }),
         Err(reply) => reply,
+    }
+}
+
+const SKEY_TTL: Duration = Duration::from_secs(600);
+
+/// Single-flight skey cache that every login change invalidates.
+#[derive(Default)]
+pub struct SkeyCache {
+    slot: std::sync::Mutex<SkeySlot>,
+    fetch_gate: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+struct SkeySlot {
+    epoch: u64,
+    value: Option<(String, String, Instant)>,
+}
+
+impl SkeyCache {
+    pub fn clear(&self) {
+        if let Ok(mut slot) = self.slot.lock() {
+            slot.epoch += 1;
+            slot.value = None;
+        }
+    }
+
+    async fn get_or_fetch(&self, bridge: &BridgeHandle) -> Result<(String, String), ControlReply> {
+        let _gate = self.fetch_gate.lock().await;
+        let (epoch, hit) = self.cached();
+        if let Some(pair) = hit {
+            return Ok(pair);
+        }
+        let pair = fetch_skey(bridge).await?;
+        self.store(epoch, &pair);
+        Ok(pair)
+    }
+
+    fn cached(&self) -> (Option<u64>, Option<(String, String)>) {
+        let Ok(slot) = self.slot.lock() else {
+            return (None, None);
+        };
+        let hit = slot
+            .value
+            .as_ref()
+            .filter(|(_, _, at)| at.elapsed() < SKEY_TTL)
+            .map(|(uin, skey, _)| (uin.clone(), skey.clone()));
+        (Some(slot.epoch), hit)
+    }
+
+    /// Drops a reply that raced with a login change so it cannot outlive the old account.
+    fn store(&self, epoch: Option<u64>, (uin, skey): &(String, String)) {
+        let Ok(mut slot) = self.slot.lock() else {
+            return;
+        };
+        if epoch == Some(slot.epoch) {
+            slot.value = Some((uin.clone(), skey.clone(), Instant::now()));
+        }
     }
 }
 
@@ -1085,7 +1166,8 @@ mod tests {
 
     use super::*;
     use crate::media::tests::{
-        RemoteFiles, ReplyScript, remote_bridge, reply_bridge, scripted_bridge, split_dirs,
+        RemoteFiles, ReplyScript, remote_bridge, reply_bridge, rpc_bridge, scripted_bridge,
+        split_dirs,
     };
     use crate::store::NewMessage;
 
@@ -1161,8 +1243,9 @@ mod tests {
             temp_block: true,
             temp_both_del: false,
         };
+        let skeys = SkeyCache::default();
         for action in [long_nick, delete] {
-            let reply = execute_account_action(&store, &bridge, &cfg, action).await;
+            let reply = execute_account_action(&store, &bridge, &cfg, &skeys, action).await;
             assert!(
                 matches!(reply, ControlReply::Ok(ControlData::Ack)),
                 "{reply:?}"
@@ -1208,7 +1291,8 @@ mod tests {
         let long_nick = AccountAction::SetLongNick {
             long_nick: "x".into(),
         };
-        let reply = execute_account_action(&store, &bridge, &cfg, long_nick).await;
+        let skeys = SkeyCache::default();
+        let reply = execute_account_action(&store, &bridge, &cfg, &skeys, long_nick).await;
         assert_eq!(failure_code(&reply), Some(ErrorCode::HostRejected));
         let list = FileAction::GetFiles {
             group_id: 1,
@@ -1394,15 +1478,142 @@ mod tests {
     #[tokio::test]
     async fn cookies_join_skey_and_pskey_and_sign_with_skey() {
         let (bridge, tasks) = reply_bridge("ext_cookies", ticket_host).await;
-        let cookies = json_of(execute_cookies(&bridge, " ").await);
+        let skeys = SkeyCache::default();
+        let cookies = json_of(execute_cookies(&bridge, &skeys, " ").await);
         assert_eq!(
             cookies["cookies"],
             "uin=o10001; skey=@123456789; p_uin=o10001; p_skey=pk"
         );
         assert_eq!(cookies["bkn"], 2_080_594_018);
-        let csrf = json_of(execute_csrf_token(&bridge).await);
+        let csrf = json_of(execute_csrf_token(&bridge, &skeys).await);
         assert_eq!(csrf["token"], 2_080_594_018);
         tasks.iter().for_each(JoinHandle::abort);
+    }
+
+    fn skey_host(fn_name: &str, _args: &[Value]) -> Value {
+        match fn_name {
+            "getSkey" => json!({ "uin": "10001", "skey": "@123456789" }),
+            _ => json!({ "result": 0 }),
+        }
+    }
+
+    #[tokio::test]
+    async fn csrf_token_reuses_cached_skey_until_cleared() {
+        let (bridge, log, tasks) = scripted_bridge("ext_skey_cache", skey_host).await;
+        let skeys = SkeyCache::default();
+        let skey_calls = || {
+            logged(&log)
+                .iter()
+                .filter(|(name, _)| name == "getSkey")
+                .count()
+        };
+        for _ in 0..2 {
+            let csrf = json_of(execute_csrf_token(&bridge, &skeys).await);
+            assert_eq!(csrf["token"], 2_080_594_018);
+        }
+        assert_eq!(skey_calls(), 1);
+        skeys.clear();
+        json_of(execute_csrf_token(&bridge, &skeys).await);
+        assert_eq!(skey_calls(), 2);
+        let (epoch, _) = skeys.cached();
+        skeys.clear();
+        skeys.store(epoch, &("1".into(), "@stale".into()));
+        assert_eq!(skeys.cached().1, None);
+        tasks.iter().for_each(JoinHandle::abort);
+    }
+
+    fn profile_host(fn_name: &str, args: &[Value]) -> Value {
+        match (fn_name, args.first().and_then(Value::as_str)) {
+            ("getUserDetail", Some("u_known")) => {
+                json!({ "core": null, "detail": { "nick": "n" } })
+            }
+            ("getUserDetail", _) => json!({ "core": null, "detail": null }),
+            ("getGroupDetail", Some("1")) => json!({ "detail": { "groupName": "g" } }),
+            ("getGroupDetail", _) => json!({ "summary": null, "detail": null }),
+            _ => json!({ "result": 0 }),
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_profile_or_group_detail_is_not_found() {
+        let (base, cfg) = split_dirs("ext_not_found");
+        let store = EngineStore::open(&base.join("engine.redb")).expect("open");
+        let pairs = [("u_known".into(), 5), ("u_gone".into(), 6)];
+        store.identities().put(&pairs).expect("put");
+        let (bridge, _log, tasks) = scripted_bridge("ext_not_found", profile_host).await;
+        let skeys = SkeyCache::default();
+        let stranger = |user_id| AccountAction::GetStrangerInfo { user_id };
+        let known = execute_account_action(&store, &bridge, &cfg, &skeys, stranger(5)).await;
+        assert_eq!(json_of(known)["nickname"], "n");
+        let gone = execute_account_action(&store, &bridge, &cfg, &skeys, stranger(6)).await;
+        assert_eq!(failure_code(&gone), Some(ErrorCode::NotFound), "{gone:?}");
+        let group = |group_id| GroupExtAction::GetGroupInfo { group_id };
+        let found = execute_group_ext(&store, &bridge, &cfg, group(1)).await;
+        assert_eq!(json_of(found)["group_name"], "g");
+        let missing = execute_group_ext(&store, &bridge, &cfg, group(2)).await;
+        assert_eq!(
+            failure_code(&missing),
+            Some(ErrorCode::NotFound),
+            "{missing:?}"
+        );
+        tasks.iter().for_each(JoinHandle::abort);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn system_msg_host(call: &RpcCall) -> Value {
+        match call {
+            RpcCall::ServiceCall { fn_name, .. } if fn_name == "getSystemMsg" => {
+                json!({ "notifies": [
+                    { "type": 7, "seq": "1", "status": 1, "group": { "groupCode": "555" },
+                      "user1": { "uid": "u_req", "nickName": "申请人" } },
+                    { "type": 1, "seq": "2", "status": 1, "group": { "groupCode": "556" },
+                      "user1": { "uid": "u_cached" }, "user2": { "uid": "u_inv" } },
+                    { "type": 5, "seq": "3", "status": 1, "group": { "groupCode": "557" },
+                      "user1": { "uid": "u_ghost" } },
+                ] })
+            }
+            RpcCall::UidToUin { .. } => json!({ "u_req": "10001", "u_inv": 20002 }),
+            _ => json!({}),
+        }
+    }
+
+    #[tokio::test]
+    async fn system_msg_resolves_requester_and_invitor_uins() {
+        let (base, cfg) = split_dirs("ext_sysmsg");
+        let store = EngineStore::open(&base.join("engine.redb")).expect("open");
+        store
+            .identities()
+            .put(&[("u_cached".into(), 30003)])
+            .expect("put");
+        let (bridge, log, tasks) = rpc_bridge("ext_sysmsg", system_msg_host).await;
+        let reply = execute_group_ext(&store, &bridge, &cfg, GroupExtAction::GetSystemMsg).await;
+        let value = json_of(reply);
+        let join = &value["join_requests"];
+        assert_eq!(join[0]["requester_uin"], 10001);
+        assert!(join[1].get("requester_uin").is_none());
+        let invited = &value["invited_requests"][0];
+        assert_eq!(
+            (
+                invited["requester_uin"].as_u64(),
+                invited["invitor_uin"].as_u64()
+            ),
+            (Some(30003), Some(20002))
+        );
+        let lookups: Vec<Vec<String>> = log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter_map(|call| match call {
+                RpcCall::UidToUin { uids } => Some(uids.clone()),
+                _ => None,
+            })
+            .collect();
+        let expected = ["u_ghost", "u_inv", "u_req"].map(String::from).to_vec();
+        assert_eq!(lookups, vec![expected]);
+        let cached = store.identities().lookup_uin("u_req").expect("lookup");
+        assert_eq!(cached, Some(10001));
+        tasks.iter().for_each(JoinHandle::abort);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
@@ -1427,13 +1638,14 @@ mod tests {
         ];
         for (label, host, cookies_code, csrf_code) in cases {
             let (bridge, tasks) = reply_bridge(label, host).await;
-            let cookies = execute_cookies(&bridge, "qun.qq.com").await;
+            let skeys = SkeyCache::default();
+            let cookies = execute_cookies(&bridge, &skeys, "qun.qq.com").await;
             assert_eq!(
                 failure_code(&cookies),
                 Some(cookies_code),
                 "{label}: {cookies:?}"
             );
-            let csrf = execute_csrf_token(&bridge).await;
+            let csrf = execute_csrf_token(&bridge, &skeys).await;
             assert_eq!(failure_code(&csrf), csrf_code, "{label}: {csrf:?}");
             tasks.iter().for_each(JoinHandle::abort);
         }
