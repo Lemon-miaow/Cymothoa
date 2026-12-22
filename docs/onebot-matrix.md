@@ -26,7 +26,7 @@
 | `text` | 是 | 是 | 已实机验证 | 原生文本段与 CQ 编解码 |
 | `at` (`qq` / `all`) | 是 | 是 | 已实机验证 | 群成员 UIN 与全体成员 |
 | `reply` | 是 | 是 | 官方 N-API 支持 | 自动映射 `onebot_id` 与原生 `msgSeq`（基础映射已实测）；入站 `replayMsgId` 为 0 时改用 `sourceMsgIdInRecords`，库里查不到原消息且带 `replayMsgSeq` 时，群聊经 `msg.getSingleMsg` 按 seq 回查（回包 `msgSeq` 必须一致，命中的原消息顺带入库，不上报事件），私聊不做 seq 回查；回退路径尚未实机验证 |
-| `image` (`summary` / `sub_type`) | 是 | 是 | 已实机验证 | 支持本地文件、`http(s)://`、`base64://` 与 `/media` 代理 |
+| `image` (`summary` / `sub_type`) | 是 | 是 | 已实机验证 | 支持本地文件、`http(s)://`、`base64://` 与 `/media` 代理；入站 `file` 只在文件名为宿主 `<md5>.<扩展名>` 时保留原名，其余图片、语音、视频、文件一律为 `<native_msg_id>:<element_id>`（数组格式与 `raw_message` 一致），文件原名放 `name` |
 | `face` | 是 | 是 | 已实机验证 | 系统表情 `id` 双向映射（含 CQ 码） |
 | `mface` | 是 | 是 | 官方 N-API 支持 | 商城表情 `emoji_id` / `emoji_package_id` / `key` / `summary` |
 | `record` | 是 | 是 | 已实机验证 | 内置 SILK 编解码（进程外运行），按 SILK 帧数计算时长；MP3 / WAV / OGG 等需 `ffmpeg` |
@@ -74,8 +74,8 @@
 
 | 动作 | 状态 | 说明 |
 | :--- | :--- | :--- |
-| `get_image` | 已实机验证 | 支持按真实 `file_name` / `md5` / `native_msg_id:element_id` 查询并返回 `/media` URL |
-| `get_file` | 已实机验证 | 按 `file` / `file_id` 查询，返回本地缓存路径、鉴权 `/media` URL 与元数据 |
+| `get_image` | 已实机验证 | 支持按消息段 `file`（`<md5>.<扩展名>` 或 `native_msg_id:element_id`）/ `md5` 查询并返回 `/media` URL；发送者自定的文件名不作查询键 |
+| `get_file` | 已实机验证 | 按消息段 `file` / `file_id` / `md5` 查询，返回本地缓存路径、鉴权 `/media` URL 与元数据 |
 | `get_record` | 官方 N-API 支持 | 同 `get_file`（基础查询已实测）；`out_format` 输出 SILK 以外格式需 `ffmpeg`，转码后 `file`、`file_size`、`file_name`（换扩展名）指向转码文件且不带 `url`（`/media` 只提供原始 SILK）；转码路径尚未实机验证 |
 | `upload_private_file` / `upload_group_file` | 已实机验证 | 按文件大小放宽发送确认等待，返回 `file_id`；`folder` / `folder_id` 指定群目录 |
 | `get_group_file_system_info` | 官方 N-API 支持 | 走 `getRichMediaService()` 容量与文件计数（基础查询已实测）；两端宿主都没有文件数上限字段，`limit_count` 省略不填；桌面 `batchGetGroupFileCount` 失败时返回错误，不再记为 0 |

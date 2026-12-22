@@ -141,6 +141,24 @@ pub enum MessageSegment {
     },
 }
 
+impl MessageSegment {
+    /// The image's file name when it is the host's `<md5>.<ext>` form, the only sender name safe to use as a key.
+    pub fn md5_image_name(&self) -> Option<&str> {
+        let Self::Image {
+            file_name,
+            md5: Some(md5),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let (stem, ext) = file_name.rsplit_once('.')?;
+        let hex_md5 = md5.len() == 32 && md5.bytes().all(|b| b.is_ascii_hexdigit());
+        let plain_ext = !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+        (hex_md5 && plain_ext && stem.eq_ignore_ascii_case(md5)).then_some(file_name.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "seg", rename_all = "snake_case")]
 pub enum OutSegment {
@@ -389,4 +407,44 @@ pub struct EngineStatusView {
     pub pending_outbox: usize,
     pub unacked_alerts: usize,
     pub dropped_unresolved: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MessageSegment;
+
+    fn image(file_name: &str, md5: Option<&str>) -> MessageSegment {
+        MessageSegment::Image {
+            element_id: "e1".into(),
+            file_name: file_name.into(),
+            path: None,
+            md5: md5.map(str::to_owned),
+            size: 0,
+            is_gif: false,
+            summary: None,
+            sub_type: None,
+        }
+    }
+
+    #[test]
+    fn only_host_md5_image_names_are_stable_keys() {
+        let md5 = "0123456789abcdef0123456789ABCDEF";
+        let named = |name: &str| image(name, Some(md5)).md5_image_name().map(str::to_owned);
+        assert_eq!(
+            named(&format!("{md5}.jpg")).as_deref(),
+            Some(&*format!("{md5}.jpg"))
+        );
+        let lower = format!("{}.png", md5.to_ascii_lowercase());
+        assert_eq!(named(&lower), Some(lower.clone()));
+        for bad in [
+            "plain.jpg",
+            &format!("{md5}.j/g"),
+            &format!("../{md5}.jpg"),
+            md5,
+        ] {
+            assert_eq!(named(bad), None, "{bad}");
+        }
+        assert_eq!(image("abc.jpg", Some("abc")).md5_image_name(), None);
+        assert_eq!(image(&format!("{md5}.jpg"), None).md5_image_name(), None);
+    }
 }

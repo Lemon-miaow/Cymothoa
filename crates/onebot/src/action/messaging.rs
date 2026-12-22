@@ -269,7 +269,7 @@ fn encode_history_message(m: &MessageView, media_base: Option<&str>) -> Value {
         "time": m.msg_time_ms / 1000,
         "sender": sender,
         "message": to_onebot_segments(&m.segments, SegmentCtx::of(m, media_base)),
-        "raw_message": render_raw_message(&m.segments, m.onebot_id),
+        "raw_message": render_raw_message(&m.segments, SegmentCtx::of(m, media_base)),
     });
     if let Some(obj) = out.as_object_mut() {
         if let Some(uin) = m.sender_uin {

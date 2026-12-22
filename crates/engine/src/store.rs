@@ -683,34 +683,18 @@ fn index_media_segments_tx(
     Ok(())
 }
 
+/// Sender-chosen file names are never keys, so one sender cannot shadow another's media.
 fn media_lookup_keys(seg: &MessageSegment) -> Option<(&str, [Option<&str>; 3])> {
     let (el_id, keys) = match seg {
         MessageSegment::Image {
-            element_id,
-            file_name,
-            md5,
-            ..
-        } => (element_id, [Some(file_name.as_str()), md5.as_deref(), None]),
+            element_id, md5, ..
+        } => (element_id, [seg.md5_image_name(), md5.as_deref(), None]),
         MessageSegment::File {
             element_id,
-            file_name,
             md5,
             file_id,
             ..
-        } => (
-            element_id,
-            [Some(file_name.as_str()), md5.as_deref(), file_id.as_deref()],
-        ),
-        MessageSegment::Record {
-            element_id,
-            file_name,
-            ..
-        }
-        | MessageSegment::Video {
-            element_id,
-            file_name,
-            ..
-        } => (element_id, [Some(file_name.as_str()), None, None]),
+        } => (element_id, [None, md5.as_deref(), file_id.as_deref()]),
         _ => return None,
     };
     let keys = keys.map(|k| k.filter(|s| !s.is_empty()));
@@ -1096,7 +1080,7 @@ mod tests {
             element_id: "e_img".into(),
             file_name: "node.png".into(),
             path: None,
-            md5: None,
+            md5: Some("node_md5".into()),
             size: 1,
             is_gif: false,
             summary: None,
@@ -1128,7 +1112,7 @@ mod tests {
         assert_eq!(owner_of_node(7001), Some(5001));
         assert_eq!(owner_of_node(7002), Some(5001));
         assert_eq!(
-            messages.lookup_media_by_name("node.png").expect("media"),
+            messages.lookup_media_by_name("node_md5").expect("media"),
             Some((7001, "e_img".to_string()))
         );
         let _ = std::fs::remove_file(&path);
@@ -1174,15 +1158,49 @@ mod tests {
             msg_time_ms: 1_700_000_000_000 + idx as i64,
             segments: vec![MessageSegment::Image {
                 element_id: format!("el_{idx}"),
-                file_name: format!("pic_{idx}.png"),
+                file_name: format!("{idx:032x}.png"),
                 path: None,
-                md5: Some(format!("md5_{idx}")),
+                md5: Some(format!("{idx:032x}")),
                 size: 123,
                 is_gif: false,
                 summary: None,
                 sub_type: None,
             }],
         }
+    }
+
+    #[test]
+    fn sender_named_file_cannot_take_over_image_name() {
+        let path = temp_db("name_takeover");
+        let store = EngineStore::open(&path).expect("open");
+        store.messages().save(&sample_image_msg(1)).expect("save");
+        let image_name = format!("{:032x}.png", 1);
+        let mut forged = sample_image_msg(2);
+        forged.segments = vec![
+            MessageSegment::File {
+                element_id: "el_f".into(),
+                file_name: image_name.clone(),
+                path: None,
+                md5: None,
+                size: 10,
+                file_id: None,
+            },
+            MessageSegment::Image {
+                element_id: "el_p".into(),
+                file_name: "plain.png".into(),
+                path: None,
+                md5: None,
+                size: 1,
+                is_gif: false,
+                summary: None,
+                sub_type: None,
+            },
+        ];
+        store.messages().save(&forged).expect("save forged");
+        let lookup = |key: &str| store.messages().lookup_media_by_name(key).expect("key");
+        assert_eq!(lookup(&image_name), Some((7001, "el_1".into())));
+        assert_eq!(lookup("plain.png"), None);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1300,17 +1318,12 @@ mod tests {
         for idx in 1..=3u64 {
             store.messages().save(&sample_image_msg(idx)).expect("save");
         }
+        let lookup = |key: String| store.messages().lookup_media_by_name(&key).expect("key");
         assert_eq!(
-            store
-                .messages()
-                .lookup_media_by_name("pic_2.png")
-                .expect("name"),
+            lookup(format!("{:032x}.png", 2)),
             Some((7002, "el_2".into()))
         );
-        assert_eq!(
-            store.messages().lookup_media_by_name("md5_3").expect("md5"),
-            Some((7003, "el_3".into()))
-        );
+        assert_eq!(lookup(format!("{:032x}", 3)), Some((7003, "el_3".into())));
         let page1 = store
             .messages()
             .list(None, None, None, MessageOrder::Recent, 2)

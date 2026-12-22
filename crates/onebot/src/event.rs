@@ -16,12 +16,10 @@ pub fn encode_message_event(
     } else {
         "message"
     };
-    let raw_message = render_raw_message(&msg.segments, msg.onebot_id);
+    let ctx = SegmentCtx::of(msg, media_base);
+    let raw_message = render_raw_message(&msg.segments, ctx);
     let message_field = match format {
-        MessageFormat::Array => json!(to_onebot_segments(
-            &msg.segments,
-            SegmentCtx::of(msg, media_base)
-        )),
+        MessageFormat::Array => json!(to_onebot_segments(&msg.segments, ctx)),
         MessageFormat::String => json!(raw_message),
     };
     let sender = encode_sender(msg, user_id);

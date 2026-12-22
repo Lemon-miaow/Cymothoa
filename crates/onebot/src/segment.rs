@@ -69,7 +69,7 @@ fn encode_forward_node(node: &ForwardNodeView, onebot_id: i32, media_base: Optio
         "sender": { "user_id": user_id, "nickname": node.sender_name },
         "message": encode_segments(&node.segments, scope),
         "content": encode_segments(&node.segments, Scope { inline: false, ..scope }),
-        "raw_message": render_segments(&node.segments, onebot_id, true),
+        "raw_message": render_segments(&node.segments, onebot_id, node.native_msg_id, true),
     })
 }
 
@@ -94,6 +94,7 @@ struct MediaRef<'a> {
     native_msg_id: u64,
     element_id: &'a str,
     file_name: &'a str,
+    stable_name: Option<&'a str>,
     media_base: Option<&'a str>,
     file: Option<FileMeta<'a>>,
 }
@@ -188,13 +189,29 @@ fn extract_media_ref<'a>(
         native_msg_id,
         element_id,
         file_name,
+        stable_name: seg.md5_image_name(),
         media_base,
         file,
     })
 }
 
+impl MediaRef<'_> {
+    fn addressable(&self) -> bool {
+        self.native_msg_id > 0 && !self.element_id.is_empty()
+    }
+
+    /// Sender-chosen names never become the key; only host `<md5>.<ext>` image names stay readable.
+    fn file_key(&self) -> String {
+        match self.stable_name {
+            Some(name) => name.to_string(),
+            None if self.addressable() => format!("{}:{}", self.native_msg_id, self.element_id),
+            None => String::new(),
+        }
+    }
+}
+
 fn encode_media_seg(m: MediaRef<'_>) -> Value {
-    let addressable = m.native_msg_id > 0 && !m.element_id.is_empty();
+    let addressable = m.addressable();
     let media_url = m.media_base.filter(|_| addressable).map(|base| {
         format!(
             "{}/media/{}/{}",
@@ -203,7 +220,7 @@ fn encode_media_seg(m: MediaRef<'_>) -> Value {
             m.element_id
         )
     });
-    let mut data = json!({ "file": media_file_key(&m, addressable) });
+    let mut data = json!({ "file": m.file_key() });
     if let Some(obj) = data.as_object_mut() {
         if let Some(url) = media_url {
             obj.insert("url".into(), json!(url));
@@ -217,26 +234,21 @@ fn encode_media_seg(m: MediaRef<'_>) -> Value {
     json!({ "type": m.kind, "data": data })
 }
 
-/// Sender-chosen names that could be read as a path or a `<msg>:<element>` key are replaced by that key.
-fn media_file_key(m: &MediaRef<'_>, addressable: bool) -> String {
-    let plain = !m.file_name.is_empty() && !m.file_name.contains(['/', '\\', ':']);
-    if plain || !addressable {
-        m.file_name.to_string()
-    } else {
-        format!("{}:{}", m.native_msg_id, m.element_id)
-    }
-}
-
 /// Renders a stored message's segments into a OneBot v11 CQ-code raw_message string.
-pub fn render_raw_message(segments: &[MessageSegment], onebot_id: i32) -> String {
-    render_segments(segments, onebot_id, false)
+pub fn render_raw_message(segments: &[MessageSegment], ctx: SegmentCtx<'_>) -> String {
+    render_segments(segments, ctx.onebot_id, ctx.native_msg_id, false)
 }
 
-fn render_segments(segments: &[MessageSegment], onebot_id: i32, nested: bool) -> String {
+fn render_segments(
+    segments: &[MessageSegment],
+    onebot_id: i32,
+    record_msg_id: u64,
+    nested: bool,
+) -> String {
     let mut out = String::new();
     for seg in segments {
-        if let Some(m) = extract_media_ref(seg, 0, None) {
-            let file = escape_cq_param(m.file_name);
+        if let Some(m) = extract_media_ref(seg, record_msg_id, None) {
+            let file = escape_cq_param(&m.file_key());
             out.push_str(&format!("[CQ:{},file={file}]", m.kind));
             continue;
         }
@@ -530,7 +542,7 @@ mod tests {
         assert_eq!(nodes[0]["message"], nodes[0]["content"]);
         assert_eq!(
             nodes[0]["message"][1]["data"],
-            json!({ "file": "pic.jpg", "url": "http://h/media/600/e9" })
+            json!({ "file": "600:e9", "url": "http://h/media/600/e9" })
         );
         assert_eq!(nodes[1]["user_id"], 0);
         let deep = &nodes[1]["message"][0]["data"];
@@ -548,7 +560,10 @@ mod tests {
             nodes[1]["raw_message"],
             "[CQ:forward,id=41_700][CQ:forward,id=41_710]"
         );
-        assert_eq!(render_raw_message(&[top], 41), "[CQ:forward,id=41]");
+        assert_eq!(
+            render_raw_message(&[top], ctx(500, "http://h")),
+            "[CQ:forward,id=41]"
+        );
     }
 
     #[test]
@@ -559,6 +574,32 @@ mod tests {
         assert_eq!(out[0]["user_id"], 1);
     }
 
+    fn md5_image(element_id: &str) -> MessageSegment {
+        MessageSegment::Image {
+            element_id: element_id.into(),
+            file_name: format!("{MD5}.jpg"),
+            path: None,
+            md5: Some(MD5.into()),
+            size: 1,
+            is_gif: false,
+            summary: None,
+            sub_type: None,
+        }
+    }
+
+    const MD5: &str = "0123456789ABCDEF0123456789ABCDEF";
+
+    fn named_file(element_id: &str, file_name: &str) -> MessageSegment {
+        MessageSegment::File {
+            element_id: element_id.into(),
+            file_name: file_name.into(),
+            path: None,
+            md5: Some(MD5.into()),
+            size: 1,
+            file_id: None,
+        }
+    }
+
     #[test]
     fn media_file_field_never_exposes_host_paths_or_ambiguous_names() {
         let segs = vec![
@@ -566,18 +607,24 @@ mod tests {
             image("e2", "../../etc/passwd"),
             image("e3", "77:e1"),
             image("e4", ""),
+            md5_image("e5"),
+            named_file("e6", &format!("{MD5}.jpg")),
         ];
         let with_url = to_onebot_segments(&segs, ctx(55, "http://h"));
         let files: Vec<_> = with_url.iter().map(|s| s["data"]["file"].clone()).collect();
+        let md5_name = format!("{MD5}.jpg");
         assert_eq!(
             files,
             vec![
-                json!("plain.jpg"),
+                json!("55:e1"),
                 json!("55:e2"),
                 json!("55:e3"),
-                json!("55:e4")
+                json!("55:e4"),
+                json!(md5_name),
+                json!("55:e6")
             ]
         );
+        assert_eq!(with_url[5]["data"]["name"], md5_name);
         let without_url = to_onebot_segments(
             &segs[..1],
             SegmentCtx {
@@ -586,7 +633,40 @@ mod tests {
                 media_base: None,
             },
         );
-        assert_eq!(without_url[0]["data"], json!({ "file": "plain.jpg" }));
+        assert_eq!(without_url[0]["data"], json!({ "file": "55:e1" }));
+        let unaddressed = SegmentCtx {
+            onebot_id: 1,
+            native_msg_id: 0,
+            media_base: None,
+        };
+        let orphan = to_onebot_segments(&segs[1..2], unaddressed);
+        assert_eq!(orphan[0]["data"], json!({ "file": "" }));
+    }
+
+    #[test]
+    fn raw_message_media_files_match_array_keys() {
+        let segs = vec![
+            image("e1", "a,b].jpg"),
+            md5_image("e2"),
+            named_file("e3", "../x"),
+        ];
+        let at = ctx(77, "http://h");
+        let array: Vec<String> = to_onebot_segments(&segs, at)
+            .iter()
+            .map(|s| s["data"]["file"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        let raw = render_raw_message(&segs, at);
+        assert_eq!(
+            raw,
+            format!("[CQ:image,file=77:e1][CQ:image,file={MD5}.jpg][CQ:file,file=77:e3]")
+        );
+        assert_eq!(
+            array,
+            vec!["77:e1".to_owned(), format!("{MD5}.jpg"), "77:e3".into()]
+        );
+        let nodes =
+            encode_forward_nodes(&[node(600, Some(1), vec![image("e9", "p.jpg")])], 41, None);
+        assert_eq!(nodes[0]["raw_message"], "[CQ:image,file=600:e9]");
     }
 
     #[test]
@@ -647,8 +727,11 @@ mod tests {
             encoded[1]["data"]["url"],
             "http://127.0.0.1:5700/media/9001/e42"
         );
-        assert_eq!(encoded[1]["data"]["file"], "pic.png");
-        assert_eq!(render_raw_message(&segs, 1), "hi [CQ:image,file=pic.png]");
+        assert_eq!(encoded[1]["data"]["file"], "9001:e42");
+        assert_eq!(
+            render_raw_message(&segs, ctx(9001, "http://127.0.0.1:5700")),
+            "hi [CQ:image,file=9001:e42]"
+        );
     }
 
     #[test]
@@ -659,7 +742,7 @@ mod tests {
             key: "k".into(),
             summary: "[CQ:at,qq=all][CQ:reply,id=5]".into(),
         }];
-        let raw = render_raw_message(&segs, 1);
+        let raw = render_raw_message(&segs, ctx(1, "http://h"));
         assert_eq!(
             raw,
             "[CQ:mface,emoji_package_id=7,emoji_id=e&#44;1,key=k,summary=&#91;CQ:at&#44;qq=all&#93;&#91;CQ:reply&#44;id=5&#93;]"
