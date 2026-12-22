@@ -87,9 +87,15 @@ impl LoginRateLimiter {
         let now = Instant::now();
         if guard.len() >= MAX_TRACKED_IPS {
             guard.retain(|_, (_, since)| now.duration_since(*since) < LOGIN_WINDOW);
-            if guard.len() >= MAX_TRACKED_IPS {
-                guard.clear();
-            }
+        }
+        if guard.len() >= MAX_TRACKED_IPS
+            && !guard.contains_key(&key)
+            && let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, (count, since))| (*count, *since))
+                .map(|(ip, _)| *ip)
+        {
+            guard.remove(&oldest);
         }
         match guard.get_mut(&key) {
             Some((count, since)) if now.duration_since(*since) < LOGIN_WINDOW => {
@@ -173,6 +179,14 @@ pub fn is_trusted_host(expected_password: &str, headers: &HeaderMap) -> bool {
         return true;
     };
     host.to_str().is_ok_and(control::is_loopback_host)
+}
+
+/// Detects a browser subresource fetch started by another origin, same-site neighbours included.
+pub fn is_foreign_fetch(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(control::is_foreign_fetch_site)
 }
 
 /// Extracts the `cym_session` cookie token from a Cookie header value.
@@ -262,6 +276,39 @@ mod tests {
         assert!(!limiter.is_allowed(ip));
         limiter.clear(ip);
         assert!(limiter.is_allowed(ip));
+    }
+
+    #[test]
+    fn full_table_evicts_the_least_active_ip_instead_of_resetting() {
+        let limiter = LoginRateLimiter::default();
+        let attacker: IpAddr = "203.0.113.9".parse().expect("ip");
+        for _ in 0..MAX_LOGIN_FAILURES {
+            limiter.record_failure(attacker);
+        }
+        for n in 0..MAX_TRACKED_IPS {
+            let bits = u32::try_from(n).expect("small");
+            limiter.record_failure(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 | bits)));
+        }
+        assert!(!limiter.is_allowed(attacker));
+        assert_eq!(
+            limiter.attempts.lock().expect("lock").len(),
+            MAX_TRACKED_IPS
+        );
+    }
+
+    #[test]
+    fn foreign_fetch_metadata_is_detected() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_foreign_fetch(&headers));
+        for (site, foreign) in [
+            ("same-origin", false),
+            ("none", false),
+            ("same-site", true),
+            ("cross-site", true),
+        ] {
+            headers.insert("sec-fetch-site", HeaderValue::from_static(site));
+            assert_eq!(is_foreign_fetch(&headers), foreign, "{site}");
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::time::MissedTickBehavior;
 
 use crate::WebUiState;
 use crate::screen::{
@@ -15,6 +16,7 @@ use crate::screen::{
 
 pub const MAX_WS_MESSAGE: usize = 4 * 1024;
 const MAX_SESSION: Duration = Duration::from_secs(30 * 60);
+const SESSION_RECHECK: Duration = Duration::from_secs(1);
 const TAP_SLOP_PX: u32 = 10;
 const TAP_MAX: Duration = Duration::from_millis(300);
 const SWIPE_MIN_MS: u128 = 50;
@@ -257,25 +259,36 @@ fn gesture_args(gesture: Gesture) -> Vec<String> {
     }
 }
 
+/// Input stays allowed while takeover is on and the console session that opened the socket is live.
+pub fn session_still_allowed(state: &WebUiState, session: Option<&str>) -> bool {
+    state.takeover.load(Ordering::SeqCst) && session.is_none_or(|tok| state.sessions.contains(tok))
+}
+
 /// Runs one takeover input session until the socket closes, takeover ends, or the session expires.
-pub async fn run_session(mut socket: WebSocket, state: WebUiState) {
+pub async fn run_session(mut socket: WebSocket, state: WebUiState, session: Option<String>) {
     let cfg = state.full_config.clone();
     let target = screen_target(&cfg);
     let mut driver = InputDriver::new(target);
     let deadline = tokio::time::sleep(MAX_SESSION);
     tokio::pin!(deadline);
+    let mut recheck = tokio::time::interval(SESSION_RECHECK);
+    recheck.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         let first = tokio::select! {
             () = &mut deadline => break,
-            msg = socket.recv() => msg,
+            _ = recheck.tick() => None,
+            msg = socket.recv() => Some(msg),
+        };
+        if !session_still_allowed(&state, session.as_deref()) {
+            let _ = socket.send(status_frame("readonly")).await;
+            break;
+        }
+        let Some(first) = first else {
+            continue;
         };
         let Some(batch) = read_batch(&mut socket, first) else {
             break;
         };
-        if !state.takeover.load(Ordering::SeqCst) {
-            let _ = socket.send(status_frame("readonly")).await;
-            break;
-        }
         for ev in coalesce_moves(batch) {
             if let Some(code) = apply(&mut driver, &ev).await {
                 let _ = socket.send(status_frame(code)).await;
@@ -336,6 +349,24 @@ mod tests {
             Planned::Run(args) => args,
             other => panic!("expected a command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn session_check_follows_takeover_and_logout() {
+        let state = WebUiState::new(
+            control::ControlClient::new("/tmp/nonexistent_cym_ws.sock"),
+            std::sync::Arc::new(control::WebUiConfig::default()),
+        );
+        let token = state.sessions.issue().expect("token");
+        assert!(!session_still_allowed(&state, Some(&token)));
+        state.takeover.store(true, Ordering::SeqCst);
+        assert!(session_still_allowed(&state, Some(&token)));
+        assert!(session_still_allowed(&state, None));
+        state.sessions.revoke(&token);
+        assert!(!session_still_allowed(&state, Some(&token)));
+        assert!(session_still_allowed(&state, None));
+        state.takeover.store(false, Ordering::SeqCst);
+        assert!(!session_still_allowed(&state, None));
     }
 
     #[test]

@@ -25,6 +25,12 @@ pub fn is_loopback_host(host_header: &str) -> bool {
     is_loopback_bind(host_header)
 }
 
+/// Returns true when a `Sec-Fetch-Site` value marks a request started by another origin.
+pub fn is_foreign_fetch_site(sec_fetch_site: &str) -> bool {
+    let site = sec_fetch_site.trim();
+    !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"))
+}
+
 /// Returns true for empty credentials or untouched `config.example.toml` placeholders.
 pub fn is_weak_secret(secret: &str) -> bool {
     let trimmed = secret.trim();

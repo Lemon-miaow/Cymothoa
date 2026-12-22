@@ -16,7 +16,7 @@ pub use client::{ControlClient, ControlEventStream, MAX_CONTROL_LINE_BYTES, read
 pub use config::{
     AdapterConfig, AdapterKind, AdapterRuntimeStatus, CymothoaConfig, HostConfig, HostKind,
     LoaderConfig, MediaConfig, OneBotConfig, WATCH_CLIENT_SIGNER_SHA256, WatchConfig, WebUiConfig,
-    WsRole, is_loopback_host,
+    WsRole, is_foreign_fetch_site, is_loopback_host,
 };
 pub use events::{EmojiLikeItem, MessageFormat, NoticeEvent, RequestEvent};
 pub use logs::LogRing;

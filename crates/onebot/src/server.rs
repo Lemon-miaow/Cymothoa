@@ -157,12 +157,21 @@ fn is_loopback_host_header(headers: &HeaderMap) -> bool {
     host.to_str().is_ok_and(control::is_loopback_host)
 }
 
+fn is_foreign_fetch(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(control::is_foreign_fetch_site)
+}
+
 fn check_auth(
     cfg: &OneBotConfig,
     headers: &HeaderMap,
     query: &HashMap<String, String>,
 ) -> Result<(), StatusCode> {
-    if cfg.access_token.is_empty() && !is_loopback_host_header(headers) {
+    if cfg.access_token.is_empty()
+        && (!is_loopback_host_header(headers) || is_foreign_fetch(headers))
+    {
         return Err(StatusCode::FORBIDDEN);
     }
     let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
@@ -252,6 +261,10 @@ fn is_string_only_param(key: &str) -> bool {
             | "file_id"
             | "folder_id"
             | "folder"
+            | "folder_name"
+            | "new_folder_name"
+            | "current_parent_directory"
+            | "target_parent_directory"
             | "name"
             | "new_name"
             | "group_name"
@@ -606,6 +619,18 @@ mod tests {
         assert_eq!(numeric_msg["message"], json!("12345"));
         assert_eq!(numeric_msg["emoji_id"], json!("76"));
 
+        let folders = parse_form_urlencoded(
+            "folder_name=2024&new_folder_name=2025&current_parent_directory=1&target_parent_directory=2",
+        );
+        for key in [
+            "folder_name",
+            "new_folder_name",
+            "current_parent_directory",
+            "target_parent_directory",
+        ] {
+            assert!(folders[key].is_string(), "{key}");
+        }
+
         let (state, _) = test_state("");
         let app = local_app(state);
         let resp = app
@@ -749,5 +774,35 @@ mod tests {
             app.oneshot(named).await.expect("named").status(),
             StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn tokenless_get_actions_refuse_same_site_subresources() {
+        let (state, _) = test_state("");
+        let app = local_app(state);
+        let get = |site: &'static str| {
+            Request::get("/get_version_info")
+                .header("host", "127.0.0.1:5700")
+                .header("sec-fetch-site", site)
+                .body(Body::empty())
+                .expect("req")
+        };
+        for (site, want) in [
+            ("same-site", StatusCode::FORBIDDEN),
+            ("same-origin", StatusCode::OK),
+            ("none", StatusCode::OK),
+        ] {
+            let status = app.clone().oneshot(get(site)).await.expect(site).status();
+            assert_eq!(status, want, "{site}");
+        }
+
+        let (state, _) = test_state("tok123");
+        let with_token = Request::get("/get_version_info?access_token=tok123")
+            .header("host", "127.0.0.1:5700")
+            .header("sec-fetch-site", "same-site")
+            .body(Body::empty())
+            .expect("req");
+        let status = local_app(state).oneshot(with_token).await.expect("tok");
+        assert_eq!(status.status(), StatusCode::OK);
     }
 }

@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::io::ReaderStream;
 
-use crate::access::is_valid_origin;
+use crate::access::{extract_session_cookie, is_foreign_fetch, is_valid_origin};
 use crate::screen::{ScreenInput, input_args, screen_target, send_input};
 use crate::{WebUiState, pages_network, pages_ops, screen_live, screen_ws};
 
@@ -360,7 +360,10 @@ pub async fn screen_input_handler(
     Redirect::to(&format!("/screen?msg={status}")).into_response()
 }
 
-pub async fn screen_live_handler(State(state): State<WebUiState>) -> Response {
+pub async fn screen_live_handler(State(state): State<WebUiState>, headers: HeaderMap) -> Response {
+    if is_foreign_fetch(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     screen_live::live_response(state.full_config.clone(), &state.live_slots).await
 }
 
@@ -373,11 +376,17 @@ pub async fn screen_ws_handler(
     if !is_valid_origin(&headers) || !state.takeover.load(Ordering::SeqCst) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let session = headers
+        .get("cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_session_cookie)
+        .filter(|tok| state.sessions.contains(tok))
+        .map(str::to_owned);
     match upgrade {
         Ok(ws) => ws
             .max_message_size(screen_ws::MAX_WS_MESSAGE)
             .max_frame_size(screen_ws::MAX_WS_MESSAGE)
-            .on_upgrade(move |socket| screen_ws::run_session(socket, state))
+            .on_upgrade(move |socket| screen_ws::run_session(socket, state, session))
             .into_response(),
         Err(rejection) => rejection.into_response(),
     }

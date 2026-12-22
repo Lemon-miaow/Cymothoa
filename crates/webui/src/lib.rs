@@ -219,7 +219,14 @@ async fn auth_and_csrf_mw(State(state): State<WebUiState>, req: Request, next: N
     if !is_trusted_host(&state.config.password, req.headers()) {
         return StatusCode::MISDIRECTED_REQUEST.into_response();
     }
+    let bearer_ip = bearer_client_ip(&state, &req);
+    if bearer_ip.is_some_and(|ip| !state.login_limiter.is_allowed(ip)) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     if !is_authenticated(&state.config.password, &state.sessions, req.headers()) {
+        if let Some(ip) = bearer_ip {
+            state.login_limiter.record_failure(ip);
+        }
         if wants_html(req.headers()) {
             return Redirect::to("/auth").into_response();
         }
@@ -229,6 +236,24 @@ async fn auth_and_csrf_mw(State(state): State<WebUiState>, req: Request, next: N
         return StatusCode::FORBIDDEN.into_response();
     }
     next.run(req).await
+}
+
+/// Client address of a request presenting a Bearer password, which counts toward login limits.
+fn bearer_client_ip(state: &WebUiState, req: &Request) -> Option<IpAddr> {
+    if state.config.password.is_empty() || !req.headers().contains_key("authorization") {
+        return None;
+    }
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |ConnectInfo(addr)| {
+            addr.ip()
+        });
+    Some(client_ip(
+        peer,
+        req.headers(),
+        &state.config.trusted_proxies,
+    ))
 }
 
 fn wants_html(headers: &HeaderMap) -> bool {
@@ -942,6 +967,39 @@ mod tests {
         assert_eq!(status_of(&app, no_origin).await, StatusCode::FORBIDDEN);
         let allowed = screen_req(ws, true, same);
         assert_eq!(status_of(&app, allowed).await, StatusCode::UPGRADE_REQUIRED);
+
+        let mut embedded = screen_req("/screen/live", true, None);
+        embedded
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+        assert_eq!(status_of(&app, embedded).await, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn bearer_guesses_on_protected_routes_hit_the_login_limiter() {
+        let app = test_app("secret");
+        let bearer = |password: &str| {
+            let mut req = HttpRequest::get("/logs")
+                .header("host", "127.0.0.1:3000")
+                .header("authorization", format!("Bearer {password}"))
+                .body(Body::empty())
+                .expect("req");
+            req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                1234,
+            )));
+            req
+        };
+        for _ in 0..10 {
+            assert_eq!(
+                status_of(&app, bearer("wrong")).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            status_of(&app, bearer("secret")).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     #[tokio::test]
