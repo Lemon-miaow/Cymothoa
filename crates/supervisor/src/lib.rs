@@ -1,6 +1,7 @@
 //! Process supervision, entry slot assembly, version locking, and log ring buffer.
 
 pub mod apk_signer;
+mod atomic_file;
 pub mod error;
 pub mod host_version;
 pub mod logs;

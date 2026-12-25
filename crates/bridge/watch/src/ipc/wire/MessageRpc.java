@@ -1,7 +1,6 @@
 package ipc.wire;
 
 import ipc.wire.core.HostCall;
-import ipc.wire.core.HostException;
 import ipc.wire.core.OutboundMedia;
 import ipc.wire.core.Reflect;
 import ipc.wire.core.Trees;
@@ -12,13 +11,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 
 /** send_msg and multi_forward, confirmed through the message update stream like the desktop bridge. */
 final class MessageRpc {
     private static final long SEND_WAIT_MS = 15_000;
+    // The engine recalls the staged messages when it gives up, so a late start would send a broken card.
+    private static final long FORWARD_TURN_MS = 5_000;
+    private static final long CARD_TIME_SLACK_SEC = 5;
     private static final int ELEMENT_REPLY = 7;
 
     private final Bridge bridge;
@@ -32,17 +32,23 @@ final class MessageRpc {
     }
 
     Object sendMsg(Map<String, Object> call) throws Exception {
-        Map<String, Object> contact = Services.contact(Trees.object(call, "peer"));
-        List<Object> elements = prepareElements(Trees.list(call, "elements"), contact);
-        long waitMs = Trees.number(call, "wait_ms", 0);
+        List<Object> elements = Trees.list(call, "elements");
+        try {
+            Map<String, Object> contact = Services.contact(Trees.object(call, "peer"));
+            return send(contact, prepareElements(elements, contact), Trees.number(call, "wait_ms", 0));
+        } finally {
+            media.discardUploads(elements);
+        }
+    }
+
+    private Object send(Map<String, Object> contact, List<Object> elements, long waitMs) throws Exception {
         Object msgService = services.get("msg");
         Object msgId = Reflect.call(msgService, "generateMsgUniqueId", contact.get("chatType"), bridge.host.serverTimeMillis());
         CompletableFuture<Map<String, Object>> confirmed = bridge.sends.expectSend(String.valueOf(msgId));
         try {
             HostCall send = services.start("msg", "sendMsg", msgId, contact, elements, Collections.emptyMap());
-            failOnHostError(send, confirmed, "sendMsg");
-            Map<String, Object> record = await(confirmed, waitMs > 0 ? waitMs : SEND_WAIT_MS, "sendMsg confirmation timed out");
-            return sendResult(record);
+            Services.failOnHostError(send, confirmed, "sendMsg");
+            return sendResult(Services.await(confirmed, waitMs > 0 ? waitMs : SEND_WAIT_MS, "sendMsg confirmation timed out"));
         } finally {
             bridge.sends.forget(confirmed);
         }
@@ -58,13 +64,16 @@ final class MessageRpc {
             info.put("senderShowName", "");
             infos.add(info);
         }
-        CompletableFuture<Map<String, Object>> confirmed =
-                bridge.sends.expectForward(Trees.string(dst, "peerUid"), bridge.state.uid());
+        long sinceSec = bridge.host.serverTimeMillis() / 1000 - CARD_TIME_SLACK_SEC;
+        long queuedAt = System.nanoTime();
+        CompletableFuture<Map<String, Object>> confirmed = bridge.sends.expectForward(
+                Trees.string(dst, "peerUid"), bridge.state.uid(), sinceSec, FORWARD_TURN_MS);
+        long waitMs = SEND_WAIT_MS - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - queuedAt);
         try {
             HostCall forward = services.start("msg", "multiForwardMsgWithComment",
                     infos, src, dst, Collections.emptyList(), Collections.emptyMap());
-            failOnHostError(forward, confirmed, "multiForward");
-            return sendResult(await(confirmed, SEND_WAIT_MS, "multiForward confirmation timed out"));
+            Services.failOnHostError(forward, confirmed, "multiForward");
+            return sendResult(Services.await(confirmed, waitMs, "multiForward confirmation timed out"));
         } finally {
             bridge.sends.forget(confirmed);
         }
@@ -103,28 +112,6 @@ final class MessageRpc {
         Map<String, Object> out = new LinkedHashMap<>(el);
         out.put("replyElement", reply);
         return out;
-    }
-
-    private static void failOnHostError(HostCall call, CompletableFuture<?> confirmed, String what) {
-        call.reply().thenAccept(args -> {
-            int code = HostCall.code(args);
-            if (code != 0) {
-                String message = HostCall.message(args);
-                confirmed.completeExceptionally(new HostException(what + " failed: " + (message.isEmpty() ? code : message)));
-            }
-        });
-    }
-
-    private static Map<String, Object> await(CompletableFuture<Map<String, Object>> future, long ms, String timeout)
-            throws Exception {
-        try {
-            return future.get(ms, TimeUnit.MILLISECONDS);
-        } catch (TimeoutException e) {
-            throw new HostException(timeout);
-        } catch (ExecutionException e) {
-            Throwable cause = e.getCause();
-            throw cause instanceof Exception ? (Exception) cause : new HostException(String.valueOf(cause));
-        }
     }
 
     private static Map<String, Object> sendResult(Map<String, Object> record) {

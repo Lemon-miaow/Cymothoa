@@ -11,7 +11,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use crate::BRIDGE_JS;
 use crate::protocol::{
@@ -20,6 +20,7 @@ use crate::protocol::{
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const EVENT_CHANNEL_CAP: usize = 256;
 const CALL_CHANNEL_CAP: usize = 128;
 const WRITE_CHANNEL_CAP: usize = 256;
@@ -163,8 +164,7 @@ impl BridgeServer {
 
         loop {
             tokio::select! {
-                accepted = self.listener.accept() => {
-                    let (stream, _) = accepted?;
+                stream = next_connection(&self.listener) => {
                     let frame = Arc::clone(&self.script_frame);
                     let tx = session_tx.clone();
                     tokio::spawn(classify_connection(stream, frame, tx));
@@ -240,6 +240,11 @@ impl SessionState {
         let Ok(mut line) = serde_json::to_string(&frame) else {
             return;
         };
+        if line.len() > MAX_LINE_BYTES {
+            let message = "call exceeds the bridge frame limit".to_string();
+            let _ = req.reply_tx.send(RpcReply::Err { message });
+            return;
+        }
         line.push('\n');
 
         if active.write_tx.try_send(line).is_ok() {
@@ -254,6 +259,7 @@ impl SessionState {
             }
             SessionMsg::Closed(generation) if generation == self.session_gen => {
                 self.clear_session();
+                let _ = event_tx.send(BridgeEvent::Disconnected).await;
             }
             SessionMsg::Frame(_, _) | SessionMsg::Closed(_) => {}
         }
@@ -262,7 +268,7 @@ impl SessionState {
     async fn route_frame(&mut self, frame: BridgeFrame, event_tx: &mpsc::Sender<BridgeEvent>) {
         match frame {
             BridgeFrame::Event(event) => {
-                let _ = event_tx.try_send(event);
+                let _ = event_tx.send(event).await;
             }
             BridgeFrame::Reply { id, reply } => {
                 if let Some(tx) = self.pending.remove(&id) {
@@ -282,6 +288,15 @@ fn prepare_socket_path(path: &Path) -> Result<(), BridgeError> {
         fs::remove_file(path)?;
     }
     Ok(())
+}
+
+async fn next_connection(listener: &UnixListener) -> UnixStream {
+    loop {
+        if let Ok((stream, _)) = listener.accept().await {
+            return stream;
+        }
+        sleep(ACCEPT_RETRY_DELAY).await;
+    }
 }
 
 async fn classify_connection(
@@ -308,57 +323,42 @@ async fn classify_connection(
     }
 }
 
-/// Reads one newline-delimited UTF-8 frame while enforcing a hard byte cap.
+enum InboundLine {
+    Complete(Vec<u8>),
+    Oversized,
+    Eof,
+}
+
+/// Reads through the next newline, buffering at most `max_bytes` even while skipping an oversized line.
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     first_byte: Option<u8>,
     max_bytes: usize,
-) -> Result<Option<String>, BridgeError> {
-    let mut buf = Vec::new();
-    if let Some(byte) = first_byte {
-        buf.push(byte);
-    }
+) -> std::io::Result<InboundLine> {
+    let mut line: Vec<u8> = first_byte.into_iter().collect();
+    let mut oversized = false;
 
     loop {
         let chunk = reader.fill_buf().await?;
         if chunk.is_empty() {
-            return finish_line(buf, LineEnd::Eof);
+            return Ok(InboundLine::Eof);
         }
 
-        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
-            if buf.len() + nl > max_bytes {
-                return Err(BridgeError::LineTooLong(buf.len() + nl));
-            }
-            buf.extend_from_slice(&chunk[..nl]);
-            reader.consume(nl + 1);
-            return finish_line(buf, LineEnd::Newline);
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let body = &chunk[..newline.unwrap_or(chunk.len())];
+        oversized |= line.len() + body.len() > max_bytes;
+        if !oversized {
+            line.extend_from_slice(body);
         }
+        let consumed = body.len() + usize::from(newline.is_some());
+        reader.consume(consumed);
 
-        if buf.len() + chunk.len() > max_bytes {
-            return Err(BridgeError::LineTooLong(buf.len() + chunk.len()));
+        match newline {
+            Some(_) if oversized => return Ok(InboundLine::Oversized),
+            Some(_) => return Ok(InboundLine::Complete(line)),
+            None => {}
         }
-        let len = chunk.len();
-        buf.extend_from_slice(chunk);
-        reader.consume(len);
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LineEnd {
-    Newline,
-    Eof,
-}
-
-fn finish_line(mut buf: Vec<u8>, end: LineEnd) -> Result<Option<String>, BridgeError> {
-    if buf.is_empty() && end == LineEnd::Eof {
-        return Ok(None);
-    }
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
-    }
-    let text = String::from_utf8(buf)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    Ok(Some(text))
 }
 
 async fn read_session_loop(
@@ -370,21 +370,17 @@ async fn read_session_loop(
     let mut first = Some(SESSION_FIRST_BYTE);
 
     loop {
-        match read_bounded_line(&mut reader, first.take(), MAX_LINE_BYTES).await {
-            Ok(Some(line)) if line.trim().is_empty() => continue,
-            Ok(Some(line)) => {
-                let Ok(frame) = serde_json::from_str::<BridgeFrame>(&line) else {
-                    continue;
-                };
-                if msg_tx
-                    .send(SessionMsg::Frame(generation, frame))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Ok(None) | Err(_) => break,
+        let line = match read_bounded_line(&mut reader, first.take(), MAX_LINE_BYTES).await {
+            Ok(InboundLine::Complete(line)) => line,
+            Ok(InboundLine::Oversized) => continue,
+            Ok(InboundLine::Eof) | Err(_) => break,
+        };
+        let Ok(frame) = serde_json::from_slice::<BridgeFrame>(&line) else {
+            continue;
+        };
+        let routed = msg_tx.send(SessionMsg::Frame(generation, frame)).await;
+        if routed.is_err() {
+            return;
         }
     }
 
@@ -422,6 +418,12 @@ mod tests {
         let n = reader.read_line(&mut line).await.expect("read call line");
         assert!(n > 0, "expected non-empty frame");
         serde_json::from_str(line.trim()).expect("valid bridge frame")
+    }
+
+    async fn write_events(writer: &mut OwnedWriteHalf, events: impl Iterator<Item = BridgeEvent>) {
+        for event in events {
+            write_frame(writer, &BridgeFrame::Event(event)).await;
+        }
     }
 
     async fn write_frame(writer: &mut OwnedWriteHalf, frame: &BridgeFrame) {
@@ -578,25 +580,125 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_line_closes_session_fail_closed() {
+    async fn oversized_line_is_skipped_without_closing_session() {
         let sock = temp_sock_path("oversize");
-        let (server, handle, mut events) = BridgeServer::bind(&sock).expect("bind server");
+        let (server, _handle, mut events) = BridgeServer::bind(&sock).expect("bind server");
         let task = tokio::spawn(server.run());
         let (_reader, mut w) = connect_hello(&sock, &mut events).await;
 
         let oversized = format!(
-            "{{\"kind\":\"event\",\"pad\":\"{}\"}}\n",
-            "x".repeat(MAX_LINE_BYTES + 64)
+            "{{\"kind\":\"event\",\"event\":\"qr_code\",\"url\":\"{}\"}}\n",
+            "x".repeat(MAX_LINE_BYTES)
         );
-        let _ = w.write_all(oversized.as_bytes()).await;
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let err = handle
-            .call(RpcCall::GetLoginState, Duration::from_secs(1))
+        w.write_all(oversized.as_bytes())
             .await
-            .expect_err("oversized frame must drop session");
-        assert!(matches!(err, BridgeError::Disconnected));
+            .expect("write oversized line");
+        write_frame(&mut w, &BridgeFrame::Event(BridgeEvent::QrScanned)).await;
+
+        assert_eq!(events.recv().await, Some(BridgeEvent::QrScanned));
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_call_fails_alone() {
+        let sock = temp_sock_path("oversize_call");
+        let (server, handle, mut events) = BridgeServer::bind(&sock).expect("bind server");
+        let task = tokio::spawn(server.run());
+        let (mut reader, mut w) = connect_hello(&sock, &mut events).await;
+
+        let oversized = RpcCall::GetGroupMembers {
+            group_code: "1".repeat(MAX_LINE_BYTES),
+            force: false,
+        };
+        let err = handle
+            .call(oversized, Duration::from_secs(2))
+            .await
+            .expect_err("oversized call must be refused");
+        assert!(matches!(err, BridgeError::RpcFailed(_)));
+
+        let call = tokio::spawn(async move {
+            handle
+                .call(RpcCall::GetLoginState, Duration::from_secs(2))
+                .await
+        });
+        let BridgeFrame::Call { id, call: sent } = read_frame(&mut reader).await else {
+            panic!("expected a Call frame");
+        };
+        assert_eq!(sent, RpcCall::GetLoginState);
+        reply_ok(&mut w, id, json!({"alive": true})).await;
+        let reply = call.await.expect("join").expect("session survives");
+        assert_eq!(reply, json!({"alive": true}));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn full_event_queue_delays_events_without_losing_any() {
+        const EVENTS: usize = 1000;
+        let numbered = |n: usize| BridgeEvent::QrCode { url: n.to_string() };
+        let sock = temp_sock_path("backpressure");
+        let (server, _handle, mut events) = BridgeServer::bind(&sock).expect("bind server");
+        let task = tokio::spawn(server.run());
+        let (_reader, mut w) = connect_hello(&sock, &mut events).await;
+
+        let host = tokio::spawn(async move {
+            write_events(&mut w, (0..EVENTS).map(numbered)).await;
+            w
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        for event in (0..EVENTS).map(numbered) {
+            assert_eq!(events.recv().await, Some(event));
+        }
+        let _w = host.await.expect("join host");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn closed_session_fails_its_calls_and_is_reported_once() {
+        let sock = temp_sock_path("closed");
+        let (server, handle, mut events) = BridgeServer::bind(&sock).expect("bind server");
+        let task = tokio::spawn(server.run());
+        let (mut reader, w) = connect_hello(&sock, &mut events).await;
+
+        let call = tokio::spawn(async move {
+            handle
+                .call(RpcCall::GetLoginState, Duration::from_secs(2))
+                .await
+        });
+        let _ = read_frame(&mut reader).await;
+        drop((reader, w));
+
+        assert_eq!(events.recv().await, Some(BridgeEvent::Disconnected));
+        let err = call.await.expect("join").expect_err("session is gone");
+        assert!(matches!(err, BridgeError::Disconnected));
+        let more = timeout(Duration::from_millis(50), events.recv()).await;
+        assert!(!matches!(more, Ok(Some(_))), "unexpected event: {more:?}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn late_close_of_a_replaced_session_keeps_the_new_one() {
+        let (event_tx, mut events) = mpsc::channel(4);
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let mut state = SessionState::new();
+        state.session_gen = 2;
+        state.pending.insert(7, reply_tx);
+
+        let late = SessionMsg::Closed(1);
+        state.handle_session_msg(late, &event_tx).await;
+        assert!(events.try_recv().is_err());
+        assert_eq!(
+            reply_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+
+        let current = SessionMsg::Closed(2);
+        state.handle_session_msg(current, &event_tx).await;
+        assert_eq!(events.try_recv(), Ok(BridgeEvent::Disconnected));
+        assert_eq!(
+            reply_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
     }
 
     #[tokio::test]

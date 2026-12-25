@@ -8,6 +8,7 @@ import ipc.wire.core.PushWatch;
 import ipc.wire.core.Reflect;
 import ipc.wire.core.Trees;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -18,21 +19,27 @@ import java.util.function.Predicate;
 /** Watch-side versions of the desktop bridge's composite helper calls and of host calls the watch kernel lacks. */
 final class HelperRpc {
     private static final long PUSH_WAIT_MS = 8000;
-    private static final int NOTIFY_PAGE = 14;
+    private static final int NOTIFY_PAGE = 20;
     private static final int INFO_SOURCE_DATACARD = 2;
     private static final String ROOT_FOLDER = "/";
     private static final int NOTICE_PAGE = 20;
+    private static final int DOUBT_PAGE = 50;
+    private static final int MAX_SEX = 2;
 
     private final Bridge bridge;
     private final Services services;
     private final ContactRpc contacts;
+    private final MediaRpc media;
     private final Tickets tickets;
+    private final OnlineFiles onlineFiles;
 
-    HelperRpc(Bridge bridge, Services services, ContactRpc contacts) {
+    HelperRpc(Bridge bridge, Services services, ContactRpc contacts, MediaRpc media) {
         this.bridge = bridge;
         this.services = services;
         this.contacts = contacts;
+        this.media = media;
         this.tickets = new Tickets(bridge);
+        this.onlineFiles = new OnlineFiles(bridge, services);
     }
 
     Object helper(String fn, List<Object> args) throws Exception {
@@ -41,7 +48,7 @@ final class HelperRpc {
             case "getUserDetail": return userDetail(text(args, 0), text(args, 1));
             case "getGroupDetail": return groupDetail(text(args, 0));
             case "getGroupShutList": return groupShutList(text(args, 0));
-            case "getSystemMsg": return systemMsg();
+            case "getSystemMsg": return systemMsg(Boolean.TRUE.equals(arg(args, 0)));
             case "getGroupFsInfo": return groupFsInfo(text(args, 0));
             case "getGroupFileList": return groupFileList(text(args, 0), Trees.object(arg(args, 1)));
             case "forwardSingle": return forwardSingle(args);
@@ -52,6 +59,10 @@ final class HelperRpc {
                 return publishBulletin(text(args, 0), text(args, 1), text(args, 2), intArg(args, 3, 0));
             case "deleteGroupBulletin": return deleteBulletin(text(args, 0), text(args, 1));
             case "ocrImage": return services.callTree("rich_media", "getScreenOCR", text(args, 0));
+            case "getDoubtBuddyReq": return doubtBuddyReqs(intArg(args, 0, DOUBT_PAGE));
+            case "addFavEmoji": return addFavEmoji(Trees.object(arg(args, 0)));
+            case "downloadGroupFile": return media.downloadGroupFile(text(args, 0), text(args, 1));
+            case "sendOnlineFile": return onlineFiles.send(Trees.object(arg(args, 0)), text(args, 1), text(args, 2));
             case "sendPoke":
                 throw HostException.unsupported("poke",
                         "the watch kernel has no nudge call; only a raw OIDB 0xed3 packet could send one");
@@ -114,13 +125,13 @@ final class HelperRpc {
                 throw HostException.unsupported("setting the profile " + field, "the watch kernel has no setter for it");
             }
         }
+        Map<String, Object> baseInfo = baseInfoChanges(profile);
         List<String> applied = new ArrayList<>();
         try {
-            String email = Trees.string(profile, "email");
             // Goes first: it writes back a cached copy of the whole record, which could undo the setters below.
-            if (!email.isEmpty()) {
-                setEmail(email);
-                applied.add("email");
+            if (!baseInfo.isEmpty()) {
+                writeBaseInfo(baseInfo);
+                applied.addAll(baseInfo.keySet());
             }
             String nick = Trees.string(profile, "nick");
             if (!nick.isEmpty()) {
@@ -140,20 +151,43 @@ final class HelperRpc {
         return Collections.singletonMap("result", 0);
     }
 
-    // modifySelfProfile writes the whole record, so the host's own copy goes back with only the address changed.
-    private void setEmail(String email) throws Exception {
+    private static Map<String, Object> baseInfoChanges(Map<String, Object> profile) throws HostException {
+        Map<String, Object> changes = new LinkedHashMap<>();
+        if (profile.get("sex") != null) {
+            int sex = (int) Trees.number(profile, "sex", -1);
+            if (sex < 0 || sex > MAX_SEX) {
+                throw new HostException("bad profile sex: " + profile.get("sex"));
+            }
+            changes.put("sex", sex);
+        }
+        String email = Trees.string(profile, "email");
+        if (!email.isEmpty()) {
+            changes.put("eMail", email);
+        }
+        return changes;
+    }
+
+    // modifySelfProfile writes the whole record, so the host's own copy goes back with only these fields changed.
+    private void writeBaseInfo(Map<String, Object> changes) throws Exception {
         String uid = bridge.state.uid();
         Object own = uid == null ? null : contacts.hostProfile(uid);
         if (own == null) {
             throw new HostException("own profile not available from the host");
         }
-        Reflect.setField(Reflect.field(own, "baseInfo"), "eMail", email);
+        Object baseInfo = Reflect.field(own, "baseInfo");
+        for (Map.Entry<String, Object> change : changes.entrySet()) {
+            try {
+                Reflect.setField(baseInfo, change.getKey(), change.getValue());
+            } catch (NoSuchFieldException e) {
+                throw HostException.unsupported("setting the profile " + change.getKey(), "its profile record has no such field");
+            }
+        }
         failIfRejected(services.callArgs("profile", "modifySelfProfile", own), "modifySelfProfile");
     }
 
     // A stranger without a known uid still gets core.baseInfo through the uid the detail reply carries.
     private Object userDetail(String uid, String uin) throws Exception {
-        Object detail = profileDetail(uin);
+        Object detail = contacts.profileDetail(uin);
         String resolved = uid.isEmpty() ? Trees.string(Trees.object(detail), "uid") : uid;
         Object core = resolved.isEmpty() ? null : contacts.coreAndBaseInfo(Collections.singletonList(resolved)).get(resolved);
         if (core == null && detail == null) {
@@ -165,16 +199,6 @@ final class HelperRpc {
         out.put("core", core);
         out.put("detail", detail);
         return out;
-    }
-
-    // The detail lookup only adds fields the core profile lacks, so its failure leaves the core answer standing.
-    private Object profileDetail(String uin) {
-        try {
-            Object[] args = services.callArgs("profile", "getUserDetailInfoByUin", uin);
-            return HostCall.code(args) == 0 && args.length > 2 ? Marshal.toTree(args[2]) : null;
-        } catch (Exception e) {
-            return null;
-        }
     }
 
     private Object groupDetail(String groupCode) throws Exception {
@@ -196,7 +220,7 @@ final class HelperRpc {
         Object groups;
         try {
             Object cached = bridge.groups.latest();
-            groups = cached != null ? Marshal.toTree(cached) : contacts.groups();
+            groups = cached != null ? Marshal.toTree(cached) : contacts.groups(false);
         } catch (Exception e) {
             return null;
         }
@@ -222,12 +246,35 @@ final class HelperRpc {
         return muted;
     }
 
-    private Object systemMsg() throws Exception {
+    private Object systemMsg(boolean doubt) throws Exception {
         try (PushWatch<Map<String, Object>>.Subscription pushes = bridge.groupNotifies.subscribe()) {
-            failIfRejected(services.callArgs("group", "getSingleScreenNotifies", false, 0, NOTIFY_PAGE),
+            failIfRejected(services.callArgs("group", "getSingleScreenNotifies", doubt, 0, NOTIFY_PAGE),
                     "getSingleScreenNotifies");
-            return require(pushes.await(any(), PUSH_WAIT_MS), "group system messages");
+            Predicate<Map<String, Object>> sameList = tree -> Boolean.valueOf(doubt).equals(tree.get("doubt"));
+            return require(pushes.await(sameList, PUSH_WAIT_MS), "group system messages");
         }
+    }
+
+    private Object doubtBuddyReqs(int count) throws Exception {
+        String reqId = String.valueOf(System.currentTimeMillis());
+        try (PushWatch<Map<String, Object>>.Subscription pushes = bridge.doubtBuddyReqs.subscribe()) {
+            failIfRejected(services.callArgs("buddy", "getDoubtBuddyReq", reqId, count, ""), "getDoubtBuddyReq");
+            return require(pushes.await(field("reqId", reqId), PUSH_WAIT_MS), "doubtful friend requests");
+        }
+    }
+
+    private Object addFavEmoji(Map<String, Object> req) throws Exception {
+        String path = Trees.string(req, "emojiPath");
+        if (path.isEmpty()) {
+            throw new HostException("addFavEmoji needs a staged file");
+        }
+        File file = new File(path);
+        String fileName = Trees.string(req, "fileName");
+        Map<String, Object> emoji = new LinkedHashMap<>(req);
+        emoji.put("fileSize", file.length());
+        emoji.put("fileName", fileName.isEmpty() ? file.getName() : fileName);
+        emoji.put("md5", bridge.host.fileMd5(path));
+        return services.callTree("msg", "addFavEmoji", emoji);
     }
 
     private Object groupFsInfo(String groupCode) throws Exception {

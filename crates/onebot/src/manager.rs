@@ -3,24 +3,31 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::Router;
 use control::{
     AdapterConfig, AdapterKind, AdapterRuntimeStatus, ControlClient, ControlCommand, ControlData,
-    ControlEvent, OneBotConfig,
+    ControlEvent, ControlEventStream, LoginStateView, OneBotConfig,
 };
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Semaphore, broadcast, mpsc, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, sleep};
 
+use crate::action::{ReplyStyle, run_quick_operation};
 use crate::event::{
     encode_heartbeat_event, encode_message_event, encode_notice_event, encode_recall_event,
     encode_request_event,
 };
-use crate::runtime::{build_rws_request, pump_rws_connection, send_http_post};
+use crate::runtime::{
+    ReverseSession, build_rws_request, connect_reverse_ws, http_post_client, pump_rws_connection,
+    send_http_post,
+};
 use crate::server::{OneBotState, build_http_router, build_ws_router, default_ws_semaphore};
+use crate::session::{drained, stopped};
 
 const HTTP_POST_QUEUE_CAP: usize = 256;
 const MAX_HTTP_POST_INFLIGHT: usize = 8;
+const MAX_PENDING_QUICK_OPERATIONS: usize = 64;
 
 #[derive(Debug, Clone)]
 enum HubSignal {
@@ -47,7 +54,6 @@ struct ManagerInner {
     media_base: Option<String>,
 }
 
-/// Manages OneBot v11 transport adapters with zero-restart diff-based hot reload.
 #[derive(Clone)]
 pub struct AdapterManager {
     client: ControlClient,
@@ -65,10 +71,7 @@ impl AdapterManager {
         shutdown: watch::Receiver<bool>,
         allowed_ips: Vec<String>,
     ) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = http_post_client();
         let (signal_tx, _) = broadcast::channel(256);
         let (self_id_tx, _) = watch::channel(0u64);
         let (ready_tx, _) = watch::channel(false);
@@ -92,21 +95,24 @@ impl AdapterManager {
         mgr
     }
 
-    /// Validates and hot-reloads adapters, refreshing media URLs and rolling back on bind failure.
+    /// Swaps adapters in its own task, so a caller that goes away cannot leave them half stopped.
     pub async fn reload(&self, adapters: Vec<AdapterConfig>) -> Result<(), String> {
         OneBotConfig::validate_adapters(&adapters)?;
+        let manager = self.clone();
+        tokio::spawn(async move { manager.swap_adapters(adapters).await })
+            .await
+            .map_err(|err| format!("adapter reload aborted: {err}"))?
+    }
+
+    async fn swap_adapters(&self, adapters: Vec<AdapterConfig>) -> Result<(), String> {
         let media_base = compute_media_base(&adapters);
         let mut guard = self.inner.lock().await;
         let prev_configured = guard.configured.clone();
         let prev_media_base = guard.media_base.clone();
         let media_changed = media_base != prev_media_base;
         let to_stop = collect_adapters_to_stop(&mut guard.running, &adapters, media_changed);
-        let stopped_cfgs: Vec<AdapterConfig> =
-            to_stop.iter().map(|(_, r)| r.config.clone()).collect();
-        for (_, running) in to_stop {
-            let _ = running.stop_tx.send(true);
-            let _ = running.handle.await;
-        }
+        let stopped_cfgs: Vec<AdapterConfig> = to_stop.iter().map(|r| r.config.clone()).collect();
+        stop_adapters(to_stop).await;
 
         let mut started_names = Vec::new();
         let mut start_errors = Vec::new();
@@ -152,12 +158,11 @@ impl AdapterManager {
         stopped_cfgs: &[AdapterConfig],
         prev_media_base: &Option<String>,
     ) {
-        for name in started_names {
-            if let Some(running) = guard.running.remove(name) {
-                let _ = running.stop_tx.send(true);
-                let _ = running.handle.await;
-            }
-        }
+        let started = started_names
+            .iter()
+            .filter_map(|name| guard.running.remove(name))
+            .collect();
+        stop_adapters(started).await;
         for old in stopped_cfgs {
             if old.enabled
                 && !guard.running.contains_key(&old.name)
@@ -214,11 +219,8 @@ impl AdapterManager {
 
     pub async fn shutdown_all(&self) {
         let mut guard = self.inner.lock().await;
-        let drained: Vec<_> = guard.running.drain().collect();
-        for (_, running) in drained {
-            let _ = running.stop_tx.send(true);
-            let _ = running.handle.await;
-        }
+        let running = guard.running.drain().map(|(_, adapter)| adapter).collect();
+        stop_adapters(running).await;
     }
 
     async fn spawn_adapter(
@@ -228,20 +230,24 @@ impl AdapterManager {
     ) -> Result<RunningAdapter, String> {
         let (stop_tx, stop_rx) = watch::channel(false);
         let errors = Arc::new(StdMutex::new(AdapterErrorState::default()));
+        let style = ReplyStyle {
+            media_base,
+            format: adapter.format,
+        };
         let handle = match adapter.kind {
             AdapterKind::HttpServer => {
-                self.spawn_http_server(adapter.clone(), media_base, stop_rx)
+                self.spawn_http_server(adapter.clone(), style, stop_rx)
                     .await?
             }
             AdapterKind::WsServer => {
-                self.spawn_ws_server(adapter.clone(), media_base, stop_rx)
+                self.spawn_ws_server(adapter.clone(), style, stop_rx)
                     .await?
             }
             AdapterKind::WsClient => {
-                self.spawn_ws_client(adapter.clone(), media_base, Arc::clone(&errors), stop_rx)
+                self.spawn_ws_client(adapter.clone(), style, Arc::clone(&errors), stop_rx)
             }
             AdapterKind::HttpPost => {
-                self.spawn_http_post(adapter.clone(), media_base, Arc::clone(&errors), stop_rx)
+                self.spawn_http_post(adapter.clone(), style, Arc::clone(&errors), stop_rx)
             }
         };
         Ok(RunningAdapter {
@@ -255,8 +261,8 @@ impl AdapterManager {
     async fn spawn_http_server(
         &self,
         adapter: AdapterConfig,
-        media_base: Option<String>,
-        mut stop_rx: watch::Receiver<bool>,
+        style: ReplyStyle,
+        stop_rx: watch::Receiver<bool>,
     ) -> Result<JoinHandle<()>, String> {
         let addr = adapter.bind_addr();
         let listener = TcpListener::bind(&addr)
@@ -268,25 +274,19 @@ impl AdapterManager {
             config: Arc::new(adapter_to_onebot_config(&adapter, &self.allowed_ips)),
             event_tx,
             self_id_rx: self.self_id_tx.subscribe(),
-            media_base,
+            stop_rx: stop_rx.clone(),
+            style,
             ws_sem: default_ws_semaphore(),
         };
         let router = build_http_router(state);
-        Ok(tokio::spawn(async move {
-            let svc = router.into_make_service_with_connect_info::<SocketAddr>();
-            let _ = axum::serve(listener, svc)
-                .with_graceful_shutdown(async move {
-                    let _ = stop_rx.changed().await;
-                })
-                .await;
-        }))
+        Ok(tokio::spawn(serve_until_stopped(listener, router, stop_rx)))
     }
 
     async fn spawn_ws_server(
         &self,
         adapter: AdapterConfig,
-        media_base: Option<String>,
-        mut stop_rx: watch::Receiver<bool>,
+        style: ReplyStyle,
+        stop_rx: watch::Receiver<bool>,
     ) -> Result<JoinHandle<()>, String> {
         let addr = adapter.bind_addr();
         let listener = TcpListener::bind(&addr)
@@ -295,7 +295,7 @@ impl AdapterManager {
         let (event_tx, _) = broadcast::channel(256);
         let feed_handle = tokio::spawn(run_adapter_event_feed(
             adapter.clone(),
-            media_base.clone(),
+            style.clone(),
             self.signal_tx.subscribe(),
             self.self_id_tx.subscribe(),
             self.ready_tx.subscribe(),
@@ -307,17 +307,13 @@ impl AdapterManager {
             config: Arc::new(adapter_to_onebot_config(&adapter, &self.allowed_ips)),
             event_tx,
             self_id_rx: self.self_id_tx.subscribe(),
-            media_base,
+            stop_rx: stop_rx.clone(),
+            style,
             ws_sem: default_ws_semaphore(),
         };
         let router = build_ws_router(state);
         Ok(tokio::spawn(async move {
-            let svc = router.into_make_service_with_connect_info::<SocketAddr>();
-            let _ = axum::serve(listener, svc)
-                .with_graceful_shutdown(async move {
-                    let _ = stop_rx.changed().await;
-                })
-                .await;
+            serve_until_stopped(listener, router, stop_rx).await;
             feed_handle.abort();
         }))
     }
@@ -325,45 +321,45 @@ impl AdapterManager {
     fn spawn_ws_client(
         &self,
         adapter: AdapterConfig,
-        media_base: Option<String>,
+        style: ReplyStyle,
         errors: Arc<StdMutex<AdapterErrorState>>,
         stop_rx: watch::Receiver<bool>,
     ) -> JoinHandle<()> {
         let (event_tx, event_rx) = broadcast::channel(256);
         let feed_handle = tokio::spawn(run_adapter_event_feed(
             adapter.clone(),
-            media_base.clone(),
+            style.clone(),
             self.signal_tx.subscribe(),
             self.self_id_tx.subscribe(),
             self.ready_tx.subscribe(),
             event_tx,
             stop_rx.clone(),
         ));
-        let client = self.client.clone();
-        let self_id_rx = self.self_id_tx.subscribe();
-        tokio::spawn(run_ws_client_loop(
+        let link = ReverseLink {
             adapter,
-            client,
-            media_base,
+            client: self.client.clone(),
+            style,
             errors,
-            event_rx,
-            self_id_rx,
+            self_id_rx: self.self_id_tx.subscribe(),
             stop_rx,
-            feed_handle,
-        ))
+        };
+        tokio::spawn(async move {
+            link_until_stopped(link, event_rx).await;
+            feed_handle.abort();
+        })
     }
 
     fn spawn_http_post(
         &self,
         adapter: AdapterConfig,
-        media_base: Option<String>,
+        style: ReplyStyle,
         errors: Arc<StdMutex<AdapterErrorState>>,
         mut stop_rx: watch::Receiver<bool>,
     ) -> JoinHandle<()> {
         let (event_tx, mut event_rx) = broadcast::channel(256);
         let feed_handle = tokio::spawn(run_adapter_event_feed(
             adapter.clone(),
-            media_base,
+            style.clone(),
             self.signal_tx.subscribe(),
             self.self_id_tx.subscribe(),
             self.ready_tx.subscribe(),
@@ -376,6 +372,9 @@ impl AdapterManager {
             url: adapter.url.clone(),
             secret: adapter.post_secret.clone(),
             errors: Arc::clone(&errors),
+            client: self.client.clone(),
+            style,
+            quick_operations: Arc::new(Semaphore::new(MAX_PENDING_QUICK_OPERATIONS)),
         };
         let worker_handle = tokio::spawn(run_http_post_workers(post_rx, target, stop_rx.clone()));
         let self_id_rx = self.self_id_tx.subscribe();
@@ -407,6 +406,43 @@ struct HttpPostTarget {
     url: String,
     secret: String,
     errors: Arc<StdMutex<AdapterErrorState>>,
+    client: ControlClient,
+    style: ReplyStyle,
+    quick_operations: Arc<Semaphore>,
+}
+
+impl HttpPostTarget {
+    /// The permit covers only the POST, since a quick operation may wait minutes for the outbox.
+    async fn deliver(&self, self_id: u64, body: Vec<u8>, permit: OwnedSemaphorePermit) {
+        let event = body.clone();
+        let delivery = send_http_post(&self.http, &self.url, &self.secret, self_id, body).await;
+        drop(permit);
+        let operation = match delivery {
+            Ok(operation) => operation,
+            Err(err) => return record_error(&self.errors, err),
+        };
+        clear_last_error(&self.errors);
+        if let Some(op) = operation {
+            self.apply_quick_operation(&event, &op).await;
+        }
+    }
+
+    async fn apply_quick_operation(&self, event: &[u8], op: &serde_json::Value) {
+        let Ok(_permit) = self.quick_operations.try_acquire() else {
+            record_error(&self.errors, "too many pending quick operations".into());
+            return;
+        };
+        let Ok(context) = serde_json::from_slice::<serde_json::Value>(event) else {
+            return;
+        };
+        let resp = run_quick_operation(&self.client, &context, op, &self.style).await;
+        if resp.retcode != 0 {
+            record_error(
+                &self.errors,
+                format!("quick operation failed: {}", resp.message),
+            );
+        }
+    }
 }
 
 async fn run_http_post_workers(
@@ -422,12 +458,7 @@ async fn run_http_post_workers(
                 let Some((self_id, body)) = item else { break };
                 let Ok(permit) = Arc::clone(&sem).acquire_owned().await else { break };
                 let t = target.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    if send_http_post(&t.http, &t.url, &t.secret, self_id, body).await.is_err() {
-                        record_error(&t.errors, "http post delivery failed".into());
-                    }
-                });
+                tokio::spawn(async move { t.deliver(self_id, body, permit).await });
             }
         }
     }
@@ -437,7 +468,7 @@ fn collect_adapters_to_stop(
     running: &mut HashMap<String, RunningAdapter>,
     desired: &[AdapterConfig],
     media_changed: bool,
-) -> Vec<(String, RunningAdapter)> {
+) -> Vec<RunningAdapter> {
     let desired_map: HashMap<&str, &AdapterConfig> =
         desired.iter().map(|a| (a.name.as_str(), a)).collect();
     let names_to_stop: Vec<String> = running
@@ -449,82 +480,99 @@ fn collect_adapters_to_stop(
         .collect();
     names_to_stop
         .into_iter()
-        .filter_map(|name| running.remove(&name).map(|r| (name, r)))
+        .filter_map(|name| running.remove(&name))
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_ws_client_loop(
-    adapter: AdapterConfig,
-    client: ControlClient,
-    media_base: Option<String>,
-    errors: Arc<StdMutex<AdapterErrorState>>,
-    mut event_rx: broadcast::Receiver<String>,
-    mut self_id_rx: watch::Receiver<u64>,
-    mut stop_rx: watch::Receiver<bool>,
-    feed_handle: JoinHandle<()>,
-) {
-    let backoff = Duration::from_millis(adapter.reconnect_ms.max(500));
-    while !*stop_rx.borrow() {
-        let self_id = *self_id_rx.borrow();
-        if self_id > 0 {
-            try_connect_rws(
-                &adapter,
-                &client,
-                self_id,
-                media_base.as_deref(),
-                &errors,
-                &mut event_rx,
-                &mut self_id_rx,
-                &mut stop_rx,
-            )
-            .await;
-        }
-        tokio::select! {
-            _ = stop_rx.changed() => break,
-            _ = sleep(backoff) => {}
-        }
+/// Signals every adapter before waiting, so their grace periods overlap.
+async fn stop_adapters(adapters: Vec<RunningAdapter>) {
+    for adapter in &adapters {
+        adapter.stop_tx.send_replace(true);
     }
-    feed_handle.abort();
+    for adapter in adapters {
+        let _ = adapter.handle.await;
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn try_connect_rws(
-    adapter: &AdapterConfig,
-    client: &ControlClient,
-    self_id: u64,
-    media_base: Option<&str>,
-    errors: &Arc<StdMutex<AdapterErrorState>>,
-    event_rx: &mut broadcast::Receiver<String>,
-    self_id_rx: &mut watch::Receiver<u64>,
-    stop_rx: &mut watch::Receiver<bool>,
+/// Graceful shutdown alone would wait forever for a peer that never finishes its request.
+async fn serve_until_stopped(
+    listener: TcpListener,
+    router: Router,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
-    let Ok(req) = build_rws_request(&adapter.url, &adapter.token, self_id, adapter.role) else {
-        record_error(errors, "invalid websocket request".into());
-        return;
-    };
-    match tokio_tungstenite::connect_async(req).await {
-        Ok((ws, _)) => {
-            pump_rws_connection(
-                ws,
-                client,
-                self_id,
-                adapter.role,
-                media_base,
-                event_rx,
-                self_id_rx,
-                stop_rx,
-            )
-            .await;
-        }
-        Err(err) => record_error(errors, err.to_string()),
+    let mut close_rx = stop_rx.clone();
+    let service = router.into_make_service_with_connect_info::<SocketAddr>();
+    let serving = axum::serve(listener, service)
+        .with_graceful_shutdown(async move { stopped(&mut close_rx).await });
+    tokio::select! {
+        _ = serving => {}
+        () = drained(&mut stop_rx) => {}
     }
+}
+
+struct ReverseLink {
+    adapter: AdapterConfig,
+    client: ControlClient,
+    style: ReplyStyle,
+    errors: Arc<StdMutex<AdapterErrorState>>,
+    self_id_rx: watch::Receiver<u64>,
+    stop_rx: watch::Receiver<bool>,
+}
+
+async fn link_until_stopped(link: ReverseLink, event_rx: broadcast::Receiver<String>) {
+    let mut stop_rx = link.stop_rx.clone();
+    tokio::select! {
+        () = stopped(&mut stop_rx) => {}
+        () = keep_linked(link, event_rx) => {}
+    }
+}
+
+async fn keep_linked(link: ReverseLink, mut event_rx: broadcast::Receiver<String>) {
+    let backoff = Duration::from_millis(link.adapter.reconnect_ms.max(500));
+    loop {
+        let self_id = *link.self_id_rx.borrow();
+        if self_id > 0
+            && let Err(err) = run_reverse_session(&link, self_id, &mut event_rx).await
+        {
+            record_error(&link.errors, err);
+        }
+        sleep(backoff).await;
+    }
+}
+
+async fn run_reverse_session(
+    link: &ReverseLink,
+    self_id: u64,
+    event_rx: &mut broadcast::Receiver<String>,
+) -> Result<(), String> {
+    let adapter = &link.adapter;
+    let req = build_rws_request(&adapter.url, &adapter.token, self_id, adapter.role)
+        .map_err(|()| "invalid websocket request")?;
+    let ws = connect_reverse_ws(req).await?;
+    clear_last_error(&link.errors);
+    let session = ReverseSession {
+        client: link.client.clone(),
+        self_id,
+        role: adapter.role,
+        style: link.style.clone(),
+        self_id_rx: link.self_id_rx.clone(),
+        stop_rx: link.stop_rx.clone(),
+    };
+    pump_rws_connection(ws, session, event_rx).await;
+    Ok(())
 }
 
 fn record_error(errors: &Arc<StdMutex<AdapterErrorState>>, msg: String) {
     if let Ok(mut guard) = errors.lock() {
         guard.count += 1;
         guard.last = Some(msg);
+    }
+}
+
+/// Keeps the count, so the console still shows how often the link failed.
+fn clear_last_error(errors: &Arc<StdMutex<AdapterErrorState>>) {
+    if let Ok(mut guard) = errors.lock() {
+        guard.last = None;
     }
 }
 
@@ -554,7 +602,7 @@ fn compute_media_base(adapters: &[AdapterConfig]) -> Option<String> {
 
 async fn run_adapter_event_feed(
     adapter: AdapterConfig,
-    media_base: Option<String>,
+    style: ReplyStyle,
     mut signal_rx: broadcast::Receiver<HubSignal>,
     self_id_rx: watch::Receiver<u64>,
     ready_rx: watch::Receiver<bool>,
@@ -576,7 +624,7 @@ async fn run_adapter_event_feed(
             res = signal_rx.recv() => match res {
                 Ok(HubSignal::Control(ev)) => {
                     let self_id = *self_id_rx.borrow();
-                    if let Some(payload) = encode_for_adapter(&ev, self_id, media_base.as_deref(), &adapter) {
+                    if let Some(payload) = encode_for_adapter(&ev, self_id, &style, &adapter) {
                         let _ = out_tx.send(payload.to_string());
                     }
                 }
@@ -590,7 +638,7 @@ async fn run_adapter_event_feed(
 fn encode_for_adapter(
     ev: &ControlEvent,
     self_id: u64,
-    media_base: Option<&str>,
+    style: &ReplyStyle,
     adapter: &AdapterConfig,
 ) -> Option<serde_json::Value> {
     match ev {
@@ -598,7 +646,7 @@ fn encode_for_adapter(
             if !adapter.report_self && self_id > 0 && msg.sender_uin == Some(self_id) {
                 return None;
             }
-            encode_message_event(msg, self_id, media_base, adapter.format)
+            encode_message_event(msg, self_id, style.media_base.as_deref(), style.format)
         }
         ControlEvent::Recall {
             onebot_id,
@@ -627,17 +675,14 @@ async fn run_control_pump(
 ) {
     let mut cursor: Option<i32> = None;
     while !*shutdown.borrow() {
-        let Ok(mut stream) = client.subscribe_events(cursor).await else {
+        let Some((mut stream, login)) = subscribe_session(&client, cursor).await else {
             tokio::select! {
                 _ = shutdown.changed() => return,
                 _ = sleep(Duration::from_secs(2)) => continue,
             }
         };
-        if let Ok(ControlData::LoginState(s)) = client.request(ControlCommand::GetLoginState).await
-        {
-            let _ = self_id_tx.send(s.uin.unwrap_or(0));
-            let _ = ready_tx.send(s.session_ready);
-        }
+        self_id_tx.send_replace(login.uin.unwrap_or(0));
+        ready_tx.send_replace(login.session_ready);
         loop {
             tokio::select! {
                 _ = shutdown.changed() => return,
@@ -645,14 +690,14 @@ async fn run_control_pump(
                     Ok(Some(ev)) => {
                         match &ev {
                             ControlEvent::LoginChanged(s) => {
-                                let _ = self_id_tx.send(s.uin.unwrap_or(0));
-                                let _ = ready_tx.send(s.session_ready);
+                                self_id_tx.send_replace(s.uin.unwrap_or(0));
+                                ready_tx.send_replace(s.session_ready);
                             }
                             ControlEvent::StatusChanged(st) => {
                                 if let Some(u) = st.self_uin {
-                                    let _ = self_id_tx.send(u);
+                                    self_id_tx.send_replace(u);
                                 }
-                                let _ = ready_tx.send(st.session_ready);
+                                ready_tx.send_replace(st.session_ready);
                             }
                             ControlEvent::Message(m) => {
                                 cursor = Some(cursor.map_or(m.onebot_id, |c| c.max(m.onebot_id)));
@@ -665,6 +710,18 @@ async fn run_control_pump(
                 }
             }
         }
+        ready_tx.send_replace(false);
+    }
+}
+
+async fn subscribe_session(
+    client: &ControlClient,
+    cursor: Option<i32>,
+) -> Option<(ControlEventStream, LoginStateView)> {
+    let stream = client.subscribe_events(cursor).await.ok()?;
+    match client.request(ControlCommand::GetLoginState).await {
+        Ok(ControlData::LoginState(login)) => Some((stream, *login)),
+        _ => None,
     }
 }
 
@@ -677,13 +734,186 @@ fn now_sec() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use tokio::net::TcpListener;
+    use std::path::Path;
+
+    use futures_util::StreamExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream, UnixListener};
+    use tokio::time::timeout;
 
     use super::*;
 
     async fn free_port() -> u16 {
         let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         l.local_addr().expect("addr").port()
+    }
+
+    fn offline_manager() -> (AdapterManager, watch::Sender<bool>) {
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let client = ControlClient::new("/tmp/nonexistent_cym_stop.sock");
+        let mgr = AdapterManager::new(client, shutdown, control::local_network_sources());
+        (mgr, shutdown_tx)
+    }
+
+    #[tokio::test]
+    async fn reload_ends_open_forward_ws_sessions() {
+        let (mgr, _shutdown_tx) = offline_manager();
+        let port = free_port().await;
+        let forward = AdapterConfig {
+            name: "ws-1".into(),
+            kind: AdapterKind::WsServer,
+            port,
+            ..AdapterConfig::default()
+        };
+        mgr.reload(vec![forward]).await.expect("start ws-1");
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/"))
+            .await
+            .expect("connect");
+
+        mgr.reload(Vec::new()).await.expect("stop ws-1");
+        let end = timeout(Duration::from_secs(1), ws.next())
+            .await
+            .expect("session must end with its adapter");
+        assert!(!matches!(end, Some(Ok(_))));
+    }
+
+    #[tokio::test]
+    async fn stalled_requests_are_cut_so_a_reload_can_finish() {
+        let (mgr, _shutdown_tx) = offline_manager();
+        let port = free_port().await;
+        let http = AdapterConfig {
+            name: "http-1".into(),
+            port,
+            ..AdapterConfig::default()
+        };
+        mgr.reload(vec![http]).await.expect("start http-1");
+        let mut peer = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let head = "POST /get_status HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\n";
+        peer.write_all(head.as_bytes()).await.expect("send head");
+        sleep(Duration::from_millis(200)).await;
+
+        timeout(Duration::from_secs(10), mgr.reload(Vec::new()))
+            .await
+            .expect("reload must not wait for the peer")
+            .expect("stop http-1");
+        let mut status_line = [0; 12];
+        timeout(Duration::from_secs(2), peer.read_exact(&mut status_line))
+            .await
+            .expect("answered")
+            .expect("status line");
+        assert_eq!(&status_line, b"HTTP/1.1 503");
+    }
+
+    #[tokio::test]
+    async fn reload_abandons_a_reverse_peer_that_never_answers_the_handshake() {
+        let (mgr, _shutdown_tx) = offline_manager();
+        mgr.self_id_tx.send_replace(10001);
+        let silent = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let reverse = AdapterConfig {
+            name: "rws-1".into(),
+            kind: AdapterKind::WsClient,
+            url: format!("ws://{}/", silent.local_addr().expect("addr")),
+            ..AdapterConfig::default()
+        };
+        mgr.reload(vec![reverse]).await.expect("start rws-1");
+        let _peer = silent.accept().await.expect("dialled");
+
+        timeout(Duration::from_secs(2), mgr.reload(Vec::new()))
+            .await
+            .expect("reload must not wait for the handshake")
+            .expect("stop rws-1");
+    }
+
+    async fn post_receiver(posts: Arc<Semaphore>, answer: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let reply = move || {
+            posts.add_permits(1);
+            async move { answer }
+        };
+        let app = Router::new().route("/", axum::routing::post(reply));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/")
+    }
+
+    fn post_target(url: String, sock: &Path) -> HttpPostTarget {
+        HttpPostTarget {
+            http: http_post_client(),
+            url,
+            secret: String::new(),
+            errors: Arc::default(),
+            client: ControlClient::new(sock),
+            style: ReplyStyle::default(),
+            quick_operations: Arc::new(Semaphore::new(MAX_PENDING_QUICK_OPERATIONS)),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delivered_post_drops_the_last_error() {
+        let url = post_receiver(Arc::new(Semaphore::new(0)), "").await;
+        let target = post_target(url, Path::new("/tmp/nonexistent_cym_mgr.sock"));
+        record_error(&target.errors, "refused".into());
+        let permit = Arc::new(Semaphore::new(1)).acquire_owned().await;
+        let body = br#"{"post_type":"message"}"#.to_vec();
+        target.deliver(1, body, permit.expect("permit")).await;
+        let errors = target.errors.lock().expect("errors");
+        assert_eq!((errors.count, errors.last.as_deref()), (1, None));
+    }
+
+    #[tokio::test]
+    async fn unanswered_quick_operations_leave_room_for_further_posts() {
+        let sock = std::env::temp_dir().join(format!("cym_mgr_quick_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let _silent_engine = UnixListener::bind(&sock).expect("bind");
+        let posts = Arc::new(Semaphore::new(0));
+        let url = post_receiver(Arc::clone(&posts), r#"{"reply":"hi"}"#).await;
+        let target = post_target(url, &sock);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let (post_tx, post_rx) = mpsc::channel(HTTP_POST_QUEUE_CAP);
+        tokio::spawn(run_http_post_workers(post_rx, target, stop_rx));
+
+        let event = br#"{"post_type":"message","message_type":"private","user_id":7}"#;
+        for _ in 0..20 {
+            post_tx.send((1, event.to_vec())).await.expect("queued");
+        }
+        let _all_posted = timeout(Duration::from_secs(5), posts.acquire_many(20))
+            .await
+            .expect("every event must be posted")
+            .expect("open semaphore");
+    }
+
+    #[tokio::test]
+    async fn a_reconnected_reverse_link_drops_its_last_error() {
+        let (mgr, _shutdown_tx) = offline_manager();
+        mgr.self_id_tx.send_replace(10001);
+        let port = free_port().await;
+        let reverse = AdapterConfig {
+            name: "rws-1".into(),
+            kind: AdapterKind::WsClient,
+            url: format!("ws://127.0.0.1:{port}/"),
+            reconnect_ms: 500,
+            ..AdapterConfig::default()
+        };
+        mgr.reload(vec![reverse]).await.expect("start rws-1");
+        sleep(Duration::from_millis(200)).await;
+        assert!(mgr.statuses().await[0].last_error.is_some());
+
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
+        let (peer, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("redialled")
+            .expect("accept");
+        let _ws = tokio_tungstenite::accept_async(peer)
+            .await
+            .expect("handshake");
+        sleep(Duration::from_millis(200)).await;
+        let status = mgr.statuses().await.remove(0);
+        assert_eq!(status.last_error, None);
+        assert!(status.error_count > 0);
     }
 
     #[tokio::test]
@@ -715,7 +945,6 @@ mod tests {
             .expect("http1");
         assert_eq!(ok1.status(), 200);
 
-        // Invalid reload must be rejected without stopping http-1.
         let invalid = AdapterConfig {
             name: "".into(),
             ..a1.clone()
@@ -728,7 +957,6 @@ mod tests {
             .expect("still running");
         assert_eq!(still_ok.status(), 200);
 
-        // Move http-1 from port1 to port2; port1 must be released and media_base updated.
         let a2 = AdapterConfig { port: port2, ..a1 };
         mgr.reload(vec![a2]).await.expect("rebind http-1");
         assert_eq!(

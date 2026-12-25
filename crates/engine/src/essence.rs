@@ -1,5 +1,3 @@
-//! Group essence messages: set and remove, list, and gray-tip link parsing.
-
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -29,7 +27,6 @@ pub(crate) struct EssenceLink {
     pub user_uids: Vec<String>,
 }
 
-/// Sets or removes a group essence message with the host's own msgSeq and msgRandom.
 pub async fn execute_essence_op(
     store: &EngineStore,
     bridge: &BridgeHandle,
@@ -49,6 +46,23 @@ pub async fn execute_essence_op(
         Ok(req) => svc_ack(bridge, "group", method, vec![req]).await,
         Err(reply) => reply,
     }
+}
+
+/// Removes an essence message by its host keys, so it works for messages never stored locally.
+pub(crate) async fn remove_by_seq(
+    bridge: &BridgeHandle,
+    group_id: u64,
+    msg_seq: &str,
+    msg_random: &str,
+) -> ControlReply {
+    let record = json!({ "msgSeq": msg_seq, "msgRandom": msg_random });
+    let Some(req) = digest_fields(group_id, &record) else {
+        return err(
+            ErrorCode::InvalidArgument,
+            "msg_seq and msg_random must be host message numbers",
+        );
+    };
+    svc_ack(bridge, "group", "removeGroupEssence", vec![req]).await
 }
 
 async fn digest_req(
@@ -404,6 +418,37 @@ mod tests {
         assert!(called(&log, "removeGroupEssence").is_empty());
         tasks.iter().for_each(tokio::task::JoinHandle::abort);
         let _ = std::fs::remove_file(&db);
+    }
+
+    fn accepting_host(_fn_name: &str, _args: &[Value]) -> Value {
+        json!({ "errCode": 0, "errMsg": "", "result": { "errorCode": 0, "wording": "" } })
+    }
+
+    #[tokio::test]
+    async fn removal_by_seq_needs_no_local_message() {
+        let (bridge, log, tasks) = scripted_bridge("essence_by_seq", accepting_host).await;
+        for seq in ["0", "abc"] {
+            let refused = remove_by_seq(&bridge, 555, seq, "5").await;
+            assert!(
+                matches!(
+                    refused,
+                    ControlReply::Err {
+                        code: ErrorCode::InvalidArgument,
+                        ..
+                    }
+                ),
+                "{refused:?}"
+            );
+        }
+        let removed = remove_by_seq(&bridge, 555, "1234", "3000000001").await;
+        assert_eq!(removed, ControlReply::Ok(ControlData::Ack));
+        assert_eq!(
+            called(&log, "removeGroupEssence"),
+            vec![vec![
+                json!({ "groupCode": "555", "msgRandom": 3_000_000_001_u64, "msgSeq": 1234 })
+            ]]
+        );
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
     }
 
     #[test]

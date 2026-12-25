@@ -83,7 +83,6 @@ fn attach_conversation_fields(payload: &mut Value, msg: &MessageView, post_type:
     }
 }
 
-/// Encodes all 13 OneBot v11 notice event variants.
 pub fn encode_notice_event(notice: &NoticeEvent, self_id: u64, now_sec: i64) -> Value {
     let mut base = json!({
         "time": now_sec,
@@ -236,7 +235,6 @@ fn encode_notice_body_misc(notice: &NoticeEvent) -> Value {
     }
 }
 
-/// Encodes OneBot v11 friend and group request events.
 pub fn encode_request_event(req: &RequestEvent, self_id: u64, now_sec: i64) -> Value {
     match req {
         RequestEvent::Friend {
@@ -272,7 +270,6 @@ pub fn encode_request_event(req: &RequestEvent, self_id: u64, now_sec: i64) -> V
     }
 }
 
-/// Encodes a OneBot v11 recall notice event.
 pub fn encode_recall_event(
     onebot_id: i32,
     conversation: ConversationId,
@@ -299,7 +296,6 @@ pub fn encode_recall_event(
     }
 }
 
-/// Encodes a OneBot v11 lifecycle connect meta event.
 pub fn encode_lifecycle_connect(self_id: u64, now_sec: i64) -> Value {
     json!({
         "time": now_sec,
@@ -310,7 +306,6 @@ pub fn encode_lifecycle_connect(self_id: u64, now_sec: i64) -> Value {
     })
 }
 
-/// Encodes a OneBot v11 meta heartbeat event.
 pub fn encode_heartbeat_event(self_id: u64, interval_ms: u64, online: bool, now_sec: i64) -> Value {
     json!({
         "time": now_sec,

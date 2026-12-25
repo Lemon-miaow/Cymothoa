@@ -1,6 +1,8 @@
 use bridge::{ChatType, Peer};
 use serde::{Deserialize, Serialize};
 
+use crate::extra_actions::ShareTarget;
+
 /// Deterministic conversation identifier keyed by real group ID or friend UIN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -118,6 +120,9 @@ pub enum MessageSegment {
         face_type: u32,
         #[serde(default)]
         text: Option<String>,
+        /// The rolled value of a dice or rock-paper-scissors face.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_id: Option<String>,
     },
     MarketFace {
         package_id: u32,
@@ -142,7 +147,7 @@ pub enum MessageSegment {
 }
 
 impl MessageSegment {
-    /// The image's file name when it is the host's `<md5>.<ext>` form, the only sender name safe to use as a key.
+    /// The image's file name if in the host's `<md5>.<ext>` form, the only sender-given name safe as a key.
     pub fn md5_image_name(&self) -> Option<&str> {
         let Self::Image {
             file_name,
@@ -201,6 +206,11 @@ pub enum OutSegment {
         key: String,
         summary: Option<String>,
     },
+    Dice,
+    Rps,
+    Contact {
+        target: ShareTarget,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +218,7 @@ pub enum OutSegment {
 pub enum ForwardNode {
     Existing { message_id: i32 },
     Custom { content: Vec<OutSegment> },
+    Nested { nodes: Vec<ForwardNode> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +254,20 @@ pub struct MessageView {
     pub msg_time_ms: i64,
     pub segments: Vec<MessageSegment>,
     pub recalled: bool,
+}
+
+/// One entry of the host's recent chat list; `latest` is absent when its last message could not be fetched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentContactView {
+    pub latest: Option<MessageView>,
+    pub peer_uin: String,
+    pub peer_name: String,
+    pub remark: String,
+    pub chat_type: u32,
+    pub msg_id: String,
+    pub msg_time: String,
+    pub send_nick_name: String,
+    pub send_member_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,10 +315,14 @@ pub struct FriendInfo {
     pub remark: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupInfo {
     pub group_id: u64,
     pub group_name: String,
+    #[serde(default)]
+    pub remark: String,
+    #[serde(default)]
+    pub all_shut: bool,
     pub member_count: u32,
     pub max_member_count: u32,
 }

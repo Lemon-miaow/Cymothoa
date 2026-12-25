@@ -25,14 +25,23 @@ pub enum MessageAction {
         emoji_id: String,
         #[serde(default)]
         emoji_type: Option<String>,
+        #[serde(default = "emoji_like_page_default")]
+        count: u32,
+        /// Paging cursor from the previous reply; empty asks for the first page.
+        #[serde(default)]
+        cookie: String,
+    },
+    /// Counts every reaction on one group message.
+    ListEmojiLikes {
+        onebot_id: i32,
     },
     ForwardSingle {
         onebot_id: i32,
         dst: ConversationId,
     },
     SendPoke {
-        group_id: Option<u64>,
-        user_id: u64,
+        conversation: ConversationId,
+        target_id: u64,
     },
     SetInputStatus {
         user_id: u64,
@@ -43,11 +52,18 @@ pub enum MessageAction {
     },
 }
 
+fn emoji_like_page_default() -> u32 {
+    20
+}
+
 /// Account, friend, profile, ticket, and cache maintenance commands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AccountAction {
     GetStrangerInfo {
+        user_id: u64,
+    },
+    GetUserStatus {
         user_id: u64,
     },
     SendLike {
@@ -72,6 +88,8 @@ pub enum AccountAction {
         email: String,
         college: String,
         personal_note: String,
+        #[serde(default)]
+        sex: Option<u32>,
     },
     SetSelfAvatar {
         path_or_url: String,
@@ -94,6 +112,10 @@ pub enum AccountAction {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum GroupExtAction {
     GetGroupInfo {
+        group_id: u64,
+    },
+    /// Adds the host's extended record to the basic group information.
+    GetGroupInfoEx {
         group_id: u64,
     },
     SetWholeBan {
@@ -123,7 +145,11 @@ pub enum GroupExtAction {
     GetShutList {
         group_id: u64,
     },
-    GetSystemMsg,
+    /// `doubt` lists the requests the host folded away as suspicious.
+    GetSystemMsg {
+        #[serde(default)]
+        doubt: bool,
+    },
     GetEssenceList {
         group_id: u64,
     },
@@ -132,6 +158,12 @@ pub enum GroupExtAction {
     },
     DeleteEssence {
         onebot_id: i32,
+    },
+    /// Removes an entry of the essence list whose message was never stored locally.
+    DeleteEssenceBySeq {
+        group_id: u64,
+        msg_seq: String,
+        msg_random: String,
     },
     GetNotice {
         group_id: u64,
@@ -184,7 +216,8 @@ pub enum FileAction {
     DeleteFile {
         group_id: u64,
         file_id: String,
-        busid: i32,
+        #[serde(default)]
+        busid: Option<i32>,
     },
     MoveFile {
         group_id: u64,

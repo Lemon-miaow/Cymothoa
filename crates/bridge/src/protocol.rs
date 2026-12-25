@@ -8,7 +8,7 @@ pub const BOOTSTRAP_REQUEST_BYTE: u8 = b'B';
 /// Prefix byte starting an NDJSON session frame.
 pub const SESSION_FIRST_BYTE: u8 = b'{';
 
-/// Maximum allowed bytes for a single incoming NDJSON frame.
+/// Maximum allowed bytes for a single NDJSON frame in either direction.
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 const MAX_BOOTSTRAP_BYTES: usize = 256 * 1024;
@@ -17,8 +17,6 @@ const MAX_BOOTSTRAP_BYTES: usize = 256 * 1024;
 pub enum BridgeError {
     #[error("bootstrap payload exceeds 256 KiB limit ({0} bytes)")]
     ScriptTooLarge(usize),
-    #[error("incoming frame exceeds {MAX_LINE_BYTES} byte limit ({0} bytes)")]
-    LineTooLong(usize),
     #[error("unexpected connection prefix byte: 0x{0:02x}")]
     UnexpectedFirstByte(u8),
     #[error("bridge session disconnected")]
@@ -119,6 +117,9 @@ pub enum BridgeEvent {
     InputStatus {
         raw: Value,
     },
+    /// Raised by the server when the active bridge session closes; never read from the wire.
+    #[serde(skip)]
+    Disconnected,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -173,7 +174,10 @@ pub enum RpcCall {
     },
     GetSelfInfo,
     GetFriends,
-    GetGroups,
+    GetGroups {
+        #[serde(default)]
+        force: bool,
+    },
     GetGroupMembers {
         group_code: String,
         #[serde(default)]

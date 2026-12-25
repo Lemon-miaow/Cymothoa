@@ -39,6 +39,14 @@ pub fn screen_target(cfg: &CymothoaConfig) -> ScreenTarget<'_> {
     }
 }
 
+/// Longest text a single input command may carry on the host.
+pub fn max_text_chars(target: ScreenTarget<'_>) -> usize {
+    match target {
+        ScreenTarget::X11 { .. } => MAX_TYPED_CHARS,
+        ScreenTarget::Adb { .. } => MAX_ADB_TEXT_CHARS,
+    }
+}
+
 /// Captures one PNG frame of the host screen.
 pub async fn capture_png(target: ScreenTarget<'_>) -> Option<Vec<u8>> {
     let cmd = match target {

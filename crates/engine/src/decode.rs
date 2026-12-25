@@ -125,7 +125,7 @@ pub fn decode_raw_message(raw: &Value) -> Result<DecodedMessage, EngineError> {
     })
 }
 
-/// Decodes one record of a forward card into a node plus its sender uid; card records may carry any chat type.
+/// Decodes one forward card record into a node plus its sender uid; records may carry any chat type.
 pub fn decode_forward_record(raw: &Value) -> Option<(ForwardNodeView, String)> {
     let native_msg_id = parse_u64_field(raw, "msgId")?;
     let elements = raw
@@ -154,7 +154,7 @@ pub fn encode_out_elements(
     image_meta: &HashMap<String, ImageMeta>,
     video_meta: &HashMap<String, VideoMeta>,
     record_secs: &HashMap<String, u32>,
-) -> Vec<Value> {
+) -> Result<Vec<Value>, EngineError> {
     let mut out = Vec::with_capacity(segments.len());
     for seg in segments {
         if let Some(el) = encode_single_segment(
@@ -164,11 +164,11 @@ pub fn encode_out_elements(
             image_meta,
             video_meta,
             record_secs,
-        ) {
+        )? {
             out.push(el);
         }
     }
-    out
+    Ok(out)
 }
 
 fn encode_single_segment(
@@ -178,39 +178,37 @@ fn encode_single_segment(
     image_meta: &HashMap<String, ImageMeta>,
     video_meta: &HashMap<String, VideoMeta>,
     record_secs: &HashMap<String, u32>,
-) -> Option<Value> {
-    match seg {
+) -> Result<Option<Value>, EngineError> {
+    let element = match seg {
         OutSegment::At { uin, all } => {
             let target = if *all {
                 AtTarget::All
             } else {
                 AtTarget::Member(*uin)
             };
-            Some(encode_at_segment(target, uin_to_uid))
+            encode_at_segment(target, uin_to_uid)
         }
-        OutSegment::Reply { .. } => reply_native_id.map(|id| {
-            json!({
-                "elementType": 7, "elementId": "",
-                "replyElement": { "replayMsgId": id.to_string(), "replayMsgSeq": "0" }
-            })
-        }),
+        OutSegment::Reply { .. } => return Ok(reply_native_id.map(encode_reply_segment)),
         OutSegment::Image {
             path_or_url,
             summary,
             sub_type,
-        } => Some(encode_pic_segment(
-            path_or_url,
-            summary.as_deref(),
-            *sub_type,
-            image_meta,
-        )),
-        OutSegment::Video { path_or_url } => Some(encode_video_segment(path_or_url, video_meta)),
-        OutSegment::Record { path_or_url } => Some(encode_record_segment(path_or_url, record_secs)),
-        other => encode_plain_segment(other),
-    }
+        } => encode_pic_segment(path_or_url, summary.as_deref(), *sub_type, image_meta),
+        OutSegment::Video { path_or_url } => encode_video_segment(path_or_url, video_meta),
+        OutSegment::Record { path_or_url } => encode_record_segment(path_or_url, record_secs),
+        other => encode_plain_segment(other)?,
+    };
+    Ok(Some(element))
 }
 
-fn encode_plain_segment(seg: &OutSegment) -> Option<Value> {
+fn encode_reply_segment(native_msg_id: u64) -> Value {
+    json!({
+        "elementType": 7, "elementId": "",
+        "replyElement": { "replayMsgId": native_msg_id.to_string(), "replayMsgSeq": "0" }
+    })
+}
+
+fn encode_plain_segment(seg: &OutSegment) -> Result<Value, EngineError> {
     let element = match seg {
         OutSegment::Text { text } => json!({
             "elementType": 1, "elementId": "",
@@ -240,9 +238,30 @@ fn encode_plain_segment(seg: &OutSegment) -> Option<Value> {
                 "faceName": summary.as_deref().unwrap_or(MARKET_FACE_DEFAULT_NAME),
             }
         }),
-        _ => return None,
+        OutSegment::Dice => encode_animated_face(358, "[骰子]", "33"),
+        OutSegment::Rps => encode_animated_face(359, "[包剪锤]", "34"),
+        OutSegment::At { .. }
+        | OutSegment::Reply { .. }
+        | OutSegment::Image { .. }
+        | OutSegment::Video { .. }
+        | OutSegment::Record { .. }
+        | OutSegment::Contact { .. } => {
+            return Err(EngineError::Decode(
+                "segment must be resolved before it is encoded".into(),
+            ));
+        }
     };
-    Some(element)
+    Ok(element)
+}
+
+fn encode_animated_face(face_index: u32, text: &str, sticker_id: &str) -> Value {
+    json!({
+        "elementType": 6, "elementId": "",
+        "faceElement": {
+            "faceIndex": face_index, "faceType": 3, "faceText": text, "packId": "1",
+            "stickerId": sticker_id, "sourceType": 1, "stickerType": 2, "surpriseId": "",
+        }
+    })
 }
 
 fn encode_pic_segment(
@@ -351,7 +370,7 @@ fn decode_chat_type(raw: u64) -> Result<ChatType, EngineError> {
     }
 }
 
-fn decode_element(el: &Value, root_msg_id: u64) -> Option<MessageSegment> {
+pub(crate) fn decode_element(el: &Value, root_msg_id: u64) -> Option<MessageSegment> {
     let el_type = el.get("elementType").and_then(Value::as_u64)?;
     let el_id = field_str(el, "elementId").unwrap_or_default();
     match el_type {
@@ -506,6 +525,7 @@ fn decode_face(face: &Value) -> Option<MessageSegment> {
         id,
         face_type,
         text,
+        result_id: field_str(face, "resultId").filter(|s| !s.is_empty()),
     })
 }
 
@@ -667,6 +687,18 @@ mod tests {
     }
 
     #[test]
+    fn a_rolled_face_keeps_its_result() {
+        let rolled = |face: Value| match decode_face(&face) {
+            Some(MessageSegment::Face { result_id, .. }) => result_id,
+            other => panic!("expected a face: {other:?}"),
+        };
+        let dice = json!({ "faceIndex": 358, "faceType": 3, "resultId": "5" });
+        assert_eq!(rolled(dice).as_deref(), Some("5"));
+        let plain = json!({ "faceIndex": 14, "faceType": 1, "resultId": "" });
+        assert_eq!(rolled(plain), None);
+    }
+
+    #[test]
     fn decodes_face_video_and_non_multimsg_ark_json() {
         let raw = json!({
             "msgId": "42", "chatType": 2, "peerUid": "1", "senderUid": "u1", "msgTime": "1700000000",
@@ -779,7 +811,8 @@ mod tests {
             &meta,
             &HashMap::new(),
             &HashMap::new(),
-        );
+        )
+        .expect("encode");
         assert_eq!(els[0]["picElement"]["picWidth"], 64);
         assert_eq!(els[0]["picElement"]["picType"], 2000);
         assert_eq!(els[0]["picElement"]["fileName"], "cat.gif");
@@ -797,8 +830,29 @@ mod tests {
             },
         ];
         let (no_uids, no_images, no_videos) = (HashMap::new(), HashMap::new(), HashMap::new());
-        let els = encode_out_elements(&voices, None, &no_uids, &no_images, &no_videos, &secs);
+        let els = encode_out_elements(&voices, None, &no_uids, &no_images, &no_videos, &secs)
+            .expect("encode");
         assert_eq!(els[0]["pttElement"]["duration"], 7);
         assert!(els[1]["pttElement"].get("duration").is_none());
+    }
+
+    #[test]
+    fn dice_and_rps_encode_as_animated_faces_and_an_unresolved_contact_fails() {
+        let encode = |segment: OutSegment| {
+            let (uids, images, videos) = (HashMap::new(), HashMap::new(), HashMap::new());
+            encode_out_elements(&[segment], None, &uids, &images, &videos, &HashMap::new())
+        };
+        let dice = encode(OutSegment::Dice).expect("dice");
+        assert_eq!(dice[0]["elementType"], 6);
+        assert_eq!(dice[0]["faceElement"]["faceIndex"], 358);
+        assert_eq!(dice[0]["faceElement"]["faceType"], 3);
+        assert_eq!(dice[0]["faceElement"]["stickerId"], "33");
+        let rps = encode(OutSegment::Rps).expect("rps");
+        assert_eq!(rps[0]["faceElement"]["faceIndex"], 359);
+        assert_eq!(rps[0]["faceElement"]["stickerId"], "34");
+        let contact = encode(OutSegment::Contact {
+            target: control::ShareTarget::Group { group_id: 77 },
+        });
+        assert!(contact.is_err());
     }
 }

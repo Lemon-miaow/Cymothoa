@@ -42,6 +42,7 @@ final class KernelEvents extends ProxyHandler {
             case "onGroupEssenceListChange": bridge.emitRaw("group_essence_change", field("groupCode", args[0])); break;
             case "onGetGroupBulletinListResult": bulletinList(args); break;
             case "onBuddyReqChange": bridge.emitRaw("buddy_req", args[0]); break;
+            case "onDoubtBuddyReqChange": bridge.doubtBuddyReqs.publish(Trees.object(Marshal.toTree(args[0]))); break;
             default: break;
         }
     }

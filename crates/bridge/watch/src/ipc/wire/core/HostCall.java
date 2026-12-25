@@ -25,9 +25,12 @@ public final class HostCall {
 
     public static HostCall start(Object target, String label, String name, List<?> args) throws Exception {
         if (target == null) {
-            throw new HostException("host method unavailable: " + label);
+            throw HostException.unavailable(label);
         }
         List<Method> candidates = Reflect.methods(target.getClass(), name);
+        if (candidates.isEmpty()) {
+            throw HostException.unavailable(label);
+        }
         IllegalArgumentException mismatch = null;
         for (boolean withCallback : new boolean[] {false, true}) {
             for (Method m : candidates) {
@@ -47,7 +50,7 @@ public final class HostCall {
         if (mismatch != null) {
             throw new HostException("bad arguments for " + label + ": " + mismatch.getMessage());
         }
-        throw new HostException("host method unavailable: " + label);
+        throw new HostException("no " + label + " overload takes " + args.size() + " arguments");
     }
 
     private static HostCall invoke(Object target, String label, Method m, Object[] args, boolean withCallback)
@@ -58,6 +61,7 @@ public final class HostCall {
             return call;
         }
         Class<?> callbackType = m.getParameterTypes()[args.length - 1];
+        CallbackShape.requireNames(label, callbackType.getSimpleName());
         HostCall call = new HostCall(label, callbackType.getSimpleName());
         args[args.length - 1] = ProxyHandler.create(callbackType, call.new Reply());
         Reflect.invoke(m, target, args);

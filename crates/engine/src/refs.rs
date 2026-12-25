@@ -83,7 +83,7 @@ async fn reply_by_seq(
     persist_group_msg_by_seq(store, bridge, group_id, seq).await
 }
 
-/// Fetches a group message by seq and stores it without resolving its own references or emitting events.
+/// Fetches and quietly stores a group message by seq, leaving its own references unresolved.
 async fn persist_group_msg_by_seq(
     store: &EngineStore,
     bridge: &BridgeHandle,
@@ -111,11 +111,8 @@ async fn persist_group_msg_by_seq(
     if decoded.sender_uin.is_none() {
         decoded.sender_uin = resolve_uid_to_uin(store, bridge, &decoded.sender_uid).await;
     }
-    let conversation = ConversationId::Group { group_id };
-    let (view, _) = store
-        .messages()
-        .save_if_new(&decoded.into_new_message(conversation))
-        .ok()?;
+    let quoted = decoded.into_new_message(ConversationId::Group { group_id });
+    let view = store.messages().save(&quoted).ok()?;
     Some(view.onebot_id)
 }
 
@@ -180,7 +177,7 @@ mod tests {
         let store = EngineStore::open(&base.join("engine.redb")).expect("open");
         let (server, bridge, _ev) = bridge::BridgeServer::bind(base.join("b.sock")).expect("bind");
         drop(server);
-        let (target, _) = store.messages().save_if_new(&stored_msg(99)).expect("save");
+        let target = store.messages().save(&stored_msg(99)).expect("save");
         store
             .identities()
             .put(&[("u_bob".into(), 223_344)])
@@ -215,6 +212,7 @@ mod tests {
 
         let fetched = store.messages().onebot_id_for_native(500).expect("lookup");
         assert!(fetched.is_some());
+        assert!(!store.announced().contains(500).expect("quiet"));
         assert_eq!(onebot_id_of(&segs[0]), fetched);
         assert_eq!(onebot_id_of(&segs[1]), None);
         let calls = log.lock().expect("log").clone();

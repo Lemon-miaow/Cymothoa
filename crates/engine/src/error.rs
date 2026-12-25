@@ -17,6 +17,8 @@ pub enum EngineError {
     ForwardNodesExceeded(usize),
     #[error("media file exceeds size limit ({0} bytes)")]
     MediaTooLarge(u64),
+    #[error("one request may upload at most {0} files")]
+    TooManyFiles(usize),
     #[error("not ready: {0}")]
     NotReady(String),
     #[error("not found: {0}")]

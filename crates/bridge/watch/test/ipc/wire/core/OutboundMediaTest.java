@@ -54,7 +54,6 @@ final class OutboundMediaTest {
         equal(6L, out.get("fileSize"), "size");
         equal(true, out.get("original"), "original flag");
         equal(4, out.get("picWidth"), "engine fields kept");
-        check(!new File(src).exists(), "upload discarded");
     }
 
     private static void voiceGetsTheWatchRecordingShape(File root) throws Exception {
@@ -70,7 +69,6 @@ final class OutboundMediaTest {
         equal(1, out.get("formatType"), "silk");
         equal(2, out.get("voiceType"), "voice type");
         check(!((List<?>) out.get("waveAmplitudes")).isEmpty(), "waveform present");
-        check(!new File(src).exists(), "upload discarded");
         String amr = f.upload("amr", "#!AMR\n0000");
         Map<String, Object> amrOut = inner(f.media.prepare(element(4, "pttElement",
                 Collections.<String, Object>singletonMap("filePath", amr))), "pttElement");
@@ -98,7 +96,6 @@ final class OutboundMediaTest {
         equal(md5("frames"), out.get("videoMd5"), "video md5");
         equal(2, out.get("fileFormat"), "mp4 format");
         equal(3, out.get("fileTime"), "duration kept");
-        check(!new File(src).exists() && !new File(thumbSrc).exists(), "uploads discarded");
     }
 
     private static void filesUploadFromTheRelayedCopy(File root) throws Exception {
@@ -115,7 +112,6 @@ final class OutboundMediaTest {
         equal(md5("paper"), out.get("fileMd5"), "md5");
         equal(5L, out.get("fileSize"), "size");
         check(f.kernel.requests.isEmpty(), "no send path needed");
-        check(new File(src).exists(), "relayed copy kept for the upload");
     }
 
     private static void refusesUnplaceableMedia(File root) throws Exception {
@@ -126,7 +122,6 @@ final class OutboundMediaTest {
         String src = f.upload("jpg", "x");
         raises(HostException.class, "send path", () -> f.media.prepare(element(2, "picElement",
                 Collections.<String, Object>singletonMap("sourcePath", src))), "kernel without a path");
-        check(new File(src).exists(), "upload kept when the send cannot be prepared");
     }
 
     private static void reusesPlacedCopies(File root) throws Exception {
@@ -167,7 +162,7 @@ final class OutboundMediaTest {
         Fixture(File root, String name) {
             relay = new FileRelay(new File(root, name + "-uploads"));
             kernel = new FakeKernel(new File(root, name + "-kernel"));
-            media = new OutboundMedia(kernel, relay);
+            media = new OutboundMedia(kernel);
         }
 
         String upload(String ext, String content) throws Exception {

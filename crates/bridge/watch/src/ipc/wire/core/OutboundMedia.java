@@ -40,11 +40,9 @@ public final class OutboundMedia {
     private static final List<Integer> WAVE = Arrays.asList(0, 18, 9, 23, 16, 17, 16, 15, 44, 17, 24, 20, 14, 15, 17);
 
     private final Kernel kernel;
-    private final FileRelay uploads;
 
-    public OutboundMedia(Kernel kernel, FileRelay uploads) {
+    public OutboundMedia(Kernel kernel) {
         this.kernel = kernel;
-        this.uploads = uploads;
     }
 
     public static boolean handles(long elementType) {
@@ -79,7 +77,6 @@ public final class OutboundMedia {
         int sub = (int) Trees.number(in, "picSubType", 0);
         String origin = place(src, kernel.sendPath(ELEMENT_PIC, sub, md5, name, ORIGIN, 0));
         place(src, kernel.sendPath(ELEMENT_PIC, sub, md5, name, THUMB, PIC_THUMB_SIZE));
-        uploads.discard(src);
         Map<String, Object> out = new LinkedHashMap<>(in);
         out.put("sourcePath", origin);
         out.put("fileName", name);
@@ -93,7 +90,6 @@ public final class OutboundMedia {
         String src = required(in, "filePath");
         String md5 = kernel.fileMd5(src);
         String placed = place(src, kernel.sendPath(ELEMENT_PTT, PTT_SUB_TYPE, md5, new File(src).getName(), ORIGIN, 0));
-        uploads.discard(src);
         Map<String, Object> out = new LinkedHashMap<>(in);
         out.put("fileName", new File(placed).getName());
         out.put("filePath", placed);
@@ -116,7 +112,6 @@ public final class OutboundMedia {
         String md5 = kernel.fileMd5(src);
         String placed = place(src, kernel.sendPath(ELEMENT_VIDEO, 0, md5, name(in, src), ORIGIN, 0));
         String placedName = new File(placed).getName();
-        uploads.discard(src);
         Map<String, Object> out = new LinkedHashMap<>(in);
         out.put("filePath", placed);
         out.put("fileName", placedName);
@@ -128,7 +123,6 @@ public final class OutboundMedia {
         if (thumbSrc instanceof String && !((String) thumbSrc).isEmpty()) {
             String thumbMd5 = kernel.fileMd5((String) thumbSrc);
             String thumb = place((String) thumbSrc, kernel.sendPath(ELEMENT_VIDEO, 0, md5, placedName, THUMB, 0));
-            uploads.discard((String) thumbSrc);
             out.put("thumbPath", Collections.singletonMap("0", thumb));
             out.put("thumbMd5", thumbMd5);
             out.put("thumbSize", new File(thumb).length());
@@ -136,7 +130,7 @@ public final class OutboundMedia {
         return out;
     }
 
-    // Files upload from their own path, so the relayed copy stays until the upload directory ages it out.
+    // The kernel uploads a file from its own path, so the relayed copy must last until the send settles.
     private Map<String, Object> file(Map<String, Object> in) throws Exception {
         String src = required(in, "filePath");
         Map<String, Object> out = new LinkedHashMap<>(in);

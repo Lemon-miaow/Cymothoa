@@ -2,18 +2,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use control::{
-    AdapterConfig, AdapterRuntimeStatus, ControlClient, CymothoaConfig, OneBotConfig,
-    fill_listener_tokens,
+    AdapterConfig, AdapterRuntimeStatus, ControlClient, CymothoaConfig, MessageFormat,
+    OneBotConfig, fill_listener_tokens,
 };
-use onebot::{AdapterManager, dispatch_action};
+use onebot::{AdapterManager, ReplyStyle, dispatch_action};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use webui::hooks::{ActionRunner, BoxFuture, NetworkAdmin};
 
+use crate::load_config_strict;
+
 /// Bridges WebUI `/network` adapter edits to `AdapterManager` and atomic `config.toml` saves.
+#[derive(Clone)]
 pub struct LiveNetworkAdmin {
     manager: AdapterManager,
-    config: Arc<Mutex<CymothoaConfig>>,
+    /// Adapters as last read from or written to `config.toml`.
+    saved: Arc<Mutex<Vec<AdapterConfig>>>,
     config_path: Option<PathBuf>,
     generated_token: String,
 }
@@ -21,16 +25,29 @@ pub struct LiveNetworkAdmin {
 impl LiveNetworkAdmin {
     pub fn new(
         manager: AdapterManager,
-        config: CymothoaConfig,
+        saved: Vec<AdapterConfig>,
         config_path: Option<PathBuf>,
         generated_token: String,
     ) -> Self {
         Self {
             manager,
-            config: Arc::new(Mutex::new(config)),
+            saved: Arc::new(Mutex::new(saved)),
             config_path,
             generated_token,
         }
+    }
+
+    async fn reload_and_save(&self, adapters: Vec<AdapterConfig>) -> Result<(), String> {
+        let mut saved = self.saved.lock().await;
+        let Some(path) = &self.config_path else {
+            return self.manager.reload(adapters).await;
+        };
+        let mut config = load_with_adapters(path, &saved, &self.generated_token)?;
+        self.manager.reload(adapters.clone()).await?;
+        config.onebot.adapters = Some(adapters.clone());
+        save_config_atomic(path, &config)?;
+        *saved = adapters;
+        Ok(())
     }
 }
 
@@ -43,6 +60,7 @@ impl NetworkAdmin for LiveNetworkAdmin {
         Box::pin(async move { self.manager.current_adapters().await })
     }
 
+    /// Runs in its own task, so a closed browser tab cannot leave an edit applied but unsaved.
     fn apply_adapters(
         &self,
         mut adapters: Vec<AdapterConfig>,
@@ -50,15 +68,27 @@ impl NetworkAdmin for LiveNetworkAdmin {
         Box::pin(async move {
             fill_listener_tokens(&mut adapters, &self.generated_token);
             OneBotConfig::validate_adapters(&adapters)?;
-            self.manager.reload(adapters.clone()).await?;
-            let mut guard = self.config.lock().await;
-            guard.onebot.adapters = adapters;
-            if let Some(path) = &self.config_path {
-                save_config_atomic(path, &guard)?;
-            }
-            Ok(())
+            let admin = self.clone();
+            tokio::spawn(async move { admin.reload_and_save(adapters).await })
+                .await
+                .map_err(|err| format!("adapter edit aborted: {err}"))?
         })
     }
+}
+
+/// Re-reads the config file, refusing when its adapters differ from `expected`.
+fn load_with_adapters(
+    path: &Path,
+    expected: &[AdapterConfig],
+    generated_token: &str,
+) -> Result<CymothoaConfig, String> {
+    let config = load_config_strict(Some(path))?;
+    let mut on_disk = config.onebot.effective_adapters();
+    fill_listener_tokens(&mut on_disk, generated_token);
+    if on_disk != expected {
+        return Err("配置文件中的适配器已在控制台之外修改，重启服务后方可继续编辑".into());
+    }
+    Ok(config)
 }
 
 /// Bridges WebUI `/debug` arbitrary OneBot action calls directly to `onebot::dispatch_action`.
@@ -76,8 +106,11 @@ impl OneBotActionRunner {
 impl ActionRunner for OneBotActionRunner {
     fn execute(&self, action: String, params: Value) -> BoxFuture<'_, Value> {
         Box::pin(async move {
-            let media_base = self.manager.media_base().await;
-            let resp = dispatch_action(&self.client, &action, &params, media_base.as_deref()).await;
+            let style = ReplyStyle {
+                media_base: self.manager.media_base().await,
+                format: MessageFormat::Array,
+            };
+            let resp = dispatch_action(&self.client, &action, &params, &style).await;
             serde_json::to_value(resp).unwrap_or_else(|_| {
                 json!({
                     "status": "failed",
@@ -128,9 +161,77 @@ pub fn save_config_atomic(path: &Path, cfg: &CymothoaConfig) -> Result<(), Strin
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use control::{AdapterKind, WsRole};
+    use tokio::sync::watch;
 
     use super::*;
+
+    fn disabled_adapter(name: &str) -> AdapterConfig {
+        AdapterConfig {
+            name: name.into(),
+            enabled: false,
+            ..AdapterConfig::default()
+        }
+    }
+
+    fn seeded_admin(dir: &Path) -> (LiveNetworkAdmin, CymothoaConfig, watch::Sender<bool>) {
+        std::fs::create_dir_all(dir).expect("create test dir");
+        let path = dir.join("config.toml");
+        let mut cfg = CymothoaConfig::default();
+        cfg.onebot.adapters = Some(vec![disabled_adapter("first")]);
+        save_config_atomic(&path, &cfg).expect("seed config");
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let client = ControlClient::new(dir.join("absent.sock"));
+        let admin = LiveNetworkAdmin::new(
+            AdapterManager::new(client, shutdown, Vec::new()),
+            cfg.onebot.effective_adapters(),
+            Some(path),
+            "generated".into(),
+        );
+        (admin, cfg, shutdown_tx)
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_console_edit_is_still_saved() {
+        let dir = std::env::temp_dir().join(format!("cym_admin_drop_{}", std::process::id()));
+        let (admin, _cfg, _shutdown_tx) = seeded_admin(&dir);
+        let held = admin.saved.lock().await;
+        let edit = admin.apply_adapters(Vec::new());
+        let abandoned = tokio::time::timeout(Duration::from_millis(50), edit).await;
+        assert!(abandoned.is_err());
+        drop(held);
+        assert!(admin.saved.lock().await.is_empty());
+        let on_disk = load_config_strict(Some(&dir.join("config.toml"))).expect("read");
+        assert!(on_disk.onebot.effective_adapters().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn console_edits_never_overwrite_outside_changes_to_the_config_file() {
+        let dir = std::env::temp_dir().join(format!("cym_admin_{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let (admin, mut cfg, _shutdown_tx) = seeded_admin(&dir);
+
+        cfg.webui.password = "rotated".into();
+        save_config_atomic(&path, &cfg).expect("rotate the password by hand");
+        let removed = admin.apply_adapters(Vec::new()).await;
+        assert_eq!(removed, Ok(()));
+        let mut on_disk = load_config_strict(Some(&path)).expect("read after removal");
+        assert_eq!(on_disk.webui.password, "rotated");
+        assert!(on_disk.onebot.effective_adapters().is_empty());
+
+        on_disk.onebot.adapters = Some(vec![disabled_adapter("by-hand")]);
+        save_config_atomic(&path, &on_disk).expect("edit the adapters by hand");
+        let refused = admin.apply_adapters(vec![disabled_adapter("console")]);
+        assert!(refused.await.is_err());
+        let kept = load_config_strict(Some(&path)).expect("read after refusal");
+        assert_eq!(kept, on_disk);
+        assert!(admin.adapters().await.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn round_trips_config_toml_atomically_with_adapters() {
@@ -139,14 +240,14 @@ mod tests {
         let path = dir.join("config.toml");
 
         let mut cfg = CymothoaConfig::default();
-        cfg.onebot.adapters = vec![AdapterConfig {
+        cfg.onebot.adapters = Some(vec![AdapterConfig {
             name: "rws-main".into(),
             kind: AdapterKind::WsClient,
             url: "ws://127.0.0.1:8080/onebot/v11/ws".into(),
             role: WsRole::Universal,
             heartbeat_ms: 12_000,
             ..AdapterConfig::default()
-        }];
+        }]);
         save_config_atomic(&path, &cfg).expect("save atomic");
         #[cfg(unix)]
         {

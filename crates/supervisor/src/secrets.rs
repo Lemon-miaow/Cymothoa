@@ -1,10 +1,10 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
 use control::GeneratedSecrets;
 
+use crate::atomic_file::replace_file;
 use crate::error::SupervisorError;
 
 const SECRETS_FILE: &str = "secrets.json";
@@ -20,7 +20,7 @@ pub fn load_or_create_secrets(data_dir: &Path) -> Result<GeneratedSecrets, Super
         webui_password: random_hex()?,
         onebot_token: random_hex()?,
     };
-    write_private(&path, &serde_json::to_string_pretty(&secrets)?)?;
+    replace_file(&path, &serde_json::to_string_pretty(&secrets)?, 0o600)?;
     Ok(secrets)
 }
 
@@ -39,25 +39,6 @@ fn random_hex() -> Result<String, SupervisorError> {
     let mut buf = [0u8; SECRET_BYTES];
     File::open("/dev/urandom")?.read_exact(&mut buf)?;
     Ok(hex::encode(buf))
-}
-
-fn write_private(path: &Path, body: &str) -> Result<(), SupervisorError> {
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    let written = write_synced(&tmp, body).and_then(|()| fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    Ok(written?)
-}
-
-fn write_synced(path: &Path, body: &str) -> std::io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(body.as_bytes())?;
-    file.sync_all()
 }
 
 #[cfg(test)]

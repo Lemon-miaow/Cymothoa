@@ -20,7 +20,7 @@ pub fn local_network_sources() -> Vec<String> {
         .collect()
 }
 
-/// One `allowed_ips` entry: `*`, a single address, or a CIDR range.
+/// One `allowed_ips` or `trusted_proxies` entry: `*`, a single address, or a CIDR range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceRule {
     Any,
@@ -37,9 +37,12 @@ impl SourceRule {
             Some((addr, prefix)) => (addr.parse::<IpAddr>().ok()?, Some(prefix.parse().ok()?)),
             None => (raw.parse::<IpAddr>().ok()?, None),
         };
-        let width = address_width(addr);
-        let prefix = prefix.unwrap_or(width);
-        (prefix <= width).then_some(Self::Net { base: addr, prefix })
+        let base = addr.to_canonical();
+        let mapped_bits = address_width(addr) - address_width(base);
+        let prefix = prefix
+            .unwrap_or(address_width(addr))
+            .checked_sub(mapped_bits)?;
+        (prefix <= address_width(base)).then_some(Self::Net { base, prefix })
     }
 
     pub fn matches(self, ip: IpAddr) -> bool {
@@ -147,6 +150,19 @@ mod tests {
         assert!(!is_source_allowed(ip("1.2.3.4"), &[]));
         assert!(is_source_allowed(ip("1.2.3.4"), &["*".to_owned()]));
         assert!(is_source_allowed(ip("1.2.3.4"), &["0.0.0.0/0".to_owned()]));
+    }
+
+    #[test]
+    fn ipv4_mapped_entries_match_plain_ipv4_peers() {
+        let entries = vec![
+            "::ffff:127.0.0.1".to_owned(),
+            "::ffff:10.0.0.0/104".to_owned(),
+        ];
+        assert!(is_source_allowed(ip("127.0.0.1"), &entries));
+        assert!(is_source_allowed(ip("10.9.9.9"), &entries));
+        assert!(!is_source_allowed(ip("127.0.0.2"), &entries));
+        assert!(!is_source_allowed(ip("11.0.0.1"), &entries));
+        assert_eq!(SourceRule::parse("::ffff:10.0.0.0/8"), None);
     }
 
     #[test]

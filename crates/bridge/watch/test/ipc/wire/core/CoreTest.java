@@ -21,6 +21,8 @@ public final class CoreTest {
         suite("marshal", MarshalTest::run);
         suite("frames", FrameTest::run);
         suite("host call", HostCallTest::run);
+        suite("send watch", SendWatchTest::run);
+        suite("value watch", ValueWatchTest::run);
         suite("qr login", QrLoginTest::run);
         suite("file relay", FileRelayTest::run);
         suite("media watch", MediaWatchTest::run);

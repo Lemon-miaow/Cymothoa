@@ -24,7 +24,7 @@ final class Link {
     interface Peer {
         List<String> replay();
 
-        void onLine(String line);
+        void onLine(String line, long connection);
 
         boolean isCurrent();
     }
@@ -34,6 +34,7 @@ final class Link {
     private final BlockingQueue<Supplier<byte[]>> outbox = new LinkedBlockingQueue<>(OUTBOX_CAPACITY);
     // Guards the replay snapshot and the open flip against send, so no event slips between them.
     private final Object gate = new Object();
+    private long connection;
     private volatile boolean open;
     private volatile boolean closed;
     private volatile LocalSocket socket;
@@ -52,6 +53,15 @@ final class Link {
         synchronized (gate) {
             if (open) {
                 outbox.offer(line);
+            }
+        }
+    }
+
+    /** Queues a reply only for the connection that asked, since every engine numbers its calls from 1. */
+    void reply(long asked, byte[] line) {
+        synchronized (gate) {
+            if (open && asked == connection) {
+                outbox.offer(() -> line);
             }
         }
     }
@@ -94,7 +104,9 @@ final class Link {
             closeQuietly(s);
             return;
         }
+        long current;
         synchronized (gate) {
+            current = ++connection;
             outbox.clear();
             for (String line : peer.replay()) {
                 outbox.offer(() -> Frames.encodeLine(line));
@@ -103,21 +115,21 @@ final class Link {
         }
         Thread writer = Daemons.thread("ipc-wire-out", () -> drain(s));
         writer.start();
-        read(s);
+        read(s, current);
         open = false;
         closeQuietly(s);
         writer.interrupt();
         join(writer);
     }
 
-    private void read(LocalSocket s) {
+    private void read(LocalSocket s, long current) {
         LineSplitter splitter = new LineSplitter(Frames.MAX_LINE_BYTES);
         byte[] chunk = new byte[READ_CHUNK];
         try {
             InputStream in = s.getInputStream();
             int n;
             while ((n = in.read(chunk)) > 0) {
-                if (!splitter.feed(chunk, 0, n, peer::onLine)) {
+                if (!splitter.feed(chunk, 0, n, line -> peer.onLine(line, current))) {
                     return;
                 }
             }

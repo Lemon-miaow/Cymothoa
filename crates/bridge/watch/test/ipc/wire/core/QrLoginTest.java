@@ -18,6 +18,7 @@ final class QrLoginTest {
         confirmsOnceAfterGrace();
         leavesSigningToTheApp();
         refreshesWithinGrantedBudget();
+        retriesARefreshThatBroughtNoCode();
         treatsRejectedCodesAsExpired();
         timesOutUnansweredSigning();
         reportsWhoFinishedTheLogin();
@@ -101,6 +102,16 @@ final class QrLoginTest {
         }
         qr.image(0, EXPIRE_SEC, QUERY_SEC);
         equal(Action.NONE, qr.tick(EXPIRE_SEC * 1000), "stops when the budget is spent");
+    }
+
+    private static void retriesARefreshThatBroughtNoCode() {
+        QrLogin qr = started();
+        qr.grant(2);
+        long expiry = EXPIRE_SEC * 1000;
+        equal(Action.REFRESH, qr.tick(expiry), "replaces the expired code");
+        equal(Action.NONE, qr.tick(expiry + QrLogin.REFRESH_TIMEOUT_MS - 1), "waits for the new code");
+        equal(Action.REFRESH, qr.tick(expiry + QrLogin.REFRESH_TIMEOUT_MS), "asks again when none arrived");
+        equal(Action.NONE, qr.tick(expiry + 2 * QrLogin.REFRESH_TIMEOUT_MS), "stops when the budget is spent");
     }
 
     private static void treatsRejectedCodesAsExpired() {

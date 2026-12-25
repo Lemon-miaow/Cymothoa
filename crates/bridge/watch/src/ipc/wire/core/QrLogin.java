@@ -2,11 +2,11 @@ package ipc.wire.core;
 
 import java.util.ArrayDeque;
 
-/** Finishes a QR login itself, stepping back while replies it did not ask for show the app's own login screen is polling. */
+/** Finishes a QR login itself, yielding whenever unrequested replies show the app's own login screen is polling. */
 public final class QrLogin {
     public enum Action { NONE, QUERY, CONFIRM, REFRESH }
 
-    private enum Phase { IDLE, POLLING, CONFIRMING, SIGNING, DEAD }
+    private enum Phase { IDLE, POLLING, CONFIRMING, SIGNING, DEAD, REFRESHING }
 
     static final long DEFAULT_EXPIRE_SEC = 120;
     static final long CONFIRM_GRACE_MS = 3000;
@@ -14,6 +14,7 @@ public final class QrLogin {
     // MSF drops an unanswered query after 30 s and wtlogin answers -1000 after 40 s.
     static final long REPLY_WINDOW_MS = 45_000;
     static final long SIGN_TIMEOUT_MS = 45_000;
+    static final long REFRESH_TIMEOUT_MS = 15_000;
     static final long MIN_FOREIGN_SILENCE_MS = 5_000;
 
     private static final int CONFIRMED = 0;
@@ -33,6 +34,7 @@ public final class QrLogin {
     private String account;
     private boolean signedByBridge;
     private int refreshes;
+    private long refreshingSince;
 
     /** Allows this many automatic replacements of expired or rejected codes. */
     public void grant(int count) {
@@ -74,7 +76,7 @@ public final class QrLogin {
 
     /** A failure after an accepted sign-in comes from a duplicate request and is ignored. */
     public void signed(long now, int ret) {
-        if (phase == Phase.IDLE || phase == Phase.DEAD) {
+        if (phase == Phase.IDLE || phase == Phase.DEAD || phase == Phase.REFRESHING) {
             return;
         }
         if (ret == CONFIRMED) {
@@ -91,10 +93,11 @@ public final class QrLogin {
             case CONFIRMING: return confirm(now);
             case SIGNING:
                 if (!signAccepted && now - signingSince >= SIGN_TIMEOUT_MS) {
-                    return expire();
+                    return expire(now);
                 }
                 return Action.NONE;
-            case DEAD: return expire();
+            case DEAD: return expire(now);
+            case REFRESHING: return now - refreshingSince >= REFRESH_TIMEOUT_MS ? expire(now) : Action.NONE;
             default: return Action.NONE;
         }
     }
@@ -115,7 +118,7 @@ public final class QrLogin {
 
     private Action poll(long now) {
         if (now >= expiresAt) {
-            return expire();
+            return expire(now);
         }
         if (foreign && now - lastStatusAt >= Math.max(3 * intervalMs, MIN_FOREIGN_SILENCE_MS)) {
             foreign = false;
@@ -144,12 +147,14 @@ public final class QrLogin {
         return Action.CONFIRM;
     }
 
-    private Action expire() {
-        phase = Phase.IDLE;
+    private Action expire(long now) {
         if (refreshes <= 0) {
+            phase = Phase.IDLE;
             return Action.NONE;
         }
         refreshes--;
+        phase = Phase.REFRESHING;
+        refreshingSince = now;
         return Action.REFRESH;
     }
 

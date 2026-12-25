@@ -13,8 +13,6 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 
 final class HostCallTest {
     private HostCallTest() {}
@@ -26,7 +24,7 @@ final class HostCallTest {
         reportsMissingMethodsAndBadArguments();
         timesOutSilentCallbacks();
         proxiesReturnTypeDefaults();
-        matchesSendConfirmations();
+        refusesPayloadsItCannotName();
     }
 
     private static void convertsArgumentsAndCollectsCallback() throws Exception {
@@ -69,13 +67,28 @@ final class HostCallTest {
         ServiceImpl impl = new ServiceImpl();
         raises(HostException.class, "host method unavailable: fake.nope",
                 () -> HostCall.start(impl, "fake.nope", "nope", Collections.emptyList()), "missing method");
-        raises(HostException.class, "host method unavailable: fake.fetch",
+        check(unsupported(() -> HostCall.start(impl, "fake.nope", "nope", Collections.emptyList())),
+                "missing method is unsupported");
+        check(unsupported(() -> HostCall.start(null, "fake.fetch", "fetch", Collections.emptyList())),
+                "missing service is unsupported");
+        raises(HostException.class, "no fake.fetch overload takes 1 arguments",
                 () -> HostCall.start(impl, "fake.fetch", "fetch", Collections.singletonList(1L)), "wrong arity");
+        check(!unsupported(() -> HostCall.start(impl, "fake.fetch", "fetch", Collections.singletonList(1L))),
+                "wrong arity is a plain failure");
         raises(HostException.class, "bad arguments for fake.fetch",
                 () -> HostCall.start(impl, "fake.fetch", "fetch", Arrays.asList("x", Collections.emptyList())),
                 "unconvertible argument");
         raises(HostException.class, "host method unavailable",
                 () -> HostCall.start(null, "fake.fetch", "fetch", Collections.emptyList()), "null service");
+    }
+
+    private static boolean unsupported(CoreTest.Action action) {
+        try {
+            action.run();
+            return false;
+        } catch (Exception e) {
+            return e instanceof HostException && ((HostException) e).isUnsupported();
+        }
     }
 
     private static void timesOutSilentCallbacks() throws Exception {
@@ -103,45 +116,10 @@ final class HostCallTest {
         check(proxy.toString().startsWith("Proxy@"), "toString handled locally");
     }
 
-    private static void matchesSendConfirmations() throws Exception {
-        SendWatch watch = new SendWatch();
-        CompletableFuture<Map<String, Object>> sent = watch.expectSend("100");
-        watch.offer(record("100", "g1", 1, Collections.emptyList()));
-        check(!sent.isDone(), "sending status ignored");
-        watch.offer(record("100", "g1", 2, Collections.emptyList()));
-        equal("100", sent.isDone() ? Trees.string(sent.get(), "msgId") : null, "sent status completes");
-        CompletableFuture<Map<String, Object>> failed = watch.expectSend("101");
-        watch.offer(record("101", "g1", 0, Collections.emptyList()));
-        raises(ExecutionException.class, "sendStatus=0", failed::get, "failed status rejects");
-        CompletableFuture<Map<String, Object>> forward = watch.expectForward("g2", "u_self");
-        Map<String, Object> ark = Collections.singletonMap("bytesData", "{\"app\":\"com.tencent.multimsg\"}");
-        Map<String, Object> el = new LinkedHashMap<>();
-        el.put("elementType", 10);
-        el.put("arkElement", ark);
-        Map<String, Object> elsewhere = record("900", "g1", 2, Collections.singletonList(el));
-        elsewhere.put("senderUid", "u_self");
-        watch.offer(elsewhere);
-        check(!forward.isDone(), "forward on another peer ignored");
-        Map<String, Object> spoof = record("901", "g2", 2, Collections.singletonList(el));
-        spoof.put("senderUid", "u_other");
-        watch.offer(spoof);
-        check(!forward.isDone(), "forward card posted by someone else ignored");
-        Map<String, Object> mine = record("902", "g2", 2, Collections.singletonList(el));
-        mine.put("senderUid", "u_self");
-        watch.offer(mine);
-        check(forward.isDone(), "multi-forward ark on target peer completes");
-        check(watch.idle(), "all waiters consumed");
-        CompletableFuture<Map<String, Object>> abandoned = watch.expectSend("102");
-        watch.forget(abandoned);
-        check(watch.idle(), "forget removes waiter");
-    }
-
-    private static Map<String, Object> record(String msgId, String peerUid, int status, List<Object> elements) {
-        Map<String, Object> r = new LinkedHashMap<>();
-        r.put("msgId", msgId);
-        r.put("peerUid", peerUid);
-        r.put("sendStatus", status);
-        r.put("elements", elements);
-        return r;
+    private static void refusesPayloadsItCannotName() {
+        ServiceImpl impl = new ServiceImpl();
+        check(unsupported(() -> HostCall.start(impl, "album.getAlbumList", "fetch",
+                Arrays.asList("42", Collections.emptyList()))), "unnamed payload is unsupported");
+        equal(0L, impl.fetchedId, "refused before the host was called");
     }
 }

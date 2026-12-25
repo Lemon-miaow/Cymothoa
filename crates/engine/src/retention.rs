@@ -7,43 +7,51 @@ use tokio::task::JoinHandle;
 
 use crate::media::is_confined_regular_file;
 use crate::store::EngineStore;
+use crate::transcode::converted_copies;
 
 const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 const PRUNE_BATCH: usize = 2000;
+const FINISHED_JOBS_KEPT: usize = 1000;
 
 /// Hourly pruning task that is aborted when dropped.
-pub(crate) struct RetentionTask(Option<JoinHandle<()>>);
+pub(crate) struct RetentionTask(JoinHandle<()>);
 
 impl Drop for RetentionTask {
     fn drop(&mut self) {
-        self.0.iter().for_each(JoinHandle::abort);
+        self.0.abort();
     }
 }
 
-/// Starts the hourly pruning of messages older than `retention`, or nothing when retention is off.
+/// Starts the hourly pruning; messages expire only with `retention` set, finished sends always do.
 pub(crate) fn spawn_retention(
     store: Arc<EngineStore>,
     media: &MediaConfig,
     retention: Option<Duration>,
 ) -> RetentionTask {
-    RetentionTask(retention.map(|window| prune_hourly(store, media.cache_dir.clone(), window)))
+    let cache_dir = media.cache_dir.clone();
+    RetentionTask(tokio::spawn(prune_hourly(store, cache_dir, retention)))
 }
 
-fn prune_hourly(
+async fn prune_hourly(
     store: Arc<EngineStore>,
     cache_dir: Option<PathBuf>,
-    retention: Duration,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(PRUNE_INTERVAL);
-        loop {
-            tick.tick().await;
-            let (store, cache_dir) = (Arc::clone(&store), cache_dir.clone());
-            let cutoff = cutoff_ms(SystemTime::now(), retention);
-            let pass = move || prune_expired(&store, cutoff, cache_dir.as_deref());
-            let _ = tokio::task::spawn_blocking(pass).await;
-        }
-    })
+    retention: Option<Duration>,
+) {
+    let mut tick = tokio::time::interval(PRUNE_INTERVAL);
+    loop {
+        tick.tick().await;
+        let (store, cache_dir) = (Arc::clone(&store), cache_dir.clone());
+        let cutoff = retention.map(|window| cutoff_ms(SystemTime::now(), window));
+        let pass = move || prune_pass(&store, cutoff, cache_dir.as_deref());
+        let _ = tokio::task::spawn_blocking(pass).await;
+    }
+}
+
+fn prune_pass(store: &EngineStore, cutoff_ms: Option<i64>, cache_dir: Option<&Path>) {
+    let _ = store.outbox().prune_finished(FINISHED_JOBS_KEPT);
+    if let Some(cutoff_ms) = cutoff_ms {
+        prune_expired(store, cutoff_ms, cache_dir);
+    }
 }
 
 /// Prunes in batches until no expired message is left, deleting their files inside the media cache.
@@ -66,6 +74,9 @@ pub(crate) fn prune_expired(
         };
         for path in report.media_paths.iter().map(Path::new).filter(in_cache) {
             let _ = std::fs::remove_file(path);
+            for copy in converted_copies(path) {
+                let _ = std::fs::remove_file(copy);
+            }
         }
         if report.messages < PRUNE_BATCH {
             return total;
@@ -137,11 +148,13 @@ mod tests {
                 .save(&image_msg(native, time))
                 .expect("save");
         }
+        let converted = old_file.with_extension("mp3");
+        fs::write(&converted, b"x").expect("write converted voice");
         cache_file(&store, 1, &old_file);
         cache_file(&store, 2, &outside);
         cache_file(&store, 3, &fresh_file);
         assert_eq!(prune_expired(&store, 5_000, cfg.cache_dir.as_deref()), 2);
-        assert!(!old_file.exists());
+        assert!(!old_file.exists() && !converted.exists());
         assert!(outside.exists());
         assert!(fresh_file.exists());
         assert_eq!(store.messages().count().expect("count"), 1);

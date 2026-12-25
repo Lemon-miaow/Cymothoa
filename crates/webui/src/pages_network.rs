@@ -1,8 +1,8 @@
 use control::{AdapterConfig, AdapterRuntimeStatus};
 use maud::{Markup, html};
 
-use crate::view::{NavSection, adapter_badge};
-use crate::widgets::{badge, card, page_shell_with_header};
+use crate::view::{NavSection, SwitchTo, adapter_badge};
+use crate::widgets::{action_error, badge, card, page_shell_with_header};
 
 pub fn render_network(
     statuses: &[AdapterRuntimeStatus],
@@ -13,13 +13,11 @@ pub fn render_network(
     let running_count = statuses.iter().filter(|s| s.running).count();
     let error_total: u64 = statuses.iter().map(|s| s.error_count).sum();
     let actions = html! {
-        button type="button" onclick="document.getElementById('add-adapter-dialog').showModal()" {
-            "+ 新增 / 更新适配器"
-        }
+        button type="button" data-adapter="{}" { "+ 新增 / 更新适配器" }
     };
     let content = html! {
         @if let Some(err) = flash_err {
-            p class="alert-error" { "操作失败：" (err) }
+            (action_error(err))
         }
         @if let Some(ok) = flash_ok {
             p class="alert-ok" { "配置已热更新并原子落盘（" (ok) "），无需重启宿主进程。" }
@@ -70,7 +68,7 @@ fn render_adapter_table(statuses: &[AdapterRuntimeStatus], adapters: &[AdapterCo
                     }
                     tbody {
                         @for st in statuses {
-                            (render_adapter_row(st, adapter_token(adapters, &st.name)))
+                            (render_adapter_row(st, adapters.iter().find(|a| a.name == st.name)))
                         }
                     }
                 }
@@ -79,12 +77,9 @@ fn render_adapter_table(statuses: &[AdapterRuntimeStatus], adapters: &[AdapterCo
     }
 }
 
-fn adapter_token<'a>(adapters: &'a [AdapterConfig], name: &str) -> Option<&'a str> {
-    let adapter = adapters.iter().find(|a| a.name == name)?;
-    (!adapter.token.is_empty()).then_some(adapter.token.as_str())
-}
-
-fn render_adapter_row(st: &AdapterRuntimeStatus, token: Option<&str>) -> Markup {
+fn render_adapter_row(st: &AdapterRuntimeStatus, config: Option<&AdapterConfig>) -> Markup {
+    let token = config.map(|a| a.token.as_str()).filter(|t| !t.is_empty());
+    let form_values = config.and_then(|a| serde_json::to_string(a).ok());
     let st_badge = adapter_badge(st.enabled, st.running, st.last_error.is_some());
     let kind_cls = format!("kind-pill kind-{}", st.kind.as_str());
     html! {
@@ -109,8 +104,13 @@ fn render_adapter_row(st: &AdapterRuntimeStatus, token: Option<&str>) -> Markup 
                 }
             }
             td {
+                @if let Some(values) = form_values {
+                    button type="button" class="secondary btn-sm" data-adapter=(values) { "编辑" }
+                    " "
+                }
                 form method="post" action="/network/adapters/toggle" style="display:inline" {
                     input type="hidden" name="name" value=(st.name);
+                    input type="hidden" name="switch" value=(SwitchTo::opposite_of(st.enabled).as_str());
                     button type="submit" class="secondary btn-sm" {
                         (if st.enabled { "停用" } else { "启用" })
                     }
@@ -199,12 +199,12 @@ fn adapter_protocol_fields() -> Markup {
             }
         }
         div class="form-row" {
-            label for="ad_hb" { "心跳间隔（毫秒，0 关闭）" }
-            input id="ad_hb" name="heartbeat_ms" type="number" min="0" value="15000";
+            label for="ad_hb" { "心跳间隔（毫秒，>= 1000）" }
+            input id="ad_hb" name="heartbeat_ms" type="number" min="1000" required value="15000";
         }
         div class="form-row" {
             label for="ad_rc" { "重连间隔（毫秒，>= 500）" }
-            input id="ad_rc" name="reconnect_ms" type="number" min="500" value="2000";
+            input id="ad_rc" name="reconnect_ms" type="number" min="500" required value="2000";
         }
         div class="form-row span-2" {
             label class="checkbox-row" for="ad_self" {

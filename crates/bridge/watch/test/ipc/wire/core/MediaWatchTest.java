@@ -4,6 +4,7 @@ import static ipc.wire.core.CoreTest.check;
 import static ipc.wire.core.CoreTest.equal;
 import static ipc.wire.core.CoreTest.raises;
 
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -17,6 +18,7 @@ final class MediaWatchTest {
 
     static void run() throws Exception {
         completesTheMatchingDownload();
+        completesGroupFilesByModelId();
         ignoresThumbnailsAndOtherElements();
         failsOnHostErrorCodes();
         matchesUnsignedEngineIds();
@@ -32,6 +34,23 @@ final class MediaWatchTest {
         watch.offer(info);
         equal(info, done.getNow(null), "completion delivered");
         check(watch.idle(), "waiter removed");
+    }
+
+    private static void completesGroupFilesByModelId() {
+        MediaWatch watch = new MediaWatch();
+        CompletableFuture<Map<String, Object>> done = watch.expectModel("model-1");
+        watch.offer(info("0", "0", ORIGIN, "0"));
+        watch.offer(modelInfo("model-2"));
+        check(!done.isDone(), "completions of other files ignored");
+        Map<String, Object> mine = modelInfo("model-1");
+        watch.offer(mine);
+        equal(mine, done.getNow(null), "group file completion delivered");
+    }
+
+    private static Map<String, Object> modelInfo(String fileModelId) {
+        Map<String, Object> info = info("0", "0", ORIGIN, "0");
+        info.put("commonFileInfo", Collections.singletonMap("fileModelId", fileModelId));
+        return info;
     }
 
     private static void ignoresThumbnailsAndOtherElements() {

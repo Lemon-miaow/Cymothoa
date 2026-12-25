@@ -1,6 +1,32 @@
 use std::collections::HashMap;
+use std::str::FromStr;
 
 use control::{AlertSeverity, ConversationId, MessageSegment, MessageView, OutboxStatus};
+use serde::Deserialize;
+
+/// Engine data for one page section, or the reason the engine did not deliver it.
+pub type EngineResult<T> = Result<T, String>;
+
+/// State a switch button asks for, so a stale or repeated submit cannot flip it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwitchTo {
+    On,
+    Off,
+}
+
+impl SwitchTo {
+    pub const fn opposite_of(enabled: bool) -> Self {
+        if enabled { Self::Off } else { Self::On }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
 
 pub struct StatusBadge {
     pub label: &'static str,
@@ -211,6 +237,12 @@ pub fn parse_debug_target(kind: &str, id_str: &str) -> Option<ConversationId> {
         "private" => Some(ConversationId::Private { uin: id }),
         _ => None,
     }
+}
+
+/// Parses a form number, refusing anything that is not an integer of at least `min`.
+pub fn parse_at_least<T: FromStr + PartialOrd>(raw: &str, min: T) -> Option<T> {
+    let value: T = raw.trim().parse().ok()?;
+    (value >= min).then_some(value)
 }
 
 pub fn summarize_segments(segments: &[MessageSegment]) -> String {

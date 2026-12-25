@@ -1,5 +1,5 @@
 use std::fs::{self, DirBuilder, Permissions};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -94,13 +94,9 @@ pub fn assemble_runtime_slot(
         random_hex_token()?,
         random_hex_token()?,
     ];
-    let RuntimeSlot {
-        runtime_dir,
-        so_path,
-        ipc_sock,
-    } = slot_paths(base_runtime_dir, tokens.each_ref().map(String::as_str));
+    let slot = slot_paths(base_runtime_dir, tokens.each_ref().map(String::as_str));
 
-    for path in [&runtime_dir, &so_path, &ipc_sock] {
+    for path in [&slot.runtime_dir, &slot.so_path, &slot.ipc_sock] {
         if contains_forbidden_keyword(path) {
             return Err(SupervisorError::UnsafeRuntimePath(
                 path.display().to_string(),
@@ -108,21 +104,28 @@ pub fn assemble_runtime_slot(
         }
     }
 
+    if let Err(err) = materialize_slot(&src, &slot, base_runtime_dir, access) {
+        slot.cleanup();
+        return Err(err.into());
+    }
+    Ok(slot)
+}
+
+fn materialize_slot(
+    src: &Path,
+    slot: &RuntimeSlot,
+    base_runtime_dir: &Path,
+    access: SlotAccess,
+) -> io::Result<()> {
     let (dir_mode, so_mode) = access.modes();
     fs::create_dir_all(base_runtime_dir)?;
     if let Some(mode) = access.base_mode() {
         fs::set_permissions(base_runtime_dir, Permissions::from_mode(mode))?;
     }
-    DirBuilder::new().mode(dir_mode).create(&runtime_dir)?;
-    fs::set_permissions(&runtime_dir, Permissions::from_mode(dir_mode))?;
-    fs::copy(&src, &so_path)?;
-    fs::set_permissions(&so_path, Permissions::from_mode(so_mode))?;
-
-    Ok(RuntimeSlot {
-        runtime_dir,
-        so_path,
-        ipc_sock,
-    })
+    DirBuilder::new().mode(dir_mode).create(&slot.runtime_dir)?;
+    fs::set_permissions(&slot.runtime_dir, Permissions::from_mode(dir_mode))?;
+    fs::copy(src, &slot.so_path)?;
+    fs::set_permissions(&slot.so_path, Permissions::from_mode(so_mode))
 }
 
 /// Byte length of the bridge socket path a slot under `base_runtime_dir` will use.
@@ -178,6 +181,23 @@ mod tests {
         )));
 
         slot.cleanup();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_assembly_leaves_no_runtime_dir() {
+        let base = std::env::temp_dir().join(format!("rt_fail_{}", std::process::id()));
+        let (src_dir, rt_root) = (base.join("src"), base.join("run"));
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        let so = src_dir.join("audit_register.so");
+        fs::write(&so, b"ELF").expect("write dummy so");
+        fs::set_permissions(&so, Permissions::from_mode(0o000)).expect("chmod");
+
+        let slot =
+            assemble_runtime_slot(&src_dir, "audit_register", &rt_root, SlotAccess::OwnerOnly);
+        assert!(matches!(slot, Err(SupervisorError::Io(_))));
+        assert_eq!(fs::read_dir(&rt_root).expect("run dir").count(), 0);
+
         let _ = fs::remove_dir_all(&base);
     }
 

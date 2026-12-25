@@ -1,8 +1,10 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use serde_json::Value;
 
+use crate::atomic_file::replace_file;
 use crate::error::SupervisorError;
 
 /// Clears `readyVersion` in the host version config to prevent silent swaps.
@@ -26,13 +28,33 @@ pub fn clear_ready_version(config_path: &Path) -> Result<bool, SupervisorError> 
 
     obj.insert("readyVersion".into(), Value::String(String::new()));
     let updated = serde_json::to_string_pretty(&doc)?;
-    fs::write(config_path, updated)?;
+    let mode = fs::metadata(config_path)?.permissions().mode();
+    replace_file(config_path, &updated, mode & 0o777)?;
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swaps_in_a_new_file_and_keeps_the_mode() {
+        let dir = std::env::temp_dir().join(format!("cym_vlock_swap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let (path, old) = (dir.join("config.json"), dir.join("old.json"));
+        let raw = r#"{"curVersion":"3.2.15","readyVersion":"3.2.99"}"#;
+        fs::write(&path, raw).expect("write");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("chmod");
+        fs::hard_link(&path, &old).expect("link");
+
+        assert!(clear_ready_version(&path).expect("clear"));
+        assert_eq!(fs::read_to_string(&old).expect("read"), raw);
+        let mode = fs::metadata(&path).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn clears_ready_version_while_preserving_current_version() {

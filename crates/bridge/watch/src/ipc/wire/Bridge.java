@@ -40,6 +40,7 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
     final PushWatch<Map<String, Object>> fileLists = new PushWatch<>();
     final PushWatch<Map<String, Object>> bulletinLists = new PushWatch<>();
     final PushWatch<List<Object>> devices = new PushWatch<>();
+    final PushWatch<Map<String, Object>> doubtBuddyReqs = new PushWatch<>();
 
     private final String generation;
     private final Link link;
@@ -93,16 +94,15 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
     }
 
     @Override
-    public void onLine(String line) {
+    public void onLine(String line, long connection) {
         Frames.Call call = Frames.parseCall(line);
         if (call == null || stopped) {
             return;
         }
         try {
-            workers.execute(() -> answer(call));
+            workers.execute(() -> link.reply(connection, answer(call)));
         } catch (RejectedExecutionException e) {
-            byte[] busy = Frames.encodeLine(Frames.replyErr(call.id, "bridge busy"));
-            link.send(() -> busy);
+            link.reply(connection, Frames.encodeLine(Frames.replyErr(call.id, "bridge busy")));
         }
     }
 
@@ -187,7 +187,7 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
         }
     }
 
-    private void answer(Frames.Call call) {
+    private byte[] answer(Frames.Call call) {
         String line;
         try {
             line = Frames.replyOk(call.id, rpc.dispatch(call.body));
@@ -195,8 +195,7 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
             line = Frames.replyFailure(call.id, e, describe(e));
         }
         byte[] encoded = Frames.encodeLine(line);
-        byte[] reply = encoded != null ? encoded : Frames.encodeLine(Frames.replyErr(call.id, "reply exceeds frame limit"));
-        link.send(() -> reply);
+        return encoded != null ? encoded : Frames.encodeLine(Frames.replyErr(call.id, "reply exceeds frame limit"));
     }
 
     private static String describe(Throwable e) {
@@ -320,6 +319,7 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
 
     private String logout() {
         listeners.detach();
+        groups.reset();
         session = null;
         return state.logout();
     }

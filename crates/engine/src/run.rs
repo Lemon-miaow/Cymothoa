@@ -6,14 +6,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use bridge::{
-    BRIDGE_JS, BridgeEvent, BridgeHandle, BridgeServer, ChatType, Peer, RpcCall, SocketAccess,
-};
+use bridge::{BRIDGE_JS, BridgeEvent, BridgeHandle, BridgeServer, ChatType, RpcCall, SocketAccess};
 use control::{
-    AlertSeverity, ControlCommand, ControlData, ControlEvent, ControlReply, ConversationId,
-    EngineStatusView, ErrorCode, ForwardNode, FriendInfo, GroupAdminAction, GroupInfo,
-    LoginAccount, LoginStateView, MediaConfig, MediaView, MessageSegment, MessageView, OutSegment,
-    OutboxConfig,
+    AccountAction, AlertSeverity, ControlCommand, ControlData, ControlEvent, ControlReply,
+    ConversationId, EngineStatusView, ErrorCode, ForwardNode, FriendInfo, GroupAdminAction,
+    GroupInfo, LoginAccount, LoginStateView, MediaConfig, MediaView, MessageOrder, MessageSegment,
+    MessageView, OutSegment, OutboxConfig,
 };
 use serde_json::Value;
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
@@ -23,6 +21,8 @@ use crate::decode::{DecodedMessage, decode_raw_message, encode_out_elements, is_
 use crate::error::EngineError;
 use crate::ext_commands::SkeyCache;
 use crate::ext_normalize::parse_group_members;
+use crate::ext_social::resolve_contacts;
+use crate::ext_stream::UploadStreams;
 use crate::forward::{
     CardRef, ForwardSource, MAX_CUSTOM_FORWARD_NODES, expand_forward_tree, expand_inline_forwards,
     find_forward_node, forward_cards, send_custom_forward,
@@ -30,15 +30,16 @@ use crate::forward::{
 use crate::host_result::{bridge_error_code, host_rejection};
 use crate::identity::{resolve_group_member_uin, resolve_uid_to_uin, resolve_uin_to_uid};
 use crate::media::{
-    BRIDGE_REPLY_MARGIN, PreparedOutbound, duration_ms, fetch_media, prepare_outbound_segments,
-    relay_outbound_files,
+    BRIDGE_REPLY_MARGIN, LISTED_FILE_MSG_ID, PreparedOutbound, duration_ms, fetch_listed_file,
+    fetch_media, prepare_outbound_segments, relay_outbound_files, sweep_stale_stage_dirs,
 };
 use crate::notice::{
     FRIEND_FLAG_SEP, NoticeDedup, spawn_buddy_req, spawn_group_file_upload,
     spawn_group_member_change, spawn_group_notify, spawn_input_status_notice,
     spawn_message_notices, spawn_recall_notice,
 };
-use crate::outbox::{OutboxScheduler, QueuedSend};
+use crate::outbox::{OutboxScheduler, QueuedSend, UnstartedJob};
+use crate::peer::{message_peer, open_send_peer, record_peer};
 use crate::refs::resolve_segment_refs;
 use crate::retention::{RetentionTask, spawn_retention};
 use crate::store::{AlertFilter, EngineStore};
@@ -48,6 +49,8 @@ const FORWARD_QUERY_BUDGET: Duration = Duration::from_secs(30);
 const OUTBOX_TICK: Duration = Duration::from_millis(100);
 const MAX_CONCURRENT_ASYNC_COMMANDS: usize = 32;
 const MAX_CONCURRENT_INBOUND_EXPANSIONS: usize = 2;
+const MAX_CONCURRENT_STAGINGS: usize = 4;
+const LIVE_UPDATE_WINDOW_MS: i64 = 10 * 60 * 1000;
 const FORCED_MEMBER_PULL_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_QR_PNG_BYTES: usize = 64 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -82,9 +85,11 @@ struct EngineRuntime {
     inbound_sem: Arc<Semaphore>,
     forward_gate: Arc<Semaphore>,
     async_cmd_sem: Arc<Semaphore>,
+    stage_gate: Arc<Semaphore>,
     notice_dedup: Arc<StdMutex<NoticeDedup>>,
     request_dedup: Arc<StdMutex<NoticeDedup>>,
     skeys: Arc<SkeyCache>,
+    uploads: Arc<UploadStreams>,
     outbox: OutboxScheduler,
     media_config: MediaConfig,
     login: LoginStateView,
@@ -154,6 +159,9 @@ pub async fn run_engine(
 
 fn open_store(opts: &EngineOptions) -> Result<(Arc<EngineStore>, RetentionTask), EngineError> {
     let store = Arc::new(EngineStore::open(&opts.db_path)?);
+    if let Some(cache_dir) = opts.media_config.cache_dir.as_deref() {
+        sweep_stale_stage_dirs(cache_dir);
+    }
     let retention = spawn_retention(Arc::clone(&store), &opts.media_config, opts.retention);
     Ok((store, retention))
 }
@@ -185,14 +193,32 @@ impl EngineRuntime {
             inbound_sem: Arc::new(Semaphore::new(16)),
             forward_gate: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_EXPANSIONS)),
             async_cmd_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_ASYNC_COMMANDS)),
+            stage_gate: Arc::new(Semaphore::new(MAX_CONCURRENT_STAGINGS)),
             notice_dedup: Arc::new(StdMutex::new(NoticeDedup::default())),
             request_dedup: Arc::new(StdMutex::new(NoticeDedup::default())),
             skeys: Arc::default(),
+            uploads: Arc::default(),
             outbox,
             media_config,
             login: LoginStateView::default(),
             dropped_unresolved: Arc::new(AtomicU64::new(0)),
             restart_requested: false,
+        }
+    }
+
+    fn async_ctx(&self) -> AsyncCtx {
+        AsyncCtx {
+            store: Arc::clone(&self.store),
+            bridge: self.bridge.clone(),
+            event_tx: self.event_tx.clone(),
+            nick_tx: self.nick_tx.clone(),
+            media_cfg: self.media_config.clone(),
+            stage_gate: Arc::clone(&self.stage_gate),
+            skeys: Arc::clone(&self.skeys),
+            uploads: Arc::clone(&self.uploads),
+            self_uid: self.login.uid.clone(),
+            self_uin: self.login.uin,
+            self_nick: self.login.nickname.clone(),
         }
     }
 }
@@ -210,6 +236,12 @@ fn handle_bridge_event(rt: &mut EngineRuntime, event: BridgeEvent) {
     match event {
         BridgeEvent::Hello { .. } => {
             rt.login.connected = true;
+            rt.login.session_ready = false;
+            broadcast_status(rt);
+        }
+        BridgeEvent::Disconnected => {
+            rt.login.connected = false;
+            rt.login.session_ready = false;
             broadcast_status(rt);
         }
         BridgeEvent::LoginConnected => update_login_state(rt, |l| l.connected = true),
@@ -274,7 +306,7 @@ fn handle_bridge_message_or_notice(rt: &mut EngineRuntime, event: BridgeEvent) {
                 rt.login.uin,
                 raw.clone(),
             );
-            if raw.get("sendStatus").and_then(Value::as_i64) == Some(2) {
+            if is_live_update(&raw, now_ms()) {
                 spawn_inbound_message(rt, raw);
             }
         }
@@ -297,19 +329,31 @@ fn handle_bridge_message_or_notice(rt: &mut EngineRuntime, event: BridgeEvent) {
     }
 }
 
+/// Hosts also push updates for old records, such as a late reaction; those are not new messages.
+fn is_live_update(raw: &Value, now_ms: i64) -> bool {
+    let delivered = raw.get("sendStatus").and_then(Value::as_i64) == Some(2);
+    let sent_secs = raw.get("msgTime").and_then(parse_json_u64);
+    delivered
+        && sent_secs
+            .and_then(|secs| i64::try_from(secs).ok())
+            .is_some_and(|secs| now_ms - secs.saturating_mul(1000) <= LIVE_UPDATE_WINDOW_MS)
+}
+
 fn spawn_fetch_self_nick(rt: &EngineRuntime) {
     let bridge = rt.bridge.clone();
     let nick_tx = rt.nick_tx.clone();
-    tokio::spawn(async move {
-        let Ok(val) = bridge.call(RpcCall::GetSelfInfo, RPC_TIMEOUT).await else {
-            return;
-        };
-        if let Some(nick) = val.get("nickname").and_then(Value::as_str)
-            && !nick.is_empty()
-        {
-            let _ = nick_tx.send(nick.to_string()).await;
-        }
-    });
+    tokio::spawn(async move { fetch_self_nick(&bridge, &nick_tx).await });
+}
+
+async fn fetch_self_nick(bridge: &BridgeHandle, nick_tx: &mpsc::Sender<String>) {
+    let Ok(val) = bridge.call(RpcCall::GetSelfInfo, RPC_TIMEOUT).await else {
+        return;
+    };
+    if let Some(nick) = val.get("nickname").and_then(Value::as_str)
+        && !nick.is_empty()
+    {
+        let _ = nick_tx.send(nick.to_string()).await;
+    }
 }
 
 /// Keeps a host QR image only when it is canonical base64 of a bounded PNG.
@@ -376,7 +420,7 @@ fn spawn_inbound_message(rt: &EngineRuntime, raw: Value) {
 
 // Counts stored messages whose sender uin stays unresolved, since OneBot never reports them.
 async fn persist_inbound(
-    store: &EngineStore,
+    store: &Arc<EngineStore>,
     bridge: &BridgeHandle,
     event_tx: &broadcast::Sender<ControlEvent>,
     raw: &Value,
@@ -391,7 +435,7 @@ async fn persist_inbound(
 
 /// `forward_gate` caps concurrent card expansions; a message that finds it full is stored unexpanded.
 async fn persist_raw_message(
-    store: &EngineStore,
+    store: &Arc<EngineStore>,
     bridge: &BridgeHandle,
     event_tx: &broadcast::Sender<ControlEvent>,
     raw: &Value,
@@ -416,11 +460,15 @@ async fn persist_raw_message(
             .or(fallback_sender_uin);
     }
     resolve_segment_refs(store, bridge, conversation, &mut decoded.segments).await;
-    expand_cards_of_new_message(store, bridge, conversation, &mut decoded, forward_gate).await;
+    expand_cards_of_new_message(store, bridge, &mut decoded, forward_gate).await;
     let new_msg = decoded.into_new_message(conversation);
-    let (view, is_new) = store.messages().save_if_new(&new_msg).ok()?;
-    if is_new {
-        let _ = event_tx.send(ControlEvent::Message(view.clone()));
+    let (view, first_announced) = store.messages().save_live(&new_msg).ok()?;
+    if !first_announced {
+        return Some(view);
+    }
+    let _ = event_tx.send(ControlEvent::Message(view.clone()));
+    if let Some(recall) = store.take_early_recall(view.native_msg_id) {
+        spawn_recall_notice(store, bridge, event_tx, recall);
     }
     Some(view)
 }
@@ -428,7 +476,6 @@ async fn persist_raw_message(
 async fn expand_cards_of_new_message(
     store: &EngineStore,
     bridge: &BridgeHandle,
-    conversation: ConversationId,
     decoded: &mut DecodedMessage,
     forward_gate: Option<&Semaphore>,
 ) {
@@ -436,22 +483,20 @@ async fn expand_cards_of_new_message(
         .segments
         .iter()
         .any(|seg| matches!(seg, MessageSegment::Forward { .. }));
-    let stored = || {
+    let announced = || {
         store
-            .messages()
-            .onebot_id_for_native(decoded.native_msg_id)
-            .is_ok_and(|id| id.is_some())
+            .announced()
+            .contains(decoded.native_msg_id)
+            .is_ok_and(|announced| announced)
     };
-    if !has_card || stored() {
+    if !has_card || announced() {
         return;
     }
     let _permit = match forward_gate.map(Semaphore::try_acquire) {
         Some(Err(_)) => return,
         permit => permit,
     };
-    let Some(peer) = conversation_peer(store, bridge, conversation).await else {
-        return;
-    };
+    let peer = record_peer(decoded);
     expand_inline_forwards(
         store,
         bridge,
@@ -512,33 +557,17 @@ fn handle_control_command(rt: &mut EngineRuntime, incoming: IncomingCommand) {
     }
     match try_handle_sync_command(rt, incoming.command) {
         Ok(reply) => send_reply(incoming.reply_tx, reply),
-        Err(async_cmd) => spawn_async_command(rt, async_cmd, incoming.reply_tx),
+        Err(async_cmd) => spawn_async_command(rt, *async_cmd, incoming.reply_tx),
     }
 }
 
 fn try_handle_sync_command(
     rt: &mut EngineRuntime,
     cmd: ControlCommand,
-) -> Result<ControlReply, ControlCommand> {
+) -> Result<ControlReply, Box<ControlCommand>> {
     let reply = match cmd {
         ControlCommand::GetStatus => ControlReply::Ok(ControlData::Status(build_status(rt))),
         ControlCommand::GetLoginState => handle_get_login_state(rt),
-        ControlCommand::GetMessages {
-            conversation,
-            after_onebot_id,
-            before_onebot_id,
-            order,
-            limit,
-        } => map_store(
-            rt.store.messages().list(
-                conversation,
-                after_onebot_id,
-                before_onebot_id,
-                order,
-                limit,
-            ),
-            |messages| ControlData::Messages { messages },
-        ),
         ControlCommand::GetMessage { onebot_id } => get_single_message(rt, onebot_id),
         ControlCommand::GetOutbox { limit } => map_store(rt.store.outbox().list(limit), |jobs| {
             ControlData::Outbox { jobs }
@@ -557,7 +586,7 @@ fn try_handle_sync_command(
             ErrorCode::InvalidArgument,
             "subscribe handled by control server",
         ),
-        async_cmd => return Err(async_cmd),
+        async_cmd => return Err(Box::new(async_cmd)),
     };
     Ok(reply)
 }
@@ -566,7 +595,7 @@ fn handle_get_login_state(rt: &EngineRuntime) -> ControlReply {
     if rt.login.session_ready && rt.login.nickname.is_empty() {
         spawn_fetch_self_nick(rt);
     }
-    ControlReply::Ok(ControlData::LoginState(rt.login.clone()))
+    ControlReply::Ok(ControlData::LoginState(Box::new(rt.login.clone())))
 }
 
 fn handle_get_alerts(rt: &EngineRuntime, include_acked: bool) -> ControlReply {
@@ -584,10 +613,27 @@ struct AsyncCtx {
     store: Arc<EngineStore>,
     bridge: BridgeHandle,
     event_tx: broadcast::Sender<ControlEvent>,
+    nick_tx: mpsc::Sender<String>,
     media_cfg: MediaConfig,
+    stage_gate: Arc<Semaphore>,
     skeys: Arc<SkeyCache>,
+    uploads: Arc<UploadStreams>,
     self_uid: Option<String>,
     self_uin: Option<u64>,
+    self_nick: String,
+}
+
+impl AsyncCtx {
+    fn ext(&self) -> crate::ext_commands::ExtCtx<'_> {
+        crate::ext_commands::ExtCtx {
+            store: &self.store,
+            bridge: &self.bridge,
+            media_cfg: &self.media_cfg,
+            self_uid: self.self_uid.as_deref(),
+            self_uin: self.self_uin,
+            self_nick: &self.self_nick,
+        }
+    }
 }
 
 fn spawn_async_command(
@@ -605,15 +651,7 @@ fn spawn_async_command(
         );
         return;
     };
-    let ctx = AsyncCtx {
-        store: Arc::clone(&rt.store),
-        bridge: rt.bridge.clone(),
-        event_tx: rt.event_tx.clone(),
-        media_cfg: rt.media_config.clone(),
-        skeys: Arc::clone(&rt.skeys),
-        self_uid: rt.login.uid.clone(),
-        self_uin: rt.login.uin,
-    };
+    let ctx = rt.async_ctx();
 
     tokio::spawn(async move {
         let _permit = permit;
@@ -629,6 +667,17 @@ async fn execute_async_command(ctx: &AsyncCtx, cmd: ControlCommand) -> ControlRe
         ControlCommand::QuickLogin { uin } => {
             call_bridge_ack(&ctx.bridge, RpcCall::QuickLogin { uin }).await
         }
+        ControlCommand::GetMessages {
+            conversation,
+            after_onebot_id,
+            before_onebot_id,
+            order,
+            limit,
+        } => {
+            let store = Arc::clone(&ctx.store);
+            let (after, before) = (after_onebot_id, before_onebot_id);
+            list_messages(store, conversation, after, before, order, limit).await
+        }
         ControlCommand::RecallMessage { onebot_id } => {
             execute_recall(&ctx.store, &ctx.bridge, onebot_id).await
         }
@@ -638,9 +687,10 @@ async fn execute_async_command(ctx: &AsyncCtx, cmd: ControlCommand) -> ControlRe
         ControlCommand::SendForwardMessage {
             conversation,
             nodes,
-        } => execute_send_forward(ctx, conversation, &nodes).await,
+            temp_group_id,
+        } => execute_send_forward(ctx, conversation, temp_group_id, &nodes).await,
         ControlCommand::GetFriends => fetch_friends(&ctx.bridge).await,
-        ControlCommand::GetGroups => fetch_groups(&ctx.bridge).await,
+        ControlCommand::GetGroups { no_cache } => fetch_groups(&ctx.bridge, no_cache).await,
         ControlCommand::GetGroupMembers { group_id, no_cache } => {
             fetch_group_members(&ctx.store, &ctx.bridge, group_id, no_cache).await
         }
@@ -656,37 +706,24 @@ async fn execute_async_media_or_fallback(ctx: &AsyncCtx, cmd: ControlCommand) ->
         ControlCommand::GetMedia {
             native_msg_id,
             element_id,
-        } => {
-            execute_get_media(
-                &ctx.store,
-                &ctx.bridge,
-                &ctx.media_cfg,
-                native_msg_id,
-                &element_id,
-            )
-            .await
-        }
+        } => match fetch_message_media(ctx, native_msg_id, &element_id).await {
+            Ok(media) => ControlReply::Ok(ControlData::Media(Box::new(media))),
+            Err(e) => media_err_reply(e),
+        },
         ControlCommand::GetMediaByFile {
             file_key,
             out_format,
-        } => {
-            execute_get_media_by_file(
-                &ctx.store,
-                &ctx.bridge,
-                &ctx.media_cfg,
-                &file_key,
-                out_format.as_deref(),
-            )
-            .await
-        }
+        } => execute_get_media_by_file(ctx, &file_key, out_format.as_deref()).await,
         ControlCommand::UploadFile {
             conversation,
             path_or_url,
             name,
             folder,
+            temp_group_id,
         } => {
             let upload = FileUpload {
                 conversation,
+                temp_group_id,
                 path_or_url,
                 name,
                 folder: folder.filter(|f| !f.is_empty() && f != "/"),
@@ -703,22 +740,41 @@ async fn execute_ext_command(ctx: &AsyncCtx, cmd: ControlCommand) -> ControlRepl
             crate::ext_commands::execute_message_ext(&ctx.store, &ctx.bridge, &ctx.media_cfg, a)
                 .await
         }
-        ControlCommand::Account(a) => {
-            crate::ext_commands::execute_account_action(
-                &ctx.store,
-                &ctx.bridge,
-                &ctx.media_cfg,
-                &ctx.skeys,
-                a,
-            )
-            .await
-        }
+        ControlCommand::Account(a) => execute_account(ctx, a).await,
         ControlCommand::GroupExt(a) => {
             crate::ext_commands::execute_group_ext(&ctx.store, &ctx.bridge, &ctx.media_cfg, a).await
         }
-        ControlCommand::File(a) => crate::ext_commands::execute_file_action(&ctx.bridge, a).await,
+        ControlCommand::File(a) => crate::ext_commands::execute_file_action(&ctx.ext(), a).await,
+        ControlCommand::Stream(a) => {
+            crate::ext_stream::execute_stream(&ctx.uploads, &ctx.media_cfg, a).await
+        }
+        ControlCommand::Social(a) => crate::ext_social::execute_social_action(&ctx.ext(), a).await,
+        ControlCommand::ChatTool(a) => {
+            crate::ext_chat_tools::execute_chat_tool(&ctx.ext(), a).await
+        }
+        ControlCommand::GroupSetting(a) => {
+            crate::ext_group_settings::execute_group_setting(&ctx.ext(), a).await
+        }
+        ControlCommand::Album(a) => crate::ext_album::execute_album_action(&ctx.ext(), a).await,
+        ControlCommand::Transfer(a) => crate::ext_transfer::execute_transfer(&ctx.ext(), a).await,
         _ => err_reply(ErrorCode::Internal, "sync command routed to async path"),
     }
+}
+
+async fn execute_account(ctx: &AsyncCtx, action: AccountAction) -> ControlReply {
+    let renames = matches!(action, AccountAction::SetSelfProfile { .. });
+    let reply = crate::ext_commands::execute_account_action(
+        &ctx.store,
+        &ctx.bridge,
+        &ctx.media_cfg,
+        &ctx.skeys,
+        action,
+    )
+    .await;
+    if renames && matches!(reply, ControlReply::Ok(_)) {
+        fetch_self_nick(&ctx.bridge, &ctx.nick_tx).await;
+    }
+    reply
 }
 
 fn send_reply(tx: oneshot::Sender<ControlReply>, reply: ControlReply) {
@@ -733,6 +789,25 @@ fn get_single_message(rt: &EngineRuntime, onebot_id: i32) -> ControlReply {
     }
 }
 
+async fn list_messages(
+    store: Arc<EngineStore>,
+    conversation: Option<ConversationId>,
+    after: Option<i32>,
+    before: Option<i32>,
+    order: MessageOrder,
+    limit: usize,
+) -> ControlReply {
+    let listing = tokio::task::spawn_blocking(move || {
+        store
+            .messages()
+            .list(conversation, after, before, order, limit)
+    });
+    match listing.await {
+        Ok(listed) => map_store(listed, |messages| ControlData::Messages { messages }),
+        Err(e) => err_reply(ErrorCode::Internal, e.to_string()),
+    }
+}
+
 fn enqueue_send_and_wait(
     rt: &mut EngineRuntime,
     conversation: ConversationId,
@@ -740,6 +815,13 @@ fn enqueue_send_and_wait(
     temp_group_id: Option<u64>,
     reply_tx: oneshot::Sender<ControlReply>,
 ) {
+    if !rt.login.session_ready {
+        send_reply(
+            reply_tx,
+            err_reply(ErrorCode::NotReady, "host session is not ready"),
+        );
+        return;
+    }
     match rt
         .outbox
         .enqueue(&rt.store, conversation, segments, temp_group_id, now_ms())
@@ -774,7 +856,7 @@ async fn execute_recall(
     let Ok(Some(msg)) = store.messages().get_by_onebot_id(onebot_id) else {
         return err_reply(ErrorCode::NotFound, "message not found");
     };
-    let Some(peer) = conversation_peer(store, bridge, msg.conversation).await else {
+    let Some(peer) = message_peer(store, bridge, &msg).await else {
         return err_reply(ErrorCode::NotReady, "peer uid unresolved");
     };
     call_bridge_ack(
@@ -806,7 +888,7 @@ async fn execute_get_forward(store: &EngineStore, bridge: &BridgeHandle, id: &st
         (None, CardTarget::Parent(parent)) => parent,
         (None, _) => return err_reply(ErrorCode::NotFound, "forward message not found"),
     };
-    let Some(peer) = conversation_peer(store, bridge, msg.conversation).await else {
+    let Some(peer) = message_peer(store, bridge, &msg).await else {
         return err_reply(ErrorCode::NotReady, "peer uid unresolved");
     };
     let source = ForwardSource {
@@ -819,9 +901,7 @@ async fn execute_get_forward(store: &EngineStore, bridge: &BridgeHandle, id: &st
             onebot_id: msg.onebot_id,
             nodes,
         }),
-        Err(EngineError::HostRejected(reason)) => err_reply(ErrorCode::HostRejected, reason),
-        Err(EngineError::Bridge(e)) => err_reply(bridge_error_code(&e), e.to_string()),
-        Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
+        Err(e) => host_err_reply(e),
     }
 }
 
@@ -897,24 +977,35 @@ fn resolve_file_key(store: &EngineStore, file_key: &str) -> Option<(u64, String)
     store.messages().lookup_media_by_name(tail).ok().flatten()
 }
 
+/// Serves message media first, then files known only from a group file listing.
+async fn fetch_keyed_media(ctx: &AsyncCtx, file_key: &str) -> Result<MediaView, EngineError> {
+    if let Some((native_id, element_id)) = resolve_file_key(&ctx.store, file_key) {
+        return fetch_message_media(ctx, native_id, &element_id).await;
+    }
+    fetch_unsent_media(ctx, file_key).await
+}
+
+async fn fetch_unsent_media(ctx: &AsyncCtx, file_id: &str) -> Result<MediaView, EngineError> {
+    let listed = ctx
+        .store
+        .listed_file(file_id)
+        .ok_or_else(|| EngineError::NotFound("media file is in no message or listing".into()))?;
+    fetch_listed_file(&ctx.bridge, &ctx.media_cfg, file_id, &listed).await
+}
+
 async fn execute_get_media_by_file(
-    store: &EngineStore,
-    bridge: &BridgeHandle,
-    media_cfg: &MediaConfig,
+    ctx: &AsyncCtx,
     file_key: &str,
     out_format: Option<&str>,
 ) -> ControlReply {
-    let Some((native_id, el_part)) = resolve_file_key(store, file_key) else {
-        return err_reply(ErrorCode::NotFound, "media file not found in message index");
+    let mut media = match fetch_keyed_media(ctx, file_key).await {
+        Ok(media) => media,
+        Err(e) => return media_err_reply(e),
     };
-    let reply = execute_get_media(store, bridge, media_cfg, native_id, &el_part).await;
     let Some(fmt) = out_format else {
-        return reply;
+        return ControlReply::Ok(ControlData::Media(Box::new(media)));
     };
-    let ControlReply::Ok(ControlData::Media(mut media)) = reply else {
-        return reply;
-    };
-    let out_dir = match crate::media::ensure_cache_root(media_cfg) {
+    let out_dir = match crate::media::ensure_cache_root(&ctx.media_cfg) {
         Ok(dir) => dir,
         Err(e) => return err_reply(ErrorCode::NotReady, e.to_string()),
     };
@@ -925,7 +1016,7 @@ async fn execute_get_media_by_file(
             if converted != Path::new(&media.local_path) {
                 retarget_media(&mut media, &converted, fmt);
             }
-            ControlReply::Ok(ControlData::Media(media))
+            ControlReply::Ok(ControlData::Media(Box::new(media)))
         }
         Err(EngineError::NotReady(m)) => err_reply(ErrorCode::NotReady, m),
         Err(e) => err_reply(ErrorCode::InvalidArgument, e.to_string()),
@@ -945,24 +1036,19 @@ fn retarget_media(view: &mut MediaView, converted: &Path, fmt: &str) {
 }
 
 async fn execute_upload_file(ctx: &AsyncCtx, upload: FileUpload) -> ControlReply {
-    let prepared = match stage_upload(&ctx.media_cfg, upload.path_or_url, upload.name).await {
+    let target = open_send_peer(&ctx.ext(), upload.conversation, upload.temp_group_id).await;
+    let peer = match target {
+        Ok(peer) => peer,
+        Err(e) => return host_err_reply(e),
+    };
+    let prepared = match stage_upload(ctx, upload.path_or_url, upload.name).await {
         Ok(p) => p,
         Err(reply) => return reply,
     };
-    let Some(peer) = conversation_peer(&ctx.store, &ctx.bridge, upload.conversation).await else {
-        return err_reply(ErrorCode::NotReady, "target peer unresolved");
+    let mut elements = match encode_upload(&prepared, upload.folder) {
+        Ok(elements) => elements,
+        Err(e) => return err_reply(ErrorCode::InvalidArgument, e.to_string()),
     };
-    let mut elements = encode_out_elements(
-        &prepared.segments,
-        None,
-        &HashMap::new(),
-        &prepared.image_meta,
-        &prepared.video_meta,
-        &prepared.record_secs,
-    );
-    if let (Some(folder), Some(file_el)) = (upload.folder, elements.first_mut()) {
-        file_el["fileElement"]["folderId"] = Value::String(folder);
-    }
     if let Err(e) = relay_outbound_files(&ctx.bridge, &mut elements).await {
         return err_reply(ErrorCode::BridgeFailed, e.to_string());
     }
@@ -991,15 +1077,34 @@ async fn execute_upload_file(ctx: &AsyncCtx, upload: FileUpload) -> ControlReply
     })
 }
 
+fn encode_upload(
+    prepared: &PreparedOutbound,
+    folder: Option<String>,
+) -> Result<Vec<Value>, EngineError> {
+    let mut elements = encode_out_elements(
+        &prepared.segments,
+        None,
+        &HashMap::new(),
+        &prepared.image_meta,
+        &prepared.video_meta,
+        &prepared.record_secs,
+    )?;
+    if let (Some(folder), Some(file_el)) = (folder, elements.first_mut()) {
+        file_el["fileElement"]["folderId"] = Value::String(folder);
+    }
+    Ok(elements)
+}
+
 struct FileUpload {
     conversation: ConversationId,
+    temp_group_id: Option<u64>,
     path_or_url: String,
     name: String,
     folder: Option<String>,
 }
 
 async fn stage_upload(
-    media_cfg: &MediaConfig,
+    ctx: &AsyncCtx,
     path_or_url: String,
     name: String,
 ) -> Result<PreparedOutbound, ControlReply> {
@@ -1007,7 +1112,7 @@ async fn stage_upload(
         path: path_or_url,
         name: Some(name),
     }];
-    match prepare_outbound_segments(&segs, media_cfg).await {
+    match stage_segments(ctx, &segs).await {
         Ok(p) => Ok(p),
         Err(EngineError::MediaTooLarge(sz)) => Err(err_reply(
             ErrorCode::LimitExceeded,
@@ -1025,30 +1130,35 @@ fn sent_file_uuid(raw: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-async fn execute_get_media(
-    store: &EngineStore,
-    bridge: &BridgeHandle,
-    media_cfg: &MediaConfig,
+async fn fetch_message_media(
+    ctx: &AsyncCtx,
     native_msg_id: u64,
     element_id: &str,
-) -> ControlReply {
-    let Some(msg) = media_owner(store, native_msg_id) else {
-        return err_reply(ErrorCode::NotFound, "message not found");
-    };
-    match fetch_media(store, bridge, media_cfg, &msg, element_id).await {
-        Ok(media) => ControlReply::Ok(ControlData::Media(media)),
-        Err(EngineError::MediaTooLarge(sz)) => err_reply(
+) -> Result<MediaView, EngineError> {
+    if native_msg_id == LISTED_FILE_MSG_ID {
+        return fetch_unsent_media(ctx, element_id).await;
+    }
+    let msg = media_owner(&ctx.store, native_msg_id)
+        .ok_or_else(|| EngineError::NotFound("message not found".into()))?;
+    fetch_media(&ctx.store, &ctx.bridge, &ctx.media_cfg, &msg, element_id).await
+}
+
+fn media_err_reply(err: EngineError) -> ControlReply {
+    match err {
+        EngineError::MediaTooLarge(sz) => err_reply(
             ErrorCode::LimitExceeded,
             format!("media exceeds size limit ({sz})"),
         ),
-        Err(EngineError::NotFound(m)) => err_reply(ErrorCode::NotFound, m),
-        Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
+        EngineError::TooManyFiles(_) => err_reply(ErrorCode::LimitExceeded, err.to_string()),
+        EngineError::NotFound(reason) => err_reply(ErrorCode::NotFound, reason),
+        e => host_err_reply(e),
     }
 }
 
 async fn execute_send_forward(
     ctx: &AsyncCtx,
     conversation: ConversationId,
+    temp_group_id: Option<u64>,
     nodes: &[ForwardNode],
 ) -> ControlReply {
     if nodes.is_empty() {
@@ -1060,26 +1170,14 @@ async fn execute_send_forward(
             format!("too many forward nodes ({})", nodes.len()),
         );
     }
-    let Some(uid) = ctx.self_uid.clone() else {
+    let Some(self_uid) = ctx.self_uid.as_deref() else {
         return err_reply(ErrorCode::NotReady, "self uid unavailable");
     };
-    let Some(dst) = conversation_peer(&ctx.store, &ctx.bridge, conversation).await else {
-        return err_reply(ErrorCode::NotReady, "target peer unresolved");
+    let dst = match open_send_peer(&ctx.ext(), conversation, temp_group_id).await {
+        Ok(peer) => peer,
+        Err(e) => return host_err_reply(e),
     };
-    let self_peer = Peer {
-        chat_type: ChatType::C2c,
-        peer_uid: uid,
-        guild_id: String::new(),
-    };
-    let res = send_custom_forward(
-        &ctx.store,
-        &ctx.bridge,
-        &ctx.media_cfg,
-        &self_peer,
-        &dst,
-        nodes,
-    )
-    .await;
+    let res = send_custom_forward(&ctx.ext(), &dst, nodes, self_uid).await;
     finish_send_forward(ctx, res).await
 }
 
@@ -1107,7 +1205,7 @@ async fn finish_send_forward(
             ErrorCode::LimitExceeded,
             format!("too many forward nodes ({n})"),
         ),
-        Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
+        Err(e) => media_err_reply(e),
     }
 }
 
@@ -1359,32 +1457,29 @@ fn parse_friends_list(val: &Value) -> Vec<FriendInfo> {
         .collect()
 }
 
-async fn fetch_groups(bridge: &BridgeHandle) -> ControlReply {
-    match bridge.call(RpcCall::GetGroups, RPC_TIMEOUT).await {
+async fn fetch_groups(bridge: &BridgeHandle, force: bool) -> ControlReply {
+    match bridge.call(RpcCall::GetGroups { force }, RPC_TIMEOUT).await {
         Ok(val) => {
             let items = val.as_array().map(Vec::as_slice).unwrap_or(&[]);
-            let groups = items
-                .iter()
-                .filter_map(|v| {
-                    let group_id = parse_json_u64(v.get("groupCode")?)?;
-                    Some(GroupInfo {
-                        group_id,
-                        group_name: v
-                            .get("groupName")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .into(),
-                        member_count: v.get("memberCount").and_then(Value::as_u64).unwrap_or(0)
-                            as u32,
-                        max_member_count: v.get("maxMember").and_then(Value::as_u64).unwrap_or(0)
-                            as u32,
-                    })
-                })
-                .collect();
+            let groups = items.iter().filter_map(parse_group).collect();
             ControlReply::Ok(ControlData::Groups { groups })
         }
         Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
     }
+}
+
+fn parse_group(v: &Value) -> Option<GroupInfo> {
+    let text = |key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default();
+    let count = |key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0) as u32;
+    let muted_until = v.get("groupShutupExpireTime").and_then(parse_json_u64);
+    Some(GroupInfo {
+        group_id: parse_json_u64(v.get("groupCode")?)?,
+        group_name: text("groupName").into(),
+        remark: text("remarkName").into(),
+        all_shut: muted_until.is_some_and(|until| until > 0),
+        member_count: count("memberCount"),
+        max_member_count: count("maxMember"),
+    })
 }
 
 async fn fetch_group_members(
@@ -1418,76 +1513,85 @@ fn parse_json_u64(val: &Value) -> Option<u64> {
 }
 
 fn pump_outbox(rt: &mut EngineRuntime) {
+    if !rt.login.session_ready {
+        return;
+    }
     let ts = now_ms();
-    let send_timeout = rt.outbox.send_timeout();
-    while let Ok(Some(job)) = rt.outbox.pop_ready(&rt.store, ts) {
-        let store = Arc::clone(&rt.store);
-        let bridge = rt.bridge.clone();
-        let event_tx = rt.event_tx.clone();
-        let media_cfg = rt.media_config.clone();
-        let done_tx = rt.send_done_tx.clone();
-        let self_uin = rt.login.uin;
-        tokio::spawn(async move {
-            let outcome = execute_outbox_job(
-                &store,
-                &bridge,
-                &event_tx,
-                &media_cfg,
-                self_uin,
-                send_timeout,
-                job,
-            )
-            .await;
-            let _ = done_tx.send(outcome).await;
-        });
+    loop {
+        match rt.outbox.pop_ready(&rt.store, ts) {
+            Ok(Some(job)) => spawn_outbox_job(rt, job),
+            Ok(None) => return,
+            Err(job) => fail_unstarted_job(rt, job, ts),
+        }
     }
 }
 
-async fn execute_outbox_job(
-    store: &EngineStore,
-    bridge: &BridgeHandle,
-    event_tx: &broadcast::Sender<ControlEvent>,
-    media_cfg: &MediaConfig,
-    self_uin: Option<u64>,
-    send_timeout: Duration,
-    job: QueuedSend,
-) -> SendOutcome {
-    let result = send_outbox_payload(
-        store,
-        bridge,
-        event_tx,
-        media_cfg,
-        self_uin,
-        send_timeout,
-        &job,
-    )
-    .await;
-    SendOutcome {
-        conversation: job.conversation,
-        job_id: job.job_id,
-        result,
+fn fail_unstarted_job(rt: &mut EngineRuntime, job: UnstartedJob, ts: i64) {
+    let reason = job.error.to_string();
+    let _ = rt
+        .outbox
+        .mark_failed(&rt.store, job.conversation, job.job_id, reason.clone(), ts);
+    answer_waiter(rt, job.job_id, err_reply(ErrorCode::Internal, reason));
+}
+
+fn spawn_outbox_job(rt: &EngineRuntime, job: QueuedSend) {
+    let ctx = rt.async_ctx();
+    let send_timeout = rt.outbox.send_timeout();
+    let done_tx = rt.send_done_tx.clone();
+    tokio::spawn(async move {
+        let result = send_outbox_payload(&ctx, send_timeout, &job).await;
+        let outcome = SendOutcome {
+            conversation: job.conversation,
+            job_id: job.job_id,
+            result,
+        };
+        let _ = done_tx.send(outcome).await;
+    });
+}
+
+fn answer_waiter(rt: &mut EngineRuntime, job_id: u64, reply: ControlReply) {
+    if let Some(waiter) = rt.send_waiters.remove(&job_id) {
+        send_reply(waiter, reply);
     }
+}
+
+/// Media segments stage under a shared gate; plain messages never wait for it.
+async fn stage_segments(
+    ctx: &AsyncCtx,
+    segments: &[OutSegment],
+) -> Result<PreparedOutbound, EngineError> {
+    let segments = resolve_contacts(&ctx.bridge, segments).await?;
+    let _permit = if segments.iter().any(needs_staging) {
+        let permit = ctx.stage_gate.acquire().await;
+        Some(permit.map_err(|e| EngineError::NotReady(e.to_string()))?)
+    } else {
+        None
+    };
+    prepare_outbound_segments(&segments, &ctx.media_cfg).await
+}
+
+fn needs_staging(segment: &OutSegment) -> bool {
+    matches!(
+        segment,
+        OutSegment::Image { .. }
+            | OutSegment::Record { .. }
+            | OutSegment::Video { .. }
+            | OutSegment::File { .. }
+    )
 }
 
 async fn send_outbox_payload(
-    store: &EngineStore,
-    bridge: &BridgeHandle,
-    event_tx: &broadcast::Sender<ControlEvent>,
-    media_cfg: &MediaConfig,
-    self_uin: Option<u64>,
+    ctx: &AsyncCtx,
     send_timeout: Duration,
     job: &QueuedSend,
 ) -> Result<(Option<u64>, Option<i32>), String> {
-    let prepared = prepare_outbound_segments(&job.segments, media_cfg)
+    let (store, bridge) = (&ctx.store, &ctx.bridge);
+    let peer = open_send_peer(&ctx.ext(), job.conversation, job.temp_group_id)
         .await
         .map_err(|e| e.to_string())?;
-    let Some(mut peer) = conversation_peer(store, bridge, job.conversation).await else {
-        return Err("peer uid unresolved".into());
-    };
-    if let (ConversationId::Private { .. }, Some(gid)) = (job.conversation, job.temp_group_id) {
-        peer.chat_type = ChatType::Temp;
-        peer.guild_id = gid.to_string();
-    }
+    let prepared = stage_segments(ctx, &job.segments)
+        .await
+        .map_err(|e| e.to_string())?;
     let (reply_native, uid_map) = prepare_send_refs(store, bridge, &prepared.segments).await;
     let mut elements = encode_out_elements(
         &prepared.segments,
@@ -1496,7 +1600,8 @@ async fn send_outbox_payload(
         &prepared.image_meta,
         &prepared.video_meta,
         &prepared.record_secs,
-    );
+    )
+    .map_err(|e| e.to_string())?;
     relay_outbound_files(bridge, &mut elements)
         .await
         .map_err(|e| e.to_string())?;
@@ -1513,7 +1618,7 @@ async fn send_outbox_payload(
     prepared.cleanup();
     let (native_id, raw) = validate_send_reply(&data)?;
     let onebot_id = match raw {
-        Some(ref val) => persist_raw_message(store, bridge, event_tx, val, self_uin, None)
+        Some(ref val) => persist_raw_message(store, bridge, &ctx.event_tx, val, ctx.self_uin, None)
             .await
             .map(|v| v.onebot_id),
         None => native_id.and_then(|n| store.messages().onebot_id_for_native(n).ok().flatten()),
@@ -1561,9 +1666,7 @@ fn finish_outbox_send(rt: &mut EngineRuntime, outcome: SendOutcome) {
             err_reply(ErrorCode::BridgeFailed, err)
         }
     };
-    if let Some(waiter) = rt.send_waiters.remove(&outcome.job_id) {
-        send_reply(waiter, reply);
-    }
+    answer_waiter(rt, outcome.job_id, reply);
     pump_outbox(rt);
 }
 
@@ -1593,20 +1696,6 @@ async fn prepare_send_refs(
         }
     }
     (reply_native, uid_map)
-}
-
-async fn conversation_peer(
-    store: &EngineStore,
-    bridge: &BridgeHandle,
-    conv: ConversationId,
-) -> Option<Peer> {
-    match conv {
-        ConversationId::Group { group_id } => Some(conv.to_peer(group_id.to_string())),
-        ConversationId::Private { uin } => {
-            let uid = resolve_uin_to_uid(store, bridge, uin).await?;
-            Some(conv.to_peer(uid))
-        }
-    }
 }
 
 async fn call_bridge_ack(bridge: &BridgeHandle, call: RpcCall) -> ControlReply {
@@ -1651,6 +1740,15 @@ fn map_store<T>(res: Result<T, EngineError>, f: impl FnOnce(T) -> ControlData) -
     }
 }
 
+fn host_err_reply(err: EngineError) -> ControlReply {
+    match err {
+        EngineError::HostRejected(reason) => err_reply(ErrorCode::HostRejected, reason),
+        EngineError::Bridge(e) => err_reply(bridge_error_code(&e), e.to_string()),
+        EngineError::NotReady(reason) => err_reply(ErrorCode::NotReady, reason),
+        e => err_reply(ErrorCode::BridgeFailed, e.to_string()),
+    }
+}
+
 fn err_reply(code: ErrorCode, msg: impl Into<String>) -> ControlReply {
     ControlReply::Err {
         code,
@@ -1670,15 +1768,17 @@ mod tests {
     use std::sync::atomic::AtomicI64;
 
     use bridge::{BridgeFrame, RpcReply};
-    use control::ControlClient;
+    use control::{ControlClient, ControlError, NoticeEvent};
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
     use super::*;
     use crate::identity::tests::member_list_host;
-    use crate::media::tests::rpc_bridge;
-    use crate::store::NewMessage;
+    use crate::media::HOST_READ_GRACE;
+    use crate::media::tests::{RpcLog, age_entry, rpc_bridge, split_dirs};
+    use crate::store::tests::garble_outbox_row;
+    use crate::store::{ListedGroupFile, NewMessage};
 
     #[test]
     fn transcoded_records_report_the_converted_file() {
@@ -1822,7 +1922,7 @@ mod tests {
     async fn group_senders_resolve_through_member_list_and_misses_are_counted() {
         let db = std::env::temp_dir().join(format!("cym_run_sender_{}.redb", std::process::id()));
         let _ = std::fs::remove_file(&db);
-        let store = EngineStore::open(&db).expect("open");
+        let store = Arc::new(EngineStore::open(&db).expect("open"));
         let (bridge, _log, tasks) = rpc_bridge("run_sender", member_list_host).await;
         let (event_tx, _events) = broadcast::channel(8);
         let msg = |id: &str, uid: &str| {
@@ -1856,6 +1956,48 @@ mod tests {
         )
         .await;
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn only_recent_delivered_updates_count_as_live() {
+        let now = 1_760_000_600_000;
+        let update = |status: i32, secs: &str| json!({ "sendStatus": status, "msgTime": secs });
+        assert!(is_live_update(&update(2, "1760000590"), now));
+        assert!(!is_live_update(&update(2, "1759996000"), now));
+        assert!(!is_live_update(&update(1, "1760000590"), now));
+    }
+
+    #[tokio::test]
+    async fn recall_that_outran_its_message_is_announced_after_it() {
+        let db = std::env::temp_dir().join(format!("cym_run_early_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let store = Arc::new(EngineStore::open(&db).expect("open"));
+        let (bridge, _log, tasks) = rpc_bridge("run_early", member_list_host).await;
+        let (event_tx, mut events) = broadcast::channel(8);
+        let recall = json!({ "msgId": "890", "operatorUid": "u_b", "operatorUin": "2002" });
+        store.park_early_recall(890, recall);
+        let raw = json!({ "msgId": "890", "chatType": 2, "peerUid": "900", "senderUid": "u_a",
+            "senderUin": "1001", "msgTime": "1700000000",
+            "elements": [{ "elementType": 1, "textElement": { "content": "hi" } }] });
+        persist_raw_message(&store, &bridge, &event_tx, &raw, None, None)
+            .await
+            .expect("stored");
+        let ControlEvent::Message(message) = events.recv().await.expect("message") else {
+            panic!("the message must come first");
+        };
+        let notice = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("recall in time")
+            .expect("recall");
+        let expected = ControlEvent::Notice(NoticeEvent::GroupRecall {
+            group_id: 900,
+            user_id: 1001,
+            operator_id: 2002,
+            message_id: message.onebot_id,
+        });
+        assert_eq!(notice, expected);
         tasks.iter().for_each(tokio::task::JoinHandle::abort);
         let _ = std::fs::remove_file(&db);
     }
@@ -1894,7 +2036,7 @@ mod tests {
     async fn full_forward_gate_stores_cards_unexpanded() {
         let db = std::env::temp_dir().join(format!("cym_run_gate_{}.redb", std::process::id()));
         let _ = std::fs::remove_file(&db);
-        let store = EngineStore::open(&db).expect("open");
+        let store = Arc::new(EngineStore::open(&db).expect("open"));
         let (bridge, log, tasks) = rpc_bridge("run_gate", card_host).await;
         let (event_tx, _events) = broadcast::channel(8);
         let gate = Semaphore::new(1);
@@ -1924,15 +2066,52 @@ mod tests {
             stored_card_nodes(&store, 701),
         );
         assert_eq!(nodes, (None, Some(1)));
-        let pulls = log
-            .lock()
-            .expect("log")
-            .iter()
-            .filter(|call| matches!(call, RpcCall::GetMultiMsg { .. }))
-            .count();
-        assert_eq!(pulls, 1);
+        assert_eq!(card_pulls(&log), 1);
         tasks.iter().for_each(tokio::task::JoinHandle::abort);
         let _ = std::fs::remove_file(&db);
+    }
+
+    fn card_pulls(log: &RpcLog) -> usize {
+        let calls = log.lock().expect("log");
+        calls
+            .iter()
+            .filter(|call| matches!(call, RpcCall::GetMultiMsg { .. }))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_repeated_record_is_neither_announced_nor_expanded_again() {
+        let db = std::env::temp_dir().join(format!("cym_run_repeat_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let store = Arc::new(EngineStore::open(&db).expect("open"));
+        let (bridge, log, tasks) = rpc_bridge("run_repeat", card_host).await;
+        let (event_tx, mut events) = broadcast::channel(8);
+        let raw = card_msg("700");
+        let full = Semaphore::new(0);
+        for gate in [Some(&full), None] {
+            let view = persist_raw_message(&store, &bridge, &event_tx, &raw, None, gate).await;
+            assert!(view.is_some());
+        }
+        assert!(matches!(events.try_recv(), Ok(ControlEvent::Message(_))));
+        assert!(events.try_recv().is_err());
+        assert_eq!(card_pulls(&log), 0);
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn startup_sweeps_copies_staged_by_an_earlier_run() {
+        let (base, media_config) = split_dirs("startup_sweep");
+        let stale = base.join("cache").join("out_old.png");
+        std::fs::write(&stale, b"x").expect("write");
+        age_entry(&stale, HOST_READ_GRACE * 2);
+        let opts = EngineOptions {
+            media_config,
+            ..test_engine_options(&base)
+        };
+        let _opened = open_store(&opts).expect("open");
+        assert!(!stale.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
@@ -2194,17 +2373,244 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    async fn send_hello_and_assert_persisted(client: &ControlClient) -> i32 {
-        let sent = client
-            .request(ControlCommand::SendMessage {
-                conversation: ConversationId::Group { group_id: 900 },
-                segments: vec![OutSegment::Text {
-                    text: "hello".into(),
-                }],
-                temp_group_id: None,
+    #[tokio::test]
+    async fn restored_jobs_wait_for_the_session_while_new_sends_fail_fast() {
+        let base = std::env::temp_dir().join(format!("cym_run_restore_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let opts = test_engine_options(&base);
+        queue_job_for_group(&opts.db_path, 901);
+        let (bridge_sock, client) = (
+            opts.bridge_sock.clone(),
+            ControlClient::new(&opts.control_sock),
+        );
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let eng = tokio::spawn(run_engine(opts, stop_rx));
+
+        let (r, mut w) = connect_with_retry(&bridge_sock).await.into_split();
+        let mut frames = BufReader::new(r).lines();
+        let hello = BridgeFrame::Event(BridgeEvent::Hello { protocol: 1 });
+        write_frame(&mut w, &hello).await;
+        let refused = client.request(hello_command()).await;
+        assert!(matches!(
+            refused,
+            Err(ControlError::Remote {
+                code: ErrorCode::NotReady,
+                ..
             })
+        ));
+        let early = tokio::time::timeout(OUTBOX_TICK * 3, next_sent_peer(&mut frames)).await;
+        assert!(early.is_err(), "sent without a session: {early:?}");
+
+        write_frame(&mut w, &BridgeFrame::Event(BridgeEvent::SessionReady)).await;
+        let peer = tokio::time::timeout(Duration::from_secs(2), next_sent_peer(&mut frames))
             .await
-            .expect("send");
+            .expect("restored job sent");
+        assert_eq!(peer, "901");
+
+        let _ = stop_tx.send(true);
+        let _ = eng.await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn job_whose_start_cannot_be_stored_answers_its_waiter() {
+        let (mut rt, _nicks, base, tasks) = scripted_runtime("stuck", member_list_host).await;
+        let store = Arc::clone(&rt.store);
+        rt.login.session_ready = true;
+        let conversation = ConversationId::Group { group_id: 900 };
+        let segments = vec![OutSegment::Text { text: "hi".into() }];
+        let job = rt
+            .outbox
+            .enqueue(&store, conversation, segments, None, 1)
+            .expect("enqueue");
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        rt.send_waiters.insert(job.job_id, reply_tx);
+        garble_outbox_row(&store, job.job_id);
+
+        pump_outbox(&mut rt);
+
+        assert!(matches!(
+            reply_rx.try_recv(),
+            Ok(ControlReply::Err {
+                code: ErrorCode::Internal,
+                ..
+            })
+        ));
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn media_of_a_listed_file_needs_no_stored_message() {
+        let host = |call: &RpcCall| match call {
+            RpcCall::ReadFile { .. } => json!({ "data": "SGVsbG8=", "size": 5 }),
+            _ => json!({ "filePath": "/device/plan.txt" }),
+        };
+        let (rt, _nicks, base, tasks) = scripted_runtime("listed", host).await;
+        let listed = ListedGroupFile {
+            group_id: 700,
+            model_id: "42".into(),
+            file_name: "plan.txt".into(),
+            size: 5,
+        };
+        rt.store
+            .remember_listed_files(vec![("/f-1".into(), listed)]);
+        let by_element = |element_id: &str| ControlCommand::GetMedia {
+            native_msg_id: LISTED_FILE_MSG_ID,
+            element_id: element_id.into(),
+        };
+        let by_key = |file_key: &str| ControlCommand::GetMediaByFile {
+            file_key: file_key.into(),
+            out_format: None,
+        };
+        for known in [by_element("/f-1"), by_key("/f-1")] {
+            let served = execute_async_command(&rt.async_ctx(), known).await;
+            assert!(matches!(
+                served,
+                ControlReply::Ok(ControlData::Media(media)) if media.file_name == "plan.txt"
+            ));
+        }
+        for unknown in [by_element("/f-2"), by_key("/f-2")] {
+            let refused = execute_async_command(&rt.async_ctx(), unknown).await;
+            assert!(matches!(
+                refused,
+                ControlReply::Err {
+                    code: ErrorCode::NotFound,
+                    ..
+                }
+            ));
+        }
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn group_list_reads_remark_and_mute_and_can_be_forced() {
+        let host = |call: &RpcCall| match call {
+            RpcCall::GetGroups { force: true } => json!([{
+                "groupCode": "1", "groupName": "g", "remarkName": "work",
+                "groupShutupExpireTime": "4294967295", "memberCount": 3, "maxMember": 200,
+            }]),
+            _ => json!([{ "groupCode": "2", "groupName": "h", "groupShutupExpireTime": "0" }]),
+        };
+        let (rt, _nicks, base, tasks) = scripted_runtime("groups", host).await;
+        let ctx = rt.async_ctx();
+        let forced = execute_async_command(&ctx, ControlCommand::GetGroups { no_cache: true });
+        let group = GroupInfo {
+            group_id: 1,
+            group_name: "g".into(),
+            remark: "work".into(),
+            all_shut: true,
+            member_count: 3,
+            max_member_count: 200,
+        };
+        let groups = vec![group];
+        assert_eq!(
+            forced.await,
+            ControlReply::Ok(ControlData::Groups { groups })
+        );
+        let cached = execute_async_command(&ctx, ControlCommand::GetGroups { no_cache: false });
+        let groups = vec![GroupInfo {
+            group_id: 2,
+            group_name: "h".into(),
+            ..GroupInfo::default()
+        }];
+        assert_eq!(
+            cached.await,
+            ControlReply::Ok(ControlData::Groups { groups })
+        );
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn renaming_the_account_refreshes_its_nickname() {
+        let host = |call: &RpcCall| match call {
+            RpcCall::GetSelfInfo => json!({ "nickname": "new name" }),
+            _ => json!({ "result": 0, "errMsg": "" }),
+        };
+        let (rt, mut nicks, base, tasks) = scripted_runtime("rename", host).await;
+        let rename = ControlCommand::Account(AccountAction::SetSelfProfile {
+            nickname: "new name".into(),
+            company: String::new(),
+            email: String::new(),
+            college: String::new(),
+            personal_note: String::new(),
+            sex: None,
+        });
+        let reply = execute_async_command(&rt.async_ctx(), rename).await;
+        assert!(matches!(reply, ControlReply::Ok(_)), "{reply:?}");
+        assert_eq!(nicks.try_recv().as_deref(), Ok("new name"));
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    async fn scripted_runtime(
+        label: &str,
+        host: fn(&RpcCall) -> Value,
+    ) -> (
+        EngineRuntime,
+        mpsc::Receiver<String>,
+        PathBuf,
+        Vec<tokio::task::JoinHandle<()>>,
+    ) {
+        let label = format!("run_{label}");
+        let (base, media) = split_dirs(&label);
+        let store = Arc::new(EngineStore::open(&base.join("engine.redb")).expect("open"));
+        let (bridge, _log, tasks) = rpc_bridge(&label, host).await;
+        let (nick_tx, nicks) = mpsc::channel(1);
+        let rt = EngineRuntime::new(
+            store,
+            bridge,
+            broadcast::channel(8).0,
+            mpsc::channel(1).0,
+            nick_tx,
+            OutboxScheduler::new(OutboxConfig::default()),
+            media,
+        );
+        (rt, nicks, base, tasks)
+    }
+
+    fn queue_job_for_group(db: &Path, group_id: u64) {
+        let store = EngineStore::open(db).expect("open");
+        let segments = [OutSegment::Text {
+            text: "queued".into(),
+        }];
+        store
+            .outbox()
+            .create(ConversationId::Group { group_id }, &segments, None, 1)
+            .expect("queue");
+    }
+
+    async fn next_sent_peer(
+        frames: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+    ) -> String {
+        loop {
+            let line = frames.next_line().await.expect("read").expect("open");
+            let frame: BridgeFrame = serde_json::from_str(&line).expect("frame");
+            if let BridgeFrame::Call {
+                call: RpcCall::SendMsg { peer, .. },
+                ..
+            } = frame
+            {
+                return peer.peer_uid;
+            }
+        }
+    }
+
+    fn hello_command() -> ControlCommand {
+        ControlCommand::SendMessage {
+            conversation: ConversationId::Group { group_id: 900 },
+            segments: vec![OutSegment::Text {
+                text: "hello".into(),
+            }],
+            temp_group_id: None,
+        }
+    }
+
+    async fn send_hello_and_assert_persisted(client: &ControlClient) -> i32 {
+        let sent = client.request(hello_command()).await.expect("send");
         let ControlData::Sent {
             onebot_id: Some(ob_id),
             ..
@@ -2251,7 +2657,7 @@ mod tests {
         json!({
             "msgId": "777001", "chatType": 2, "peerUid": "900",
             "senderUid": "u_self", "senderUin": "10001", "sendNickName": "Bot",
-            "msgTime": "1760000000", "sendStatus": 2,
+            "msgTime": (now_ms() / 1000).to_string(), "sendStatus": 2,
             "elements": [{ "elementType": 1, "elementId": "e1", "textElement": { "content": "hello", "atType": 0 } }]
         })
     }
@@ -2274,6 +2680,7 @@ mod tests {
             }),
         )
         .await;
+        write_frame(&mut w, &BridgeFrame::Event(BridgeEvent::SessionReady)).await;
         let mut reader = BufReader::new(r);
         let mut line = String::new();
         while reader.read_line(&mut line).await.unwrap_or(0) > 0 {

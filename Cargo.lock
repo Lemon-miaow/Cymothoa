@@ -926,6 +926,7 @@ name = "onebot"
 version = "0.0.0-dev"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "control",
  "futures-util",
  "hex",

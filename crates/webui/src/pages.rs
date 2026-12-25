@@ -6,10 +6,13 @@ use maud::{Markup, PreEscaped, html};
 
 use crate::assets::render_qr_svg;
 use crate::view::{
-    NavSection, alert_badge, format_account, format_conversation, format_conversation_named,
-    format_sender, outbox_badge, session_badge, session_phase, summarize_segments,
+    EngineResult, NavSection, alert_badge, format_account, format_conversation,
+    format_conversation_named, format_sender, outbox_badge, session_badge, session_phase,
+    summarize_segments,
 };
-use crate::widgets::{badge, bare_shell, brand_emblem, card, card_with_action, page_shell};
+use crate::widgets::{
+    action_error, badge, bare_shell, brand_emblem, card, card_with_action, load_error, page_shell,
+};
 
 pub fn render_auth(failed: bool) -> Markup {
     let body = html! {
@@ -34,36 +37,50 @@ pub fn render_auth(failed: bool) -> Markup {
     bare_shell("认证", body)
 }
 
-pub fn render_overview(status: &EngineStatusView, login: &LoginStateView) -> Markup {
-    let state_badge = session_badge(session_phase(status.bridge_connected, status.session_ready));
-    let account = format_account(status.self_uin.or(login.uin), &login.nickname);
-    let initial = account_initial(&login.nickname, status.self_uin.or(login.uin));
+pub fn render_overview(
+    status: &EngineResult<EngineStatusView>,
+    login: &EngineResult<LoginStateView>,
+) -> Markup {
     let content = html! {
         div id="sse-overview" data-sse-refresh="1" {
-            section class="hero-card" {
-                div class="hero-identity" {
-                    div class="avatar-circle" { (initial) }
-                    div {
-                        div class="hero-title" {
-                            span { (account) }
-                            (badge(&state_badge))
-                        }
-                        div class="hero-meta" {
-                            "进程外 Rust 引擎 · 官方高层 N-API 桥接 · v" (control::VERSION)
-                        }
-                    }
+            @match (status, login) {
+                (Ok(status), Ok(login)) => {
+                    (render_overview_hero(status, login))
+                    (render_overview_metrics(status))
                 }
-                div class="hero-links" {
-                    a href="/messages" class="btn secondary" { "查看消息流" }
-                    a href="/network" class="btn secondary" { "网络适配器" }
-                    a href="/debug" class="btn" { "打开调试器" }
-                }
+                (Err(reason), _) | (_, Err(reason)) => (load_error(reason)),
             }
-            (render_overview_metrics(status))
             (render_overview_shortcuts())
         }
     };
     page_shell("总览", NavSection::Overview, content, html! {})
+}
+
+fn render_overview_hero(status: &EngineStatusView, login: &LoginStateView) -> Markup {
+    let state_badge = session_badge(session_phase(status.bridge_connected, status.session_ready));
+    let account = format_account(status.self_uin.or(login.uin), &login.nickname);
+    let initial = account_initial(&login.nickname, status.self_uin.or(login.uin));
+    html! {
+        section class="hero-card" {
+            div class="hero-identity" {
+                div class="avatar-circle" { (initial) }
+                div {
+                    div class="hero-title" {
+                        span { (account) }
+                        (badge(&state_badge))
+                    }
+                    div class="hero-meta" {
+                        "进程外 Rust 引擎 · 官方高层 N-API 桥接 · v" (control::VERSION)
+                    }
+                }
+            }
+            div class="hero-links" {
+                a href="/messages" class="btn secondary" { "查看消息流" }
+                a href="/network" class="btn secondary" { "网络适配器" }
+                a href="/debug" class="btn" { "打开调试器" }
+            }
+        }
+    }
 }
 
 fn render_overview_metrics(status: &EngineStatusView) -> Markup {
@@ -151,23 +168,36 @@ fn account_initial(nickname: &str, uin: Option<u64>) -> String {
 }
 
 pub fn render_login(
-    login: &LoginStateView,
-    accounts: &[LoginAccount],
+    login: &EngineResult<LoginStateView>,
+    accounts: &EngineResult<Vec<LoginAccount>>,
     host: HostKind,
-    refresh_err: Option<&str>,
+    failure: Option<&str>,
 ) -> Markup {
+    let content = html! {
+        @if let Some(reason) = failure {
+            (action_error(reason))
+        }
+        div id="sse-login" data-sse-refresh="1" class="grid-2" {
+            @match login {
+                Ok(login) => (render_qr_card(login, host)),
+                Err(reason) => (card("扫码登录", load_error(reason))),
+            }
+            (render_quick_login_card(accounts))
+        }
+    };
+    page_shell("会话登录", NavSection::Login, content, refresh_qr_modal())
+}
+
+fn render_qr_card(login: &LoginStateView, host: HostKind) -> Markup {
     let status = session_badge(session_phase(login.connected, login.session_ready));
     let qr_svg = login.qr_url.as_deref().and_then(render_qr_svg);
     let has_qr = qr_svg.is_some() || login.qr_png.is_some();
-    let qr_card = card_with_action(
+    card_with_action(
         "扫码登录",
         badge(&status),
         html! {
             @if let Some(tips) = &login.kicked_tips {
                 p class="alert-error" { "离线提示：" (tips) }
-            }
-            @if let Some(err) = refresh_err {
-                p class="alert-error" { "刷新失败：" code { (err) } }
             }
             div class="qr-stage" {
                 p class="muted" style="margin:0" { (format_account(login.uin, &login.nickname)) }
@@ -198,49 +228,51 @@ pub fn render_login(
                 }
             }
         },
-    );
-    let content = html! {
-        div id="sse-login" data-sse-refresh="1" class="grid-2" {
-            (qr_card)
-            (render_quick_login_card(accounts))
-        }
-    };
-    page_shell("会话登录", NavSection::Login, content, refresh_qr_modal())
+    )
 }
 
 fn qr_png_data_uri(base64_png: &str) -> String {
     format!("data:image/png;base64,{base64_png}")
 }
 
-fn render_quick_login_card(accounts: &[LoginAccount]) -> Markup {
+fn render_quick_login_card(accounts: &EngineResult<Vec<LoginAccount>>) -> Markup {
     card(
         "本地快捷登录",
         html! {
-            @if accounts.is_empty() {
-                div class="empty-state" { "暂无可用本地历史账号。" }
-            } @else {
-                div class="table-wrap" {
-                    table {
-                        thead { tr { th { "账号" } th { "昵称" } th { "支持状态" } th { "操作" } } }
-                        tbody {
-                            @for acc in accounts {
-                                tr {
-                                    td class="mono" { (acc.uin) }
-                                    td { (acc.nickname) }
-                                    td {
-                                        span class=(if acc.quick_login { "badge badge-ok" } else { "badge badge-info" }) {
-                                            (if acc.quick_login { "支持" } else { "不支持" })
-                                        }
+            @match accounts {
+                Ok(accounts) => (render_accounts_table(accounts)),
+                Err(reason) => (load_error(reason)),
+            }
+        },
+    )
+}
+
+fn render_accounts_table(accounts: &[LoginAccount]) -> Markup {
+    html! {
+        @if accounts.is_empty() {
+            div class="empty-state" { "暂无可用本地历史账号。" }
+        } @else {
+            div class="table-wrap" {
+                table {
+                    thead { tr { th { "账号" } th { "昵称" } th { "支持状态" } th { "操作" } } }
+                    tbody {
+                        @for acc in accounts {
+                            tr {
+                                td class="mono" { (acc.uin) }
+                                td { (acc.nickname) }
+                                td {
+                                    span class=(if acc.quick_login { "badge badge-ok" } else { "badge badge-info" }) {
+                                        (if acc.quick_login { "支持" } else { "不支持" })
                                     }
-                                    td {
-                                        @if acc.quick_login {
-                                            form method="post" action="/login/quick" {
-                                                input type="hidden" name="uin" value=(acc.uin);
-                                                button type="submit" class="btn-sm" { "快捷登录" }
-                                            }
-                                        } @else {
-                                            span class="muted" { "-" }
+                                }
+                                td {
+                                    @if acc.quick_login {
+                                        form method="post" action="/login/quick" {
+                                            input type="hidden" name="uin" value=(acc.uin);
+                                            button type="submit" class="btn-sm" { "快捷登录" }
                                         }
+                                    } @else {
+                                        span class="muted" { "-" }
                                     }
                                 }
                             }
@@ -248,8 +280,8 @@ fn render_quick_login_card(accounts: &[LoginAccount]) -> Markup {
                     }
                 }
             }
-        },
-    )
+        }
+    }
 }
 
 fn qr_empty_hint(host: HostKind) -> Markup {
@@ -275,7 +307,7 @@ fn refresh_qr_modal() -> Markup {
 }
 
 pub fn render_messages(
-    messages: &[MessageView],
+    messages: &EngineResult<Vec<MessageView>>,
     filter_key: Option<&str>,
     next_cursor: Option<i32>,
     conv_options: &[(String, String)],
@@ -294,22 +326,17 @@ pub fn render_messages(
                 @if !selected.is_empty() {
                     a href="/messages" class="btn secondary" { "重置" }
                 }
-                @if let Some(before) = next_cursor {
-                    @let next_href = if selected.is_empty() {
-                        format!("/messages?before={before}")
-                    } else {
-                        format!("/messages?conv={selected}&before={before}")
-                    };
-                    a href=(next_href) class="btn secondary" { "更早消息 →" }
-                }
             }
         }))
         div id="sse-messages" data-sse-refresh="1" {
-            (card_with_action(
-                "最近消息",
-                html! { span class="muted mono" { (messages.len()) " 条" } },
-                render_messages_table(messages),
-            ))
+            @match messages {
+                Ok(messages) => (card_with_action(
+                    "最近消息",
+                    render_page_position(messages.len(), selected, next_cursor),
+                    render_messages_table(messages),
+                )),
+                Err(reason) => (card("最近消息", load_error(reason))),
+            }
         }
     };
     page_shell(
@@ -318,6 +345,22 @@ pub fn render_messages(
         content,
         media_preview_modal(),
     )
+}
+
+fn render_page_position(count: usize, selected: &str, next_cursor: Option<i32>) -> Markup {
+    html! {
+        div class="toolbar" style="margin-bottom:0" {
+            span class="muted mono" { (count) " 条" }
+            @if let Some(before) = next_cursor {
+                @let next_href = if selected.is_empty() {
+                    format!("/messages?before={before}")
+                } else {
+                    format!("/messages?conv={selected}&before={before}")
+                };
+                a href=(next_href) class="btn secondary btn-sm" { "更早消息 →" }
+            }
+        }
+    }
 }
 
 fn render_messages_table(messages: &[MessageView]) -> Markup {
@@ -389,9 +432,17 @@ fn media_preview_modal() -> Markup {
     }
 }
 
-pub fn render_outbox(jobs: &[OutboxView], cfg: &OutboxConfig) -> Markup {
+pub fn render_outbox(
+    jobs: &EngineResult<Vec<OutboxView>>,
+    cfg: &OutboxConfig,
+    failure: Option<&str>,
+) -> Markup {
     let content = html! {
+        @if let Some(reason) = failure {
+            (action_error(reason))
+        }
         (card("发件箱限速参数", html! {
+            p class="muted" { "修改立即生效且仅在引擎本次运行期间有效，引擎重启后恢复为配置文件中的取值。" }
             form method="post" action="/outbox/config" class="inline-form" {
                 div class="form-row" style="margin-bottom:0" {
                     label for="min_interval_ms" { "同会话最小间隔（毫秒）" }
@@ -409,7 +460,12 @@ pub fn render_outbox(jobs: &[OutboxView], cfg: &OutboxConfig) -> Markup {
             }
         }))
         div id="sse-outbox" data-sse-refresh="1" {
-            (card("发件箱队列", render_outbox_table(jobs)))
+            (card("发件箱队列", html! {
+                @match jobs {
+                    Ok(jobs) => (render_outbox_table(jobs)),
+                    Err(reason) => (load_error(reason)),
+                }
+            }))
         }
     };
     page_shell("发件箱", NavSection::Outbox, content, html! {})
@@ -442,36 +498,48 @@ fn render_outbox_table(jobs: &[OutboxView]) -> Markup {
     }
 }
 
-pub fn render_alerts(alerts: &[AlertView]) -> Markup {
+pub fn render_alerts(alerts: &EngineResult<Vec<AlertView>>, failure: Option<&str>) -> Markup {
     let content = html! {
+        @if let Some(reason) = failure {
+            (action_error(reason))
+        }
         div id="sse-alerts" data-sse-refresh="1" {
             (card("持久化告警", html! {
-                @if alerts.is_empty() {
-                    div class="empty-state" { "暂无告警记录，当前运行正常。" }
-                } @else {
-                    div class="table-wrap" {
-                        table {
-                            thead {
-                                tr { th { "ID" } th { "级别" } th { "键" } th { "说明" } th { "操作" } }
-                            }
-                            tbody {
-                                @for a in alerts {
-                                    tr {
-                                        td class="mono muted" { "#" (a.alert_id) }
-                                        td { (badge(&alert_badge(a.severity))) }
-                                        td { code { (a.key) } }
-                                        td { (a.message) }
-                                        td { (render_alert_action(a)) }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                @match alerts {
+                    Ok(alerts) => (render_alerts_table(alerts)),
+                    Err(reason) => (load_error(reason)),
                 }
             }))
         }
     };
     page_shell("告警中心", NavSection::Alerts, content, html! {})
+}
+
+fn render_alerts_table(alerts: &[AlertView]) -> Markup {
+    html! {
+        @if alerts.is_empty() {
+            div class="empty-state" { "暂无告警记录，当前运行正常。" }
+        } @else {
+            div class="table-wrap" {
+                table {
+                    thead {
+                        tr { th { "ID" } th { "级别" } th { "键" } th { "说明" } th { "操作" } }
+                    }
+                    tbody {
+                        @for a in alerts {
+                            tr {
+                                td class="mono muted" { "#" (a.alert_id) }
+                                td { (badge(&alert_badge(a.severity))) }
+                                td { code { (a.key) } }
+                                td { (a.message) }
+                                td { (render_alert_action(a)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn render_alert_action(a: &AlertView) -> Markup {

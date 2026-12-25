@@ -22,6 +22,10 @@ public final class HostException extends Exception {
         return new HostException(what + " is not supported by the watch host: " + reason, true);
     }
 
+    public static HostException unavailable(String label) {
+        return new HostException("host method unavailable: " + label, true);
+    }
+
     public boolean isUnsupported() {
         return unsupported;
     }

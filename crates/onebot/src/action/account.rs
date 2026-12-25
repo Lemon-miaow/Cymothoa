@@ -1,7 +1,10 @@
 use control::{AccountAction, ControlClient, ControlCommand, ControlData};
 use serde_json::{Value, json};
 
-use super::{OneBotResponse, map_ctrl_err, param_str, param_u64, unwrap_json_reply};
+use super::{
+    OneBotResponse, Parsed, map_ctrl_err, optional_param, param_str, param_u32, param_u64,
+    required_id, unwrap_json_reply,
+};
 
 pub async fn dispatch(
     client: &ControlClient,
@@ -19,6 +22,7 @@ pub async fn dispatch(
         "get_status" => handle_status(client).await,
         "set_qq_profile" => handle_set_profile(client, params).await,
         "set_qq_avatar" => handle_set_avatar(client, params).await,
+        "nc_get_user_status" => handle_user_status(client, params).await,
         "get_cookies" => {
             handle_account_json(
                 client,
@@ -77,15 +81,34 @@ async fn handle_status(client: &ControlClient) -> OneBotResponse {
     }
 }
 
+async fn handle_user_status(client: &ControlClient, params: &Value) -> OneBotResponse {
+    match required_id(params, "user_id") {
+        Ok(user_id) => handle_account_json(client, AccountAction::GetUserStatus { user_id }).await,
+        Err(resp) => resp,
+    }
+}
+
 async fn handle_set_profile(client: &ControlClient, params: &Value) -> OneBotResponse {
-    let act = AccountAction::SetSelfProfile {
+    match parse_profile(params) {
+        Ok(act) => handle_account_json(client, act).await,
+        Err(resp) => resp,
+    }
+}
+
+fn parse_profile(params: &Value) -> Parsed<AccountAction> {
+    Ok(AccountAction::SetSelfProfile {
         nickname: param_str(params, "nickname").unwrap_or_default(),
         company: param_str(params, "company").unwrap_or_default(),
         email: param_str(params, "email").unwrap_or_default(),
         college: param_str(params, "college").unwrap_or_default(),
         personal_note: param_str(params, "personal_note").unwrap_or_default(),
-    };
-    handle_account_json(client, act).await
+        sex: optional_param(params, "sex", param_sex)?,
+    })
+}
+
+/// Reads the host's code: 0 unset, 1 male, 2 female.
+fn param_sex(params: &Value, key: &str) -> Option<u32> {
+    param_u32(params, key).filter(|code| *code <= 2)
 }
 
 async fn handle_set_avatar(client: &ControlClient, params: &Value) -> OneBotResponse {
@@ -159,7 +182,21 @@ mod tests {
             set("新签名")
         );
         assert_eq!(parse_long_nick(&json!({ "long_nick": "b" })), set("b"));
-        assert_eq!(parse_long_nick(&json!({ "longNick": 5 })), None);
+        assert_eq!(parse_long_nick(&json!({ "longNick": 5 })), set("5"));
+    }
+
+    #[test]
+    fn profile_sex_is_optional_and_limited_to_the_host_codes() {
+        let sex = |params: Value| match parse_profile(&params) {
+            Ok(AccountAction::SetSelfProfile { sex, .. }) => Ok(sex),
+            Ok(_) => Err(0),
+            Err(resp) => Err(resp.retcode),
+        };
+        assert_eq!(sex(json!({ "nickname": "n" })), Ok(None));
+        assert_eq!(sex(json!({ "sex": "2" })), Ok(Some(2)));
+        assert_eq!(sex(json!({ "sex": 0 })), Ok(Some(0)));
+        assert_eq!(sex(json!({ "sex": 3 })), Err(1400));
+        assert_eq!(sex(json!({ "sex": "male" })), Err(1400));
     }
 
     #[tokio::test]

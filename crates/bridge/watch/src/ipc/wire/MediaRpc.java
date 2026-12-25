@@ -1,6 +1,7 @@
 package ipc.wire;
 
 import ipc.wire.core.FileRelay;
+import ipc.wire.core.HostCall;
 import ipc.wire.core.HostException;
 import ipc.wire.core.OutboundMedia;
 import ipc.wire.core.Trees;
@@ -11,16 +12,15 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 
 /** Rich media downloads and the file relay that carries bytes between the engine and host paths. */
 final class MediaRpc implements OutboundMedia.Kernel {
     // Stays under the engine's 30 s media timeout so the host's reason reaches it.
     private static final long DOWNLOAD_WAIT_MS = 25_000;
+    private static final long GROUP_FILE_WAIT_MS = 120_000;
     private static final long LOOKUP_WAIT_MS = 3_000;
     private static final long ORIGIN = 1;
+    private static final int GROUP_CHAT = 2;
     private static final String UPLOAD_DIR = "ipc_wire";
 
     private final Bridge bridge;
@@ -42,12 +42,32 @@ final class MediaRpc implements OutboundMedia.Kernel {
                 Trees.number(params, "downloadType", ORIGIN));
         try {
             services.start("msg", "downloadRichMedia", params);
-            return done.get(DOWNLOAD_WAIT_MS, TimeUnit.MILLISECONDS);
-        } catch (TimeoutException e) {
-            throw new HostException("rich media download timed out");
-        } catch (ExecutionException e) {
-            Throwable cause = e.getCause();
-            throw cause instanceof Exception ? (Exception) cause : new HostException(String.valueOf(cause));
+            return Services.await(done, DOWNLOAD_WAIT_MS, "rich media download timed out");
+        } finally {
+            bridge.media.forget(done);
+        }
+    }
+
+    Object downloadGroupFile(String groupCode, String fileModelId) throws Exception {
+        // The host writes model id 0 for files outside any listing, so it would match an unrelated download.
+        if (groupCode.isEmpty() || fileModelId.isEmpty() || "0".equals(fileModelId)) {
+            throw new HostException("downloadGroupFile needs a group and the model id of a listed file");
+        }
+        Map<String, Object> group = new LinkedHashMap<>();
+        group.put("chatType", GROUP_CHAT);
+        group.put("peerUid", groupCode);
+        group.put("guildId", "");
+        CompletableFuture<Map<String, Object>> done = bridge.media.expectModel(fileModelId);
+        try {
+            HostCall download = services.start("rich_media", "downloadFileForModelId",
+                    group, Collections.singletonList(fileModelId), "");
+            Services.failOnHostError(download, done, "downloadFileForModelId");
+            Map<String, Object> info = Services.await(done, GROUP_FILE_WAIT_MS, "group file download timed out");
+            String path = Trees.string(info, "filePath");
+            if (path.isEmpty()) {
+                throw new HostException("the host finished the group file download without a path");
+            }
+            return Collections.singletonMap("filePath", path);
         } finally {
             bridge.media.forget(done);
         }
@@ -63,8 +83,15 @@ final class MediaRpc implements OutboundMedia.Kernel {
                 data, System.currentTimeMillis());
     }
 
-    OutboundMedia outbound() throws Exception {
-        return new OutboundMedia(this, files());
+    /** Drops the relayed files a finished call named, leaving every other path alone. */
+    synchronized void discardUploads(Object tree) {
+        if (files != null) {
+            files.discard(tree);
+        }
+    }
+
+    OutboundMedia outbound() {
+        return new OutboundMedia(this);
     }
 
     @Override

@@ -12,6 +12,10 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /** Kernel services of the current wrapper session, addressed by bridge service names. */
 final class Services {
@@ -26,6 +30,11 @@ final class Services {
         GETTERS.put("rich_media", "getRichMediaService");
         GETTERS.put("ticket", "getTicketService");
         GETTERS.put("online_status", "getOnlineStatusService");
+        GETTERS.put("recent_contact", "getRecentContactService");
+        GETTERS.put("robot", "getRobotService");
+        GETTERS.put("collection", "getCollectionService");
+        GETTERS.put("album", "getAlbumService");
+        GETTERS.put("flash", "getFlashTransferService");
         CHAT_TYPES.put("c2c", 1);
         CHAT_TYPES.put("group", 2);
         CHAT_TYPES.put("temp", 100);
@@ -46,6 +55,9 @@ final class Services {
         Object session = bridge.session();
         if (session == null) {
             throw new HostException("session not ready");
+        }
+        if (Reflect.methods(session.getClass(), getter).isEmpty()) {
+            return null;
         }
         return Reflect.call(session, getter);
     }
@@ -74,6 +86,29 @@ final class Services {
             return records.isEmpty() ? Collections.<String, Object>emptyMap() : Trees.object(records.get(0));
         } catch (Exception e) {
             return Collections.emptyMap();
+        }
+    }
+
+    /** Fails the wait for a push as soon as the callback reports that the host refused the call. */
+    static void failOnHostError(HostCall call, CompletableFuture<?> pushed, String what) {
+        call.reply().thenAccept(args -> {
+            int code = HostCall.code(args);
+            if (code != 0) {
+                String message = HostCall.message(args);
+                pushed.completeExceptionally(new HostException(what + " failed: " + (message.isEmpty() ? code : message)));
+            }
+        });
+    }
+
+    static Map<String, Object> await(CompletableFuture<Map<String, Object>> pushed, long ms, String timeout)
+            throws Exception {
+        try {
+            return pushed.get(ms, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            throw new HostException(timeout);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            throw cause instanceof Exception ? (Exception) cause : new HostException(String.valueOf(cause));
         }
     }
 

@@ -1,5 +1,7 @@
 //! Takeover input session: browser pointer and keyboard events replayed on the host.
 
+use std::collections::VecDeque;
+use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -7,16 +9,17 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::WebUiState;
+use crate::access::SESSION_RECHECK;
 use crate::screen::{
     ScreenInput, ScreenTarget, adb_input_prefix, input_args, screen_target, send_input,
 };
 
 pub const MAX_WS_MESSAGE: usize = 4 * 1024;
 const MAX_SESSION: Duration = Duration::from_secs(30 * 60);
-const SESSION_RECHECK: Duration = Duration::from_secs(1);
+const MAX_QUEUED_EVENTS: usize = 64;
 const TAP_SLOP_PX: u32 = 10;
 const TAP_MAX: Duration = Duration::from_millis(300);
 const SWIPE_MIN_MS: u128 = 50;
@@ -25,6 +28,7 @@ const WHEEL_SWIPE_MS: u32 = 200;
 const WHEEL_STEP_PX: u32 = 120;
 const MAX_WHEEL_STEPS: u32 = 10;
 
+/// `at` is the browser's event time in milliseconds, because replay lags behind the operator.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum InputEvent {
@@ -33,6 +37,7 @@ pub enum InputEvent {
         y: u32,
         #[serde(default)]
         b: u8,
+        at: u64,
     },
     Move {
         x: u32,
@@ -43,6 +48,7 @@ pub enum InputEvent {
         y: u32,
         #[serde(default)]
         b: u8,
+        at: u64,
     },
     Wheel {
         x: u32,
@@ -104,24 +110,20 @@ pub fn classify_stroke(from: (u32, u32), to: (u32, u32), held: Duration) -> Gest
     }
 }
 
-/// Collapses runs of pointer moves into their last position.
-pub fn coalesce_moves(events: Vec<InputEvent>) -> Vec<InputEvent> {
-    let mut out: Vec<InputEvent> = Vec::with_capacity(events.len());
-    for ev in events {
-        let is_move = matches!(ev, InputEvent::Move { .. });
-        if is_move && matches!(out.last(), Some(InputEvent::Move { .. })) {
-            out.pop();
-        }
-        out.push(ev);
+/// Appends one event, collapsing runs of pointer moves into their last position.
+fn queue_event(queue: &mut VecDeque<InputEvent>, ev: InputEvent) {
+    let is_move = matches!(ev, InputEvent::Move { .. });
+    if is_move && matches!(queue.back(), Some(InputEvent::Move { .. })) {
+        queue.pop_back();
     }
-    out
+    queue.push_back(ev);
 }
 
 /// Per-session translation of browser events into host input commands.
 pub struct InputDriver<'a> {
     target: ScreenTarget<'a>,
     held_buttons: u8,
-    touch: Option<((u32, u32), Instant)>,
+    touch: Option<((u32, u32), u64)>,
 }
 
 impl<'a> InputDriver<'a> {
@@ -133,13 +135,13 @@ impl<'a> InputDriver<'a> {
         }
     }
 
-    pub fn plan(&mut self, ev: &InputEvent, now: Instant) -> Planned {
+    pub fn plan(&mut self, ev: &InputEvent) -> Planned {
         match ev {
             InputEvent::Key { key } => input_args(self.target, ScreenInput::Key(key)).into(),
             InputEvent::Text { text } => input_args(self.target, ScreenInput::Text(text)).into(),
             _ => match self.target {
                 ScreenTarget::X11 { .. } => self.plan_mouse(ev),
-                ScreenTarget::Adb { serial } => self.plan_touch(serial, ev, now),
+                ScreenTarget::Adb { serial } => self.plan_touch(serial, ev),
             },
         }
     }
@@ -157,7 +159,7 @@ impl<'a> InputDriver<'a> {
     fn plan_mouse(&mut self, ev: &InputEvent) -> Planned {
         let (x, y, tail): (u32, u32, Vec<String>) = match *ev {
             InputEvent::Move { x, y } => (x, y, Vec::new()),
-            InputEvent::Down { x, y, b } | InputEvent::Up { x, y, b } => {
+            InputEvent::Down { x, y, b, .. } | InputEvent::Up { x, y, b, .. } => {
                 let Some(button) = x11_button(b) else {
                     return Planned::Rejected;
                 };
@@ -185,17 +187,18 @@ impl<'a> InputDriver<'a> {
         Planned::Run(args)
     }
 
-    fn plan_touch(&mut self, serial: &str, ev: &InputEvent, now: Instant) -> Planned {
+    fn plan_touch(&mut self, serial: &str, ev: &InputEvent) -> Planned {
         let gesture = match *ev {
-            InputEvent::Down { x, y, b: 0 } => {
-                self.touch = Some(((x, y), now));
+            InputEvent::Down { x, y, b: 0, at } => {
+                self.touch = Some(((x, y), at));
                 return Planned::Idle;
             }
-            InputEvent::Up { x, y, b: 0 } => {
-                let Some((from, at)) = self.touch.take() else {
+            InputEvent::Up { x, y, b: 0, at } => {
+                let Some((from, pressed_at)) = self.touch.take() else {
                     return Planned::Idle;
                 };
-                classify_stroke(from, (x, y), now.saturating_duration_since(at))
+                let held = Duration::from_millis(at.saturating_sub(pressed_at));
+                classify_stroke(from, (x, y), held)
             }
             InputEvent::Wheel { x, y, dy, .. } if dy != 0 => wheel_swipe(x, y, dy),
             _ => return Planned::Idle,
@@ -264,35 +267,45 @@ pub fn session_still_allowed(state: &WebUiState, session: Option<&str>) -> bool 
     state.takeover.load(Ordering::SeqCst) && session.is_none_or(|tok| state.sessions.contains(tok))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    Replay(InputEvent),
+    Wait,
+    Revoked,
+}
+
+/// Permission is checked for every event, since replaying the queue can take seconds.
+fn next_turn(state: &WebUiState, session: Option<&str>, queue: &mut VecDeque<InputEvent>) -> Turn {
+    if !session_still_allowed(state, session) {
+        return Turn::Revoked;
+    }
+    queue.pop_front().map_or(Turn::Wait, Turn::Replay)
+}
+
 /// Runs one takeover input session until the socket closes, takeover ends, or the session expires.
 pub async fn run_session(mut socket: WebSocket, state: WebUiState, session: Option<String>) {
     let cfg = state.full_config.clone();
     let target = screen_target(&cfg);
     let mut driver = InputDriver::new(target);
-    let deadline = tokio::time::sleep(MAX_SESSION);
-    tokio::pin!(deadline);
+    let mut queue = VecDeque::new();
+    let started = Instant::now();
     let mut recheck = tokio::time::interval(SESSION_RECHECK);
     recheck.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    loop {
-        let first = tokio::select! {
-            () = &mut deadline => break,
-            _ = recheck.tick() => None,
-            msg = socket.recv() => Some(msg),
-        };
-        if !session_still_allowed(&state, session.as_deref()) {
-            let _ = socket.send(status_frame("readonly")).await;
+    while started.elapsed() < MAX_SESSION {
+        let received = receive_events(&mut socket, &mut recheck, &mut queue).await;
+        if received.is_break() {
             break;
         }
-        let Some(first) = first else {
-            continue;
-        };
-        let Some(batch) = read_batch(&mut socket, first) else {
-            break;
-        };
-        for ev in coalesce_moves(batch) {
-            if let Some(code) = apply(&mut driver, &ev).await {
-                let _ = socket.send(status_frame(code)).await;
+        let failure = match next_turn(&state, session.as_deref(), &mut queue) {
+            Turn::Replay(ev) => replay(&mut driver, &ev).await,
+            Turn::Wait => None,
+            Turn::Revoked => {
+                let _ = socket.send(status_frame("readonly")).await;
+                break;
             }
+        };
+        if let Some(code) = failure {
+            let _ = socket.send(status_frame(code)).await;
         }
     }
     for args in driver.release() {
@@ -300,28 +313,45 @@ pub async fn run_session(mut socket: WebSocket, state: WebUiState, session: Opti
     }
 }
 
-/// Parses the first frame plus every frame already buffered, or `None` once the socket closes.
-fn read_batch(
+/// Queues every frame that already arrived, waiting only while nothing is queued.
+async fn receive_events(
     socket: &mut WebSocket,
-    first: Option<Result<Message, axum::Error>>,
-) -> Option<Vec<InputEvent>> {
-    let mut events = Vec::new();
-    let mut next = first;
-    loop {
-        match next? {
-            Ok(Message::Text(text)) => events.extend(serde_json::from_str(&text).ok()),
-            Ok(Message::Close(_)) | Err(_) => return None,
-            Ok(_) => {}
-        }
-        match socket.recv().now_or_never() {
-            Some(msg) => next = msg,
-            None => return Some(events),
+    recheck: &mut Interval,
+    queue: &mut VecDeque<InputEvent>,
+) -> ControlFlow<()> {
+    if queue.is_empty() {
+        tokio::select! {
+            _ = recheck.tick() => {}
+            frame = socket.recv() => queue_frame(queue, frame)?,
         }
     }
+    while queue.len() < MAX_QUEUED_EVENTS {
+        let Some(frame) = socket.recv().now_or_never() else {
+            break;
+        };
+        queue_frame(queue, frame)?;
+    }
+    ControlFlow::Continue(())
 }
 
-async fn apply(driver: &mut InputDriver<'_>, ev: &InputEvent) -> Option<&'static str> {
-    match driver.plan(ev, Instant::now()) {
+fn queue_frame(
+    queue: &mut VecDeque<InputEvent>,
+    frame: Option<Result<Message, axum::Error>>,
+) -> ControlFlow<()> {
+    match frame {
+        None | Some(Ok(Message::Close(_)) | Err(_)) => return ControlFlow::Break(()),
+        Some(Ok(Message::Text(text))) => {
+            if let Ok(ev) = serde_json::from_str(&text) {
+                queue_event(queue, ev);
+            }
+        }
+        Some(Ok(_)) => {}
+    }
+    ControlFlow::Continue(())
+}
+
+async fn replay(driver: &mut InputDriver<'_>, ev: &InputEvent) -> Option<&'static str> {
+    match driver.plan(ev) {
         Planned::Run(args) => (!send_input(driver.target, &args).await).then_some("failed"),
         Planned::Idle => None,
         Planned::Rejected => Some("rejected"),
@@ -351,12 +381,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn session_check_follows_takeover_and_logout() {
-        let state = WebUiState::new(
+    fn offline_state() -> WebUiState {
+        WebUiState::new(
             control::ControlClient::new("/tmp/nonexistent_cym_ws.sock"),
             std::sync::Arc::new(control::WebUiConfig::default()),
+        )
+    }
+
+    #[test]
+    fn revoking_takeover_drops_input_that_is_already_queued() {
+        let state = offline_state();
+        state.takeover.store(true, Ordering::SeqCst);
+        let mut queue = VecDeque::from([
+            ev(r#"{"t":"key","key":"Return"}"#),
+            ev(r#"{"t":"key","key":"Escape"}"#),
+        ]);
+        let first = next_turn(&state, None, &mut queue);
+        assert_eq!(
+            first,
+            Turn::Replay(InputEvent::Key {
+                key: "Return".into()
+            })
         );
+        state.takeover.store(false, Ordering::SeqCst);
+        assert_eq!(next_turn(&state, None, &mut queue), Turn::Revoked);
+    }
+
+    #[test]
+    fn session_check_follows_takeover_and_logout() {
+        let state = offline_state();
         let token = state.sessions.issue().expect("token");
         assert!(!session_still_allowed(&state, Some(&token)));
         state.takeover.store(true, Ordering::SeqCst);
@@ -371,14 +424,16 @@ mod tests {
 
     #[test]
     fn coalesces_only_consecutive_moves() {
-        let batch = vec![
-            ev(r#"{"t":"down","x":1,"y":1}"#),
-            ev(r#"{"t":"move","x":2,"y":2}"#),
-            ev(r#"{"t":"move","x":3,"y":3}"#),
-            ev(r#"{"t":"up","x":3,"y":3}"#),
-            ev(r#"{"t":"move","x":4,"y":4}"#),
-        ];
-        let out = coalesce_moves(batch);
+        let mut out = VecDeque::new();
+        for raw in [
+            r#"{"t":"down","x":1,"y":1,"at":0}"#,
+            r#"{"t":"move","x":2,"y":2}"#,
+            r#"{"t":"move","x":3,"y":3}"#,
+            r#"{"t":"up","x":3,"y":3,"at":9}"#,
+            r#"{"t":"move","x":4,"y":4}"#,
+        ] {
+            queue_event(&mut out, ev(raw));
+        }
         assert_eq!(out.len(), 4);
         assert_eq!(out[1], InputEvent::Move { x: 3, y: 3 });
         assert_eq!(out[3], InputEvent::Move { x: 4, y: 4 });
@@ -386,53 +441,47 @@ mod tests {
 
     #[test]
     fn desktop_drag_holds_and_releases_the_button() {
-        let now = Instant::now();
         let mut d = InputDriver::new(ScreenTarget::X11 { display: ":99" });
-        let down = run(d.plan(&ev(r#"{"t":"down","x":5,"y":6,"b":2}"#), now));
+        let down = run(d.plan(&ev(r#"{"t":"down","x":5,"y":6,"b":2,"at":0}"#)));
         assert_eq!(strs(&down), ["mousemove", "5", "6", "mousedown", "3"]);
-        let moved = run(d.plan(&ev(r#"{"t":"move","x":9,"y":9}"#), now));
+        let moved = run(d.plan(&ev(r#"{"t":"move","x":9,"y":9}"#)));
         assert_eq!(strs(&moved), ["mousemove", "9", "9"]);
         assert_eq!(d.release(), vec![vec!["mouseup".to_owned(), "3".into()]]);
         assert!(d.release().is_empty());
 
-        d.plan(&ev(r#"{"t":"down","x":1,"y":1}"#), now);
-        let up = run(d.plan(&ev(r#"{"t":"up","x":2,"y":2}"#), now));
+        d.plan(&ev(r#"{"t":"down","x":1,"y":1,"at":0}"#));
+        let up = run(d.plan(&ev(r#"{"t":"up","x":2,"y":2,"at":9}"#)));
         assert_eq!(strs(&up), ["mousemove", "2", "2", "mouseup", "1"]);
         assert!(d.release().is_empty());
         assert_eq!(
-            d.plan(&ev(r#"{"t":"down","x":1,"y":1,"b":4}"#), now),
+            d.plan(&ev(r#"{"t":"down","x":1,"y":1,"b":4,"at":0}"#)),
             Planned::Rejected
         );
     }
 
     #[test]
     fn desktop_wheel_maps_direction_and_caps_steps() {
-        let now = Instant::now();
         let mut d = InputDriver::new(ScreenTarget::X11 { display: ":99" });
-        let down = run(d.plan(&ev(r#"{"t":"wheel","x":1,"y":2,"dy":3}"#), now));
+        let down = run(d.plan(&ev(r#"{"t":"wheel","x":1,"y":2,"dy":3}"#)));
         assert_eq!(strs(&down)[3..], ["click", "--repeat", "3", "5"]);
-        let left = run(d.plan(&ev(r#"{"t":"wheel","x":1,"y":2,"dx":-99}"#), now));
+        let left = run(d.plan(&ev(r#"{"t":"wheel","x":1,"y":2,"dx":-99}"#)));
         assert_eq!(strs(&left)[3..], ["click", "--repeat", "10", "6"]);
-        assert_eq!(
-            d.plan(&ev(r#"{"t":"wheel","x":1,"y":2}"#), now),
-            Planned::Idle
-        );
+        assert_eq!(d.plan(&ev(r#"{"t":"wheel","x":1,"y":2}"#)), Planned::Idle);
     }
 
     #[test]
     fn keys_and_text_reuse_the_validated_builders() {
-        let now = Instant::now();
         let mut d = InputDriver::new(ScreenTarget::X11 { display: ":99" });
         assert_eq!(
-            d.plan(&ev(r#"{"t":"key","key":"--repeat"}"#), now),
+            d.plan(&ev(r#"{"t":"key","key":"--repeat"}"#)),
             Planned::Rejected
         );
-        let typed = run(d.plan(&ev(r#"{"t":"text","text":"你好"}"#), now));
+        let typed = run(d.plan(&ev(r#"{"t":"text","text":"你好"}"#)));
         assert_eq!(typed.last().map(String::as_str), Some("你好"));
 
         let mut w = InputDriver::new(ScreenTarget::Adb { serial: "s1" });
         assert_eq!(
-            w.plan(&ev(r#"{"t":"text","text":"a;reboot"}"#), now),
+            w.plan(&ev(r#"{"t":"text","text":"a;reboot"}"#)),
             Planned::Rejected
         );
     }
@@ -472,29 +521,28 @@ mod tests {
 
     #[test]
     fn watch_replays_a_stroke_on_release() {
-        let t0 = Instant::now();
         let mut d = InputDriver::new(ScreenTarget::Adb { serial: "s1" });
         assert_eq!(
-            d.plan(&ev(r#"{"t":"down","x":100,"y":200}"#), t0),
+            d.plan(&ev(r#"{"t":"down","x":100,"y":200,"at":7000}"#)),
             Planned::Idle
         );
         assert_eq!(
-            d.plan(&ev(r#"{"t":"move","x":100,"y":150}"#), t0),
+            d.plan(&ev(r#"{"t":"move","x":100,"y":150}"#)),
             Planned::Idle
         );
-        let swipe = run(d.plan(
-            &ev(r#"{"t":"up","x":100,"y":50}"#),
-            t0 + Duration::from_millis(400),
-        ));
+        let swipe = run(d.plan(&ev(r#"{"t":"up","x":100,"y":50,"at":7400}"#)));
         assert_eq!(
             strs(&swipe),
             [
                 "-s", "s1", "shell", "input", "swipe", "100", "200", "100", "50", "400"
             ]
         );
-        assert_eq!(d.plan(&ev(r#"{"t":"up","x":1,"y":1}"#), t0), Planned::Idle);
+        assert_eq!(
+            d.plan(&ev(r#"{"t":"up","x":1,"y":1,"at":7500}"#)),
+            Planned::Idle
+        );
 
-        let scroll = run(d.plan(&ev(r#"{"t":"wheel","x":50,"y":100,"dy":2}"#), t0));
+        let scroll = run(d.plan(&ev(r#"{"t":"wheel","x":50,"y":100,"dy":2}"#)));
         assert_eq!(strs(&scroll)[4..], ["swipe", "50", "100", "50", "0", "200"]);
     }
 }

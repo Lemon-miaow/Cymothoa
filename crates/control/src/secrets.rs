@@ -15,7 +15,7 @@ impl CymothoaConfig {
         self.webui.fill_missing_password(&secrets.webui_password);
         let mut adapters = self.onebot.effective_adapters();
         if fill_listener_tokens(&mut adapters, &secrets.onebot_token) {
-            self.onebot.adapters = adapters;
+            self.onebot.adapters = Some(adapters);
         }
     }
 }

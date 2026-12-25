@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Map;
 
 final class FileRelayTest {
@@ -23,6 +24,7 @@ final class FileRelayTest {
         try {
             appendsChunksToOneUpload(root);
             rejectsOutOfOrderChunks(root);
+            capsTheStoredTotal(root);
             refusesPathsOutsideUploads(root);
             readsInBoundedChunks(root);
             refusesSymlinkedReads(root);
@@ -49,10 +51,24 @@ final class FileRelayTest {
 
     private static void rejectsOutOfOrderChunks(File root) throws Exception {
         FileRelay relay = relay(root, "order");
-        String path = path(relay.write("", "bin", 0, bytes("abc"), NOW));
-        raises(HostException.class, "offset", () -> relay.write(path, "bin", 2, bytes("x"), NOW), "overlapping chunk");
-        raises(HostException.class, "offset", () -> relay.write(path, "bin", 4, bytes("x"), NOW), "gap");
+        String overlapped = path(relay.write("", "bin", 0, bytes("abc"), NOW));
+        raises(HostException.class, "offset", () -> relay.write(overlapped, "bin", 2, bytes("x"), NOW), "overlapping chunk");
+        String gapped = path(relay.write("", "bin", 0, bytes("abc"), NOW));
+        raises(HostException.class, "offset", () -> relay.write(gapped, "bin", 4, bytes("x"), NOW), "gap");
         raises(HostException.class, "upload", () -> relay.write("", "bin", 1, bytes("x"), NOW), "new upload past zero");
+        equal(0, new File(root, "order").list().length, "broken uploads dropped");
+    }
+
+    private static void capsTheStoredTotal(File root) throws Exception {
+        File dir = new File(root, "cap");
+        FileRelay relay = new FileRelay(dir, 5);
+        String first = path(relay.write("", "bin", 0, bytes("abc"), NOW));
+        raises(HostException.class, "exceed", () -> relay.write("", "bin", 0, bytes("def"), NOW), "second upload over the cap");
+        equal(1, dir.list().length, "refused upload leaves no file");
+        raises(HostException.class, "exceed", () -> relay.write(first, "bin", 3, bytes("def"), NOW), "chunk over the cap");
+        equal(0, dir.list().length, "partial upload dropped");
+        String full = path(relay.write("", "bin", 0, bytes("abcde"), NOW));
+        equal(5L, new File(full).length(), "freed space is usable up to the cap");
     }
 
     private static void refusesPathsOutsideUploads(File root) throws Exception {
@@ -104,13 +120,16 @@ final class FileRelayTest {
 
     private static void discardsOnlyUploads(File root) throws Exception {
         FileRelay relay = relay(root, "discard");
-        File upload = new File(path(relay.write("", "bin", 0, bytes("x"), NOW)));
-        File other = new File(root, "keep.bin");
+        File named = new File(path(relay.write("", "bin", 0, bytes("x"), NOW)));
+        File unnamed = new File(path(relay.write("", "bin", 0, bytes("x"), NOW)));
+        File other = new File(root, "discard-keep.bin");
         Files.write(other.toPath(), bytes("x"));
-        relay.discard(other.getPath());
-        relay.discard(upload.getPath());
+        relay.discard(Arrays.asList("10001",
+                Collections.singletonMap("fileElement", Collections.singletonMap("filePath", named.getPath())),
+                Collections.singletonMap("picElement", Collections.singletonMap("sourcePath", other.getPath()))));
+        check(!named.exists(), "upload named by the call discarded");
+        check(unnamed.exists(), "upload of another call kept");
         check(other.exists(), "foreign file kept");
-        check(!upload.exists(), "upload discarded");
         check(!relay.owns(other.getPath()), "foreign file not owned");
     }
 

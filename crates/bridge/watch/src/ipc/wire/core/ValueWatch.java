@@ -23,6 +23,10 @@ public final class ValueWatch<T> {
         return latest;
     }
 
+    public synchronized void reset() {
+        latest = null;
+    }
+
     public synchronized void publish(T value) {
         latest = value;
         for (CompletableFuture<T> f : waiters) {

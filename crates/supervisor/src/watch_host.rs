@@ -1,4 +1,3 @@
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -16,7 +15,8 @@ use crate::slot::{
     slot_socket_path_len,
 };
 use crate::watchdog::{
-    SlotGuard, SupervisorRuntime, spawn_engine, terminate_child_gracefully, wait_for_socket,
+    SlotGuard, SupervisorRuntime, shutdown_requested, spawn_engine, start_engine,
+    terminate_child_gracefully, unless_shutdown,
 };
 
 /// File name of the bridge dex inside `watch.artifact_dir`.
@@ -103,8 +103,9 @@ pub async fn run_watch_supervisor(
         return Ok(());
     };
     let (slot, spec) = prepared?;
-    let mut engine_child = spawn_engine(&rt, &slot.0)?;
-    wait_for_socket(&slot.0.ipc_sock, &mut engine_child).await?;
+    let Some(mut engine_child) = start_engine(&rt, &slot.0, &mut shutdown).await? else {
+        return Ok(());
+    };
     let control = ControlClient::new(&rt.control_sock).with_timeout(CONTROL_TIMEOUT);
     let mut attached = None;
     let mut ticker = interval(POLL_INTERVAL);
@@ -137,20 +138,6 @@ pub async fn run_watch_supervisor(
         terminate_child_gracefully(&mut engine_child)
     );
     outcome
-}
-
-async fn shutdown_requested(shutdown: &mut watch::Receiver<bool>) {
-    let _ = shutdown.wait_for(|stop| *stop).await;
-}
-
-async fn unless_shutdown<T>(
-    shutdown: &mut watch::Receiver<bool>,
-    work: impl Future<Output = T>,
-) -> Option<T> {
-    tokio::select! {
-        out = work => Some(out),
-        () = shutdown_requested(shutdown) => None,
-    }
 }
 
 fn ensure_socket_room(cfg: &WatchConfig) -> Result<(), SupervisorError> {

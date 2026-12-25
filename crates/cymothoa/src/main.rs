@@ -6,10 +6,11 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use control::{ControlClient, CymothoaConfig, GeneratedSecrets, HostKind, allows_any_source};
 use engine::silk::{SilkMode, convert_silk};
-use engine::{AlertFilter, EngineOptions, EngineStore, SocketAccess, run_engine};
+use engine::{AlertFilter, EngineError, EngineOptions, EngineStore, SocketAccess, run_engine};
 use onebot::AdapterManager;
 use supervisor::{
     BRIDGE_SOCK_ENV, LogRing, SupervisorRuntime, WATCH_BRIDGE_DEX, ensure_signed_by,
@@ -18,6 +19,8 @@ use supervisor::{
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use webui::{WebUiState, build_router as build_webui_router};
+
+const ADAPTER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -235,7 +238,7 @@ async fn run_supervisor_cmd(args: &[String]) -> ExitCode {
         logs,
     };
     let res = run_supervisor(rt, shutdown).await;
-    manager.shutdown_all().await;
+    stop_adapters(&manager).await;
     for t in tasks {
         t.abort();
     }
@@ -244,6 +247,14 @@ async fn run_supervisor_cmd(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+// A peer stalled inside a request holds a graceful shutdown open forever.
+async fn stop_adapters(manager: &AdapterManager) {
+    let stopped = tokio::time::timeout(ADAPTER_STOP_TIMEOUT, manager.shutdown_all()).await;
+    if stopped.is_err() {
+        eprintln!("adapters did not stop in time");
+    }
 }
 
 async fn bind_and_spawn_services(
@@ -267,7 +278,7 @@ async fn bind_and_spawn_services(
         .map_err(|e| format!("{}: {e}", cfg.webui.bind))?;
     let net_admin = Arc::new(hooks::LiveNetworkAdmin::new(
         manager.clone(),
-        cfg.clone(),
+        cfg.onebot.effective_adapters(),
         config_path.map(Path::to_path_buf),
         generated_token.to_owned(),
     ));
@@ -320,8 +331,13 @@ fn spawn_shutdown_watcher() -> watch::Receiver<bool> {
 async fn run_selftest_cmd(args: &[String]) -> ExitCode {
     let sock = flag_value(args, "--control-sock")
         .unwrap_or_else(|| PathBuf::from("/tmp/cym_control.sock"));
-    let target_group = flag_value(args, "--target-group")
-        .and_then(|p| p.to_str().and_then(|s| s.parse::<u64>().ok()));
+    let target_group = match parse_target_group(args) {
+        Ok(group) => group,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let opts = selftest::SelftestOptions {
         control_sock: sock,
         target_group,
@@ -341,6 +357,16 @@ async fn run_selftest_cmd(args: &[String]) -> ExitCode {
     }
 }
 
+fn parse_target_group(args: &[String]) -> Result<Option<u64>, String> {
+    let Some(at) = args.iter().position(|arg| arg == "--target-group") else {
+        return Ok(None);
+    };
+    match args.get(at + 1).map(|value| value.parse::<u64>()) {
+        Some(Ok(group)) => Ok(Some(group)),
+        Some(Err(_)) | None => Err("--target-group expects a numeric group id".into()),
+    }
+}
+
 fn run_db_cmd(args: &[String]) -> ExitCode {
     if args.first().map(String::as_str) != Some("dump") {
         eprintln!("usage: cymothoa db dump <db-path>");
@@ -350,22 +376,30 @@ fn run_db_cmd(args: &[String]) -> ExitCode {
         eprintln!("usage: cymothoa db dump <db-path>");
         return ExitCode::FAILURE;
     };
-    let Ok(store) = EngineStore::open(&PathBuf::from(path)) else {
-        eprintln!("failed to open database: {path}");
-        return ExitCode::FAILURE;
-    };
-    let count = store.messages().count().unwrap_or(0);
-    let outbox = store.outbox().list(20).unwrap_or_default();
-    let alerts = store
-        .alerts()
-        .list(AlertFilter::IncludeAcked)
-        .unwrap_or_default();
-    println!(
-        "messages={count} outbox={} alerts={}",
-        outbox.len(),
-        alerts.len()
-    );
-    ExitCode::SUCCESS
+    match count_rows(Path::new(path)) {
+        Ok(counts) => {
+            println!("{counts}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{path}: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn count_rows(path: &Path) -> Result<String, EngineError> {
+    // Opening a missing path creates an empty database.
+    if !path.is_file() {
+        return Err(EngineError::NotFound("database file".into()));
+    }
+    let store = EngineStore::open(path)?;
+    let messages = store.messages().count()?;
+    let outbox = store.outbox().list(usize::MAX)?.len();
+    let alerts = store.alerts().list(AlertFilter::IncludeAcked)?.len();
+    Ok(format!(
+        "messages={messages} outbox={outbox} alerts={alerts}"
+    ))
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<PathBuf> {
@@ -422,5 +456,24 @@ mod tests {
         assert_eq!(again.onebot_token, secrets.onebot_token);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn target_group_is_optional_but_never_silently_dropped() {
+        let parse = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            parse_target_group(&args)
+        };
+        assert_eq!(parse("--control-sock /run/c.sock"), Ok(None));
+        assert_eq!(parse("--target-group 123456"), Ok(Some(123_456)));
+        assert!(parse("--target-group 12345O").is_err());
+        assert!(parse("--target-group").is_err());
+    }
+
+    #[test]
+    fn dumping_a_missing_database_fails_without_creating_it() {
+        let dir = std::env::temp_dir().join(format!("cym_dump_{}", std::process::id()));
+        assert!(count_rows(&dir.join("engine.redb")).is_err());
+        assert!(!dir.exists());
     }
 }

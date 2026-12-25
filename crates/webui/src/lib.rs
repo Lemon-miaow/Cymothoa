@@ -30,22 +30,26 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use control::{
     ControlClient, ControlCommand, ControlData, ControlError, ConversationId, CymothoaConfig,
-    LogRing, MessageOrder, OutSegment, OutboxConfig, WebUiConfig, is_source_allowed,
+    LogRing, LoginStateView, MessageOrder, MessageView, OutSegment, OutboxConfig, WebUiConfig,
+    is_source_allowed,
 };
 use serde::Deserialize;
 
 use crate::access::{
-    LoginRateLimiter, SessionStore, client_ip, constant_time_eq, extract_session_cookie,
-    is_authenticated, is_https_request, is_trusted_host, is_valid_origin,
+    LoginRateLimiter, SessionStore, bearer_password, bound_session, client_ip, constant_time_eq,
+    is_authenticated, is_https_request, is_trusted_host, is_valid_origin, session_cookie,
+    session_ended,
 };
 use crate::assets::{APP_CSS, APP_JS};
+use crate::handlers_ext::redirect_with_err;
 use crate::hooks::{ActionRunner, NetworkAdmin, StaticNetworkAdmin, UnwiredActionRunner};
 use crate::view::{
-    fill_peer_names, format_conversation, format_conversation_key, format_conversation_named,
-    parse_conversation_filter, parse_debug_target,
+    EngineResult, fill_peer_names, format_conversation, format_conversation_key,
+    format_conversation_named, parse_at_least, parse_conversation_filter, parse_debug_target,
 };
 
 const SCREEN_CACHE_TTL: Duration = Duration::from_millis(500);
+const MAX_EVENT_STREAM: Duration = Duration::from_secs(30 * 60);
 const GROUP_NAME_TTL: Duration = Duration::from_secs(300);
 const GROUP_NAME_WAIT: Duration = Duration::from_secs(3);
 
@@ -63,6 +67,8 @@ pub struct WebUiState {
     pub client: ControlClient,
     pub config: Arc<WebUiConfig>,
     pub full_config: Arc<CymothoaConfig>,
+    /// Limits the engine last acknowledged; `full_config` only holds the startup values.
+    pub outbox_limits: Arc<tokio::sync::RwLock<OutboxConfig>>,
     pub logs: LogRing,
     pub sessions: SessionStore,
     pub login_limiter: LoginRateLimiter,
@@ -91,10 +97,12 @@ impl WebUiState {
         let config = Arc::new(full_config.webui.clone());
         let network: Arc<dyn NetworkAdmin> =
             Arc::new(StaticNetworkAdmin::from_config(&full_config.onebot));
+        let outbox_limits = Arc::new(tokio::sync::RwLock::new(full_config.outbox.clone()));
         Self {
             client,
             config,
             full_config,
+            outbox_limits,
             logs,
             sessions: SessionStore::default(),
             login_limiter: LoginRateLimiter::default(),
@@ -135,7 +143,19 @@ pub fn build_router(state: WebUiState) -> Router {
             state.clone(),
             ip_allowlist_mw,
         ))
+        .layer(middleware::map_response(deny_framing))
         .with_state(state)
+}
+
+/// Keeps other sites from framing the console to steer clicks onto its buttons.
+async fn deny_framing(mut resp: Response) -> Response {
+    let headers = resp.headers_mut();
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    resp
 }
 
 fn protected_routes() -> Router<WebUiState> {
@@ -240,7 +260,7 @@ async fn auth_and_csrf_mw(State(state): State<WebUiState>, req: Request, next: N
 
 /// Client address of a request presenting a Bearer password, which counts toward login limits.
 fn bearer_client_ip(state: &WebUiState, req: &Request) -> Option<IpAddr> {
-    if state.config.password.is_empty() || !req.headers().contains_key("authorization") {
+    if state.config.password.is_empty() || bearer_password(req.headers()).is_none() {
         return None;
     }
     let peer = req
@@ -328,21 +348,11 @@ async fn issue_session_handler(
 }
 
 fn extract_auth_password(headers: &HeaderMap, form_pw: Option<String>) -> String {
-    if let Some(pw) = form_pw {
-        return pw;
-    }
-    headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .unwrap_or_default()
-        .to_string()
+    form_pw.unwrap_or_else(|| bearer_password(headers).unwrap_or_default().to_owned())
 }
 
 async fn logout_handler(State(state): State<WebUiState>, headers: HeaderMap) -> Response {
-    if let Some(cookie) = headers.get("cookie").and_then(|v| v.to_str().ok())
-        && let Some(tok) = extract_session_cookie(cookie)
-    {
+    if let Some(tok) = session_cookie(&headers) {
         state.sessions.revoke(tok);
     }
     let secure = if is_https_request(&headers) {
@@ -358,34 +368,58 @@ async fn logout_handler(State(state): State<WebUiState>, headers: HeaderMap) -> 
     resp
 }
 
+/// Reason text for a failed request, counting a reply of another shape as a failure.
+fn reply_error(reply: Result<ControlData, ControlError>) -> String {
+    match reply {
+        Ok(_) => "引擎返回了意外的数据".into(),
+        Err(ControlError::Remote { message, .. }) => message,
+        Err(err) => err.to_string(),
+    }
+}
+
+async fn request_ack(client: &ControlClient, cmd: ControlCommand) -> EngineResult<()> {
+    match client.request(cmd).await {
+        Ok(ControlData::Ack) => Ok(()),
+        other => Err(reply_error(other)),
+    }
+}
+
+async fn redirect_after_ack(client: &ControlClient, cmd: ControlCommand, page: &str) -> Response {
+    match request_ack(client, cmd).await {
+        Ok(()) => Redirect::to(page).into_response(),
+        Err(reason) => redirect_with_err(page, &reason),
+    }
+}
+
+async fn load_login_state(client: &ControlClient) -> EngineResult<LoginStateView> {
+    match client.request(ControlCommand::GetLoginState).await {
+        Ok(ControlData::LoginState(login)) => Ok(*login),
+        other => Err(reply_error(other)),
+    }
+}
+
 async fn overview_handler(State(state): State<WebUiState>) -> impl IntoResponse {
     let status = match state.client.request(ControlCommand::GetStatus).await {
-        Ok(ControlData::Status(s)) => s,
-        _ => Default::default(),
+        Ok(ControlData::Status(status)) => Ok(status),
+        other => Err(reply_error(other)),
     };
-    let login = match state.client.request(ControlCommand::GetLoginState).await {
-        Ok(ControlData::LoginState(l)) => l,
-        _ => Default::default(),
-    };
+    let login = load_login_state(&state.client).await;
     pages::render_overview(&status, &login)
 }
 
 #[derive(Deserialize, Default)]
-struct LoginQuery {
+struct FlashQuery {
     err: Option<String>,
 }
 
 async fn login_handler(
     State(state): State<WebUiState>,
-    Query(q): Query<LoginQuery>,
+    Query(q): Query<FlashQuery>,
 ) -> impl IntoResponse {
-    let login = match state.client.request(ControlCommand::GetLoginState).await {
-        Ok(ControlData::LoginState(s)) => s,
-        _ => Default::default(),
-    };
+    let login = load_login_state(&state.client).await;
     let accounts = match state.client.request(ControlCommand::GetLoginList).await {
-        Ok(ControlData::LoginList { accounts }) => accounts,
-        _ => Vec::new(),
+        Ok(ControlData::LoginList { accounts }) => Ok(accounts),
+        other => Err(reply_error(other)),
     };
     pages::render_login(
         &login,
@@ -396,13 +430,7 @@ async fn login_handler(
 }
 
 async fn refresh_qr_handler(State(state): State<WebUiState>) -> Response {
-    match state.client.request(ControlCommand::RefreshQr).await {
-        Ok(_) => Redirect::to("/login").into_response(),
-        Err(ControlError::Remote { message, .. }) => {
-            handlers_ext::redirect_with_err("/login", &message)
-        }
-        Err(e) => handlers_ext::redirect_with_err("/login", &e.to_string()),
-    }
+    redirect_after_ack(&state.client, ControlCommand::RefreshQr, "/login").await
 }
 
 #[derive(Deserialize)]
@@ -413,15 +441,12 @@ struct QuickLoginForm {
 async fn quick_login_handler(
     State(state): State<WebUiState>,
     Form(form): Form<QuickLoginForm>,
-) -> impl IntoResponse {
+) -> Response {
     let uin = form.uin.trim().to_string();
-    if !uin.is_empty() {
-        let _ = state
-            .client
-            .request(ControlCommand::QuickLogin { uin })
-            .await;
+    if uin.is_empty() {
+        return redirect_with_err("/login", "未指定快捷登录账号");
     }
-    Redirect::to("/login")
+    redirect_after_ack(&state.client, ControlCommand::QuickLogin { uin }, "/login").await
 }
 
 #[derive(Deserialize, Default)]
@@ -442,33 +467,45 @@ async fn messages_handler(
         order: MessageOrder::Recent,
         limit: 50,
     };
-    let mut msgs = match state.client.request(cmd).await {
-        Ok(ControlData::Messages { messages }) => messages,
-        _ => Vec::new(),
+    let mut page = match state.client.request(cmd).await {
+        Ok(ControlData::Messages { messages }) => Ok(messages),
+        other => Err(reply_error(other)),
     };
-    fill_peer_names(&mut msgs, &HashMap::new());
+    if let Ok(msgs) = &mut page {
+        name_peers(&state, msgs).await;
+    }
+    let msgs = page.as_deref().unwrap_or_default();
+    let next_cursor = msgs.last().map(|m| m.onebot_id);
+    let conv_options = conversation_options(msgs, conversation);
+    pages::render_messages(&page, q.conv.as_deref(), next_cursor, &conv_options)
+}
+
+async fn name_peers(state: &WebUiState, msgs: &mut [MessageView]) {
+    fill_peer_names(msgs, &HashMap::new());
     let unnamed_group = msgs
         .iter()
         .any(|m| m.peer_name.is_empty() && matches!(m.conversation, ConversationId::Group { .. }));
     if unnamed_group {
-        fill_peer_names(&mut msgs, &group_names(&state).await);
+        fill_peer_names(msgs, &group_names(state).await);
     }
+}
+
+fn conversation_options(
+    msgs: &[MessageView],
+    selected: Option<ConversationId>,
+) -> Vec<(String, String)> {
     let mut conv_map = BTreeMap::new();
-    for m in &msgs {
+    for m in msgs {
         conv_map
             .entry(format_conversation_key(m.conversation))
             .or_insert_with(|| format_conversation_named(m.conversation, &m.peer_name));
     }
-    if let Some(conv) = conversation {
+    if let Some(conv) = selected {
         conv_map
             .entry(format_conversation_key(conv))
             .or_insert_with(|| format_conversation(conv));
     }
-    let next_cursor = (msgs.len() >= 50)
-        .then(|| msgs.last().map(|m| m.onebot_id))
-        .flatten();
-    let conv_options: Vec<(String, String)> = conv_map.into_iter().collect();
-    pages::render_messages(&msgs, q.conv.as_deref(), next_cursor, &conv_options)
+    conv_map.into_iter().collect()
 }
 
 /// Group names for messages stored before names were recorded; failures keep the old list until the TTL passes.
@@ -479,7 +516,9 @@ async fn group_names(state: &WebUiState) -> HashMap<u64, String> {
     {
         return names.clone();
     }
-    let request = state.client.request(ControlCommand::GetGroups);
+    let request = state
+        .client
+        .request(ControlCommand::GetGroups { no_cache: false });
     let names = match tokio::time::timeout(GROUP_NAME_WAIT, request).await {
         Ok(Ok(ControlData::Groups { groups })) => groups
             .into_iter()
@@ -491,48 +530,57 @@ async fn group_names(state: &WebUiState) -> HashMap<u64, String> {
     names
 }
 
-async fn outbox_handler(State(state): State<WebUiState>) -> impl IntoResponse {
-    let jobs = match state
-        .client
-        .request(ControlCommand::GetOutbox { limit: 50 })
-        .await
-    {
-        Ok(ControlData::Outbox { jobs }) => jobs,
-        _ => Vec::new(),
+async fn outbox_handler(
+    State(state): State<WebUiState>,
+    Query(q): Query<FlashQuery>,
+) -> impl IntoResponse {
+    let cmd = ControlCommand::GetOutbox { limit: 50 };
+    let jobs = match state.client.request(cmd).await {
+        Ok(ControlData::Outbox { jobs }) => Ok(jobs),
+        other => Err(reply_error(other)),
     };
-    pages::render_outbox(&jobs, &state.full_config.outbox)
+    let limits = state.outbox_limits.read().await.clone();
+    pages::render_outbox(&jobs, &limits, q.err.as_deref())
 }
 
 #[derive(Deserialize)]
 struct OutboxConfigForm {
-    min_interval_ms: u64,
-    max_queue_len: usize,
-    send_timeout_ms: u64,
+    min_interval_ms: String,
+    max_queue_len: String,
+    send_timeout_ms: String,
+}
+
+fn parse_outbox_limits(form: &OutboxConfigForm) -> Result<OutboxConfig, &'static str> {
+    Ok(OutboxConfig {
+        min_interval_ms: parse_at_least(&form.min_interval_ms, 0)
+            .ok_or("同会话最小间隔须为非负整数")?,
+        max_queue_len: parse_at_least(&form.max_queue_len, 1)
+            .ok_or("队列容量上限须为不小于 1 的整数")?,
+        send_timeout_ms: parse_at_least(&form.send_timeout_ms, 1000)
+            .ok_or("单条发送超时须为不小于 1000 的整数")?,
+    })
 }
 
 async fn outbox_config_handler(
     State(state): State<WebUiState>,
     Form(form): Form<OutboxConfigForm>,
-) -> impl IntoResponse {
-    let config = OutboxConfig {
-        min_interval_ms: form.min_interval_ms,
-        max_queue_len: form.max_queue_len.max(1),
-        send_timeout_ms: form.send_timeout_ms.max(1000),
+) -> Response {
+    let config = match parse_outbox_limits(&form) {
+        Ok(config) => config,
+        Err(reason) => return redirect_with_err("/outbox", reason),
     };
-    let _ = state
-        .client
-        .request(ControlCommand::UpdateOutboxConfig { config })
-        .await;
-    Redirect::to("/outbox")
+    let cmd = ControlCommand::UpdateOutboxConfig {
+        config: config.clone(),
+    };
+    if let Err(reason) = request_ack(&state.client, cmd).await {
+        return redirect_with_err("/outbox", &reason);
+    }
+    *state.outbox_limits.write().await = config;
+    Redirect::to("/outbox").into_response()
 }
 
-#[derive(Deserialize, Default)]
-struct DebugQuery {
-    res: Option<String>,
-}
-
-async fn debug_handler(Query(q): Query<DebugQuery>) -> impl IntoResponse {
-    pages_ops::render_debug(q.res.as_deref(), None, None, None)
+async fn debug_handler() -> impl IntoResponse {
+    pages_ops::render_debug(None, None, None, None)
 }
 
 #[derive(Deserialize)]
@@ -547,46 +595,44 @@ async fn debug_send_handler(
     Form(form): Form<DebugSendForm>,
 ) -> impl IntoResponse {
     let Some(conversation) = parse_debug_target(&form.target_type, &form.target_id) else {
-        return pages_ops::render_debug(Some("目标编号无效"), None, None, None);
+        let refused = Err("目标编号无效".into());
+        return pages_ops::render_debug(Some(&refused), None, None, None);
     };
     let cmd = ControlCommand::SendMessage {
         conversation,
         segments: vec![OutSegment::Text { text: form.text }],
         temp_group_id: None,
     };
-    let msg = match state.client.request(cmd).await {
+    let outcome = match state.client.request(cmd).await {
         Ok(ControlData::Sent { job_id, onebot_id }) => {
-            format!("已提交 job_id={job_id} message_id={onebot_id:?}")
+            Ok(format!("已提交 job_id={job_id} message_id={onebot_id:?}"))
         }
-        Ok(_) => "返回结构异常".into(),
-        Err(err) => format!("发送失败: {err}"),
+        other => Err(reply_error(other)),
     };
-    pages_ops::render_debug(Some(&msg), None, None, None)
+    pages_ops::render_debug(Some(&outcome), None, None, None)
 }
 
-async fn alerts_handler(State(state): State<WebUiState>) -> impl IntoResponse {
-    let alerts = match state
-        .client
-        .request(ControlCommand::GetAlerts {
-            include_acked: true,
-        })
-        .await
-    {
-        Ok(ControlData::Alerts { alerts }) => alerts,
-        _ => Vec::new(),
-    };
-    pages::render_alerts(&alerts)
-}
-
-async fn ack_alert_handler(
+async fn alerts_handler(
     State(state): State<WebUiState>,
-    Path(alert_id): Path<u64>,
+    Query(q): Query<FlashQuery>,
 ) -> impl IntoResponse {
-    let _ = state
-        .client
-        .request(ControlCommand::AckAlert { alert_id })
-        .await;
-    Redirect::to("/alerts")
+    let cmd = ControlCommand::GetAlerts {
+        include_acked: true,
+    };
+    let alerts = match state.client.request(cmd).await {
+        Ok(ControlData::Alerts { alerts }) => Ok(alerts),
+        other => Err(reply_error(other)),
+    };
+    pages::render_alerts(&alerts, q.err.as_deref())
+}
+
+async fn ack_alert_handler(State(state): State<WebUiState>, Path(alert_id): Path<u64>) -> Response {
+    redirect_after_ack(
+        &state.client,
+        ControlCommand::AckAlert { alert_id },
+        "/alerts",
+    )
+    .await
 }
 
 async fn logs_handler(State(state): State<WebUiState>) -> impl IntoResponse {
@@ -623,34 +669,37 @@ fn png_response(bytes: Vec<u8>) -> Response {
         .into_response()
 }
 
-async fn sse_handler(State(state): State<WebUiState>) -> impl IntoResponse {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(32);
-    tokio::spawn(forward_sse_events(state.client.clone(), tx));
+type SseSender = tokio::sync::mpsc::Sender<Result<SseEvent, Infallible>>;
+
+async fn sse_handler(State(state): State<WebUiState>, headers: HeaderMap) -> impl IntoResponse {
+    let session = bound_session(&state.config.password, &headers);
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    tokio::spawn(run_event_stream(state, session, tx));
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     });
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-async fn forward_sse_events(
-    client: ControlClient,
-    tx: tokio::sync::mpsc::Sender<Result<SseEvent, Infallible>>,
-) {
+async fn run_event_stream(state: WebUiState, session: Option<String>, tx: SseSender) {
+    let access = session_ended(state.sessions.clone(), session);
+    tokio::select! {
+        () = tx.closed() => {}
+        _ = tokio::time::timeout(MAX_EVENT_STREAM, access) => {}
+        () = forward_sse_events(&state.client, &tx) => {}
+    }
+}
+
+async fn forward_sse_events(client: &ControlClient, tx: &SseSender) {
     let Ok(mut stream) = client.subscribe_events(None).await else {
         return;
     };
-    loop {
-        tokio::select! {
-            _ = tx.closed() => return,
-            next = stream.next_event() => match next {
-                Ok(Some(ev)) => {
-                    let Ok(json) = serde_json::to_string(&ev) else { continue };
-                    if tx.send(Ok(SseEvent::default().data(json))).await.is_err() {
-                        return;
-                    }
-                }
-                Ok(None) | Err(_) => return,
-            }
+    while let Ok(Some(event)) = stream.next_event().await {
+        let Ok(json) = serde_json::to_string(&event) else {
+            continue;
+        };
+        if tx.send(Ok(SseEvent::default().data(json))).await.is_err() {
+            return;
         }
     }
 }
@@ -658,15 +707,15 @@ async fn forward_sse_events(
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
-    use axum::body::Body;
+    use axum::body::{Body, to_bytes};
     use axum::http::Request as HttpRequest;
-    use control::{
-        ControlFrame, ControlReply, ConversationId, ErrorCode, HostKind, LoginAccount,
-        LoginStateView, MessageSegment, MessageView,
-    };
+    use axum::http::request::Builder;
+    use control::{ControlFrame, ControlReply, ErrorCode, HostKind, LoginAccount, MessageSegment};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    use tokio::task::JoinHandle;
     use tower::ServiceExt;
 
     use super::*;
@@ -683,6 +732,66 @@ mod tests {
         logs.push("[host] booted");
         let state = WebUiState::with_runtime(ControlClient::new(sock), Arc::new(full), logs);
         build_router(state)
+    }
+
+    fn from_localhost(builder: Builder, body: Body) -> HttpRequest<Body> {
+        let host = builder.header("host", "127.0.0.1:3000");
+        let mut req = host.body(body).expect("req");
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            1234,
+        )));
+        req
+    }
+
+    fn form_post(uri: &str, form: &str) -> HttpRequest<Body> {
+        let builder = HttpRequest::post(uri)
+            .header("authorization", "Bearer secret")
+            .header("origin", "http://127.0.0.1:3000")
+            .header("content-type", "application/x-www-form-urlencoded");
+        from_localhost(builder, Body::from(form.to_owned()))
+    }
+
+    async fn redirect_target(app: &Router, req: HttpRequest<Body>) -> String {
+        let resp = app.clone().oneshot(req).await.expect("resp");
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let location = resp.headers()["location"].to_str().expect("location");
+        location.to_owned()
+    }
+
+    async fn page_html(app: &Router, uri: &str) -> String {
+        let builder = HttpRequest::get(uri).header("authorization", "Bearer secret");
+        let req = from_localhost(builder, Body::empty());
+        let resp = app.clone().oneshot(req).await.expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        String::from_utf8(body.to_vec()).expect("utf-8")
+    }
+
+    fn engine_socket(name: &str) -> (PathBuf, UnixListener) {
+        let file = format!("cym_ui_{name}_{}.sock", std::process::id());
+        let sock = std::env::temp_dir().join(file);
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind");
+        (sock, listener)
+    }
+
+    /// Answers one control request and yields its raw line.
+    fn answer_once(listener: UnixListener, reply: ControlReply) -> JoinHandle<String> {
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (read, mut write) = stream.into_split();
+            let mut request = String::new();
+            BufReader::new(read)
+                .read_line(&mut request)
+                .await
+                .expect("read");
+            let frame = ControlFrame::Reply { id: 1, reply };
+            let mut line = serde_json::to_string(&frame).expect("json");
+            line.push('\n');
+            write.write_all(line.as_bytes()).await.expect("write");
+            request
+        })
     }
 
     #[tokio::test]
@@ -737,11 +846,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn console_pages_refuse_to_be_framed() {
+        let app = test_app("");
+        let mut req = HttpRequest::get("/network")
+            .header("host", "127.0.0.1:3000")
+            .body(Body::empty())
+            .expect("req");
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            1234,
+        )));
+        let resp = app.oneshot(req).await.expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["x-frame-options"], "DENY");
+        assert_eq!(
+            resp.headers()["content-security-policy"],
+            "frame-ancestors 'none'"
+        );
+    }
+
+    #[tokio::test]
     async fn adapter_mutation_validates_and_screen_input_requires_takeover() {
         let app = test_app("secret");
         let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234);
 
-        // Invalid adapter (ws_client with http:// URL) redirects with err query.
         let mut bad_ad = HttpRequest::post("/network/adapters/add")
             .header("authorization", "Bearer secret")
             .header("host", "127.0.0.1:3000")
@@ -761,7 +889,6 @@ mod tests {
                 .starts_with("/network?err=")
         );
 
-        // Screen input is forbidden while takeover is disabled.
         let mut input_req = HttpRequest::post("/screen/input")
             .header("authorization", "Bearer secret")
             .header("host", "127.0.0.1:3000")
@@ -774,6 +901,94 @@ mod tests {
             app.oneshot(input_req).await.expect("resp").status(),
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[tokio::test]
+    async fn adapter_form_refuses_zero_short_and_unreadable_heartbeats() {
+        let app = test_app("secret");
+        let save = |heartbeat: &str| {
+            let form = format!(
+                "name=bot&kind=ws_client&url=ws://bot&heartbeat_ms={heartbeat}&reconnect_ms=500"
+            );
+            form_post("/network/adapters/add", &form)
+        };
+        for refused in ["0", "999", "", "15s"] {
+            let target = redirect_target(&app, save(refused)).await;
+            assert!(target.starts_with("/network?err="), "{refused}: {target}");
+        }
+        let accepted = redirect_target(&app, save("1000")).await;
+        assert_eq!(accepted, "/network?ok=saved");
+    }
+
+    #[tokio::test]
+    async fn repeated_switch_submits_keep_the_requested_state() {
+        let app = test_app("secret");
+        let save = "name=bot&kind=ws_client&url=ws://bot&heartbeat_ms=1000&reconnect_ms=500";
+        redirect_target(&app, form_post("/network/adapters/add", save)).await;
+        for _ in 0..2 {
+            let off = form_post("/network/adapters/toggle", "name=bot&switch=off");
+            redirect_target(&app, off).await;
+        }
+        redirect_target(&app, form_post("/network/adapters/add", save)).await;
+        let network = page_html(&app, "/network").await;
+        assert!(network.contains("name=\"switch\" value=\"on\""));
+
+        for wanted in ["on", "off", "off"] {
+            let form = format!("switch={wanted}");
+            redirect_target(&app, form_post("/screen/takeover", &form)).await;
+        }
+        let input = form_post("/screen/input", "kind=key&key=Return");
+        assert_eq!(status_of(&app, input).await, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn unreachable_engine_is_reported_instead_of_an_empty_outbox() {
+        let html = page_html(&test_app("secret"), "/outbox").await;
+        assert!(html.contains("class=\"alert-error\""));
+        assert!(!html.contains("class=\"empty-state\""));
+    }
+
+    #[tokio::test]
+    async fn outbox_page_shows_the_limits_the_engine_accepted() {
+        let (sock, listener) = engine_socket("outbox");
+        let engine = answer_once(listener, ControlReply::Ok(ControlData::Ack));
+        let app = test_app_at(&sock, "secret");
+        let form = "min_interval_ms=1234&max_queue_len=77&send_timeout_ms=45000";
+        let target = redirect_target(&app, form_post("/outbox/config", form)).await;
+        engine.await.expect("engine");
+        let _ = std::fs::remove_file(&sock);
+        assert_eq!(target, "/outbox");
+
+        let html = page_html(&app, "/outbox").await;
+        for value in ["value=\"1234\"", "value=\"77\"", "value=\"45000\""] {
+            assert!(html.contains(value), "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn event_stream_ends_after_logout() {
+        let (sock, _quiet_engine) = engine_socket("logout");
+        let app = test_app_at(&sock, "secret");
+        let auth = form_post("/login/auth", "password=secret");
+        let login = app.clone().oneshot(auth).await.expect("login");
+        let cookie = login.headers()["set-cookie"].to_str().expect("cookie");
+        let session = cookie.split(';').next().expect("session").to_owned();
+
+        let subscribe = HttpRequest::get("/events/stream").header("cookie", &session);
+        let subscribe = from_localhost(subscribe, Body::empty());
+        let events = app.clone().oneshot(subscribe).await.expect("events");
+        assert_eq!(events.status(), StatusCode::OK);
+        let ended = tokio::spawn(to_bytes(events.into_body(), usize::MAX));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!ended.is_finished());
+
+        let logout = HttpRequest::post("/logout")
+            .header("cookie", &session)
+            .header("origin", "http://127.0.0.1:3000");
+        redirect_target(&app, from_localhost(logout, Body::empty())).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(5), ended).await;
+        let _ = std::fs::remove_file(&sock);
+        assert!(outcome.is_ok());
     }
 
     #[test]
@@ -808,7 +1023,7 @@ mod tests {
             ],
             recalled: false,
         };
-        let html = pages::render_messages(&[msg], None, Some(1), &[]).into_string();
+        let html = pages::render_messages(&Ok(vec![msg]), None, Some(1), &[]).into_string();
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains("群聊 &lt;i&gt;群&lt;/i&gt; (99)"));
@@ -823,7 +1038,8 @@ mod tests {
             nickname: "Tester".into(),
             quick_login: true,
         };
-        let login_html = pages::render_login(&login, &[acc], HostKind::Desktop, None).into_string();
+        let login_html =
+            pages::render_login(&Ok(login), &Ok(vec![acc]), HostKind::Desktop, None).into_string();
         assert!(login_html.contains("<svg"));
         assert!(login_html.contains("1000000002"));
     }
@@ -835,7 +1051,7 @@ mod tests {
             ..LoginStateView::default()
         };
         let watch_html =
-            pages::render_login(&watch_login, &[], HostKind::Watch, None).into_string();
+            pages::render_login(&Ok(watch_login), &Ok(vec![]), HostKind::Watch, None).into_string();
         assert!(
             watch_html
                 .contains("<div class=\"qr-box\"><img src=\"data:image/png;base64,iVBORw0KGgo=\"")
@@ -847,45 +1063,29 @@ mod tests {
     #[test]
     fn login_page_fetches_in_one_click_and_states_watch_consent() {
         let one_click = "<form method=\"post\" action=\"/login/refresh-qr\"><button type=\"submit\">获取二维码</button></form>";
-        let empty = LoginStateView::default();
+        let empty = Ok(LoginStateView::default());
+        let none = Ok(vec![]);
         let watch =
-            pages::render_login(&empty, &[], HostKind::Watch, Some("<b>x</b>")).into_string();
-        assert!(watch.contains("刷新失败：<code>&lt;b&gt;x&lt;/b&gt;</code>"));
+            pages::render_login(&empty, &none, HostKind::Watch, Some("<b>x</b>")).into_string();
+        assert!(watch.contains("操作失败：<code>&lt;b&gt;x&lt;/b&gt;</code>"));
         assert!(watch.contains(one_click));
         assert!(watch.contains("获取二维码即表示同意手表 QQ 的隐私政策。"));
         assert!(!watch.contains("切到接管"));
 
-        let desktop = pages::render_login(&empty, &[], HostKind::Desktop, None).into_string();
-        assert!(!desktop.contains("刷新失败"));
+        let desktop = pages::render_login(&empty, &none, HostKind::Desktop, None).into_string();
+        assert!(!desktop.contains("操作失败"));
         assert!(desktop.contains(one_click));
         assert!(!desktop.contains("隐私政策"));
     }
 
     #[tokio::test]
     async fn refresh_qr_failure_redirects_with_engine_reason() {
-        let sock = std::env::temp_dir().join(format!("cym_ui_refresh_{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&sock);
-        let listener = tokio::net::UnixListener::bind(&sock).expect("bind");
-        let engine = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept");
-            let (read, mut write) = stream.into_split();
-            let mut request = String::new();
-            BufReader::new(read)
-                .read_line(&mut request)
-                .await
-                .expect("read");
-            let reply = ControlFrame::Reply {
-                id: 1,
-                reply: ControlReply::Err {
-                    code: ErrorCode::BridgeFailed,
-                    message: "bridge RPC failed: privacy policy consent did not take effect".into(),
-                },
-            };
-            let mut line = serde_json::to_string(&reply).expect("json");
-            line.push('\n');
-            write.write_all(line.as_bytes()).await.expect("write");
-            request
-        });
+        let (sock, listener) = engine_socket("refresh");
+        let refusal = ControlReply::Err {
+            code: ErrorCode::BridgeFailed,
+            message: "bridge RPC failed: privacy policy consent did not take effect".into(),
+        };
+        let engine = answer_once(listener, refusal);
 
         let mut req = HttpRequest::post("/login/refresh-qr")
             .header("authorization", "Bearer secret")
@@ -949,16 +1149,7 @@ mod tests {
         let readonly = screen_req(ws, true, same);
         assert_eq!(status_of(&app, readonly).await, StatusCode::FORBIDDEN);
 
-        let mut enable = HttpRequest::post("/screen/takeover")
-            .header("authorization", "Bearer secret")
-            .header("host", "127.0.0.1:3000")
-            .header("origin", "http://127.0.0.1:3000")
-            .body(Body::empty())
-            .expect("req");
-        enable.extensions_mut().insert(ConnectInfo(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            1234,
-        )));
+        let enable = form_post("/screen/takeover", "switch=on");
         assert_eq!(status_of(&app, enable).await, StatusCode::SEE_OTHER);
 
         let cross_site = screen_req(ws, true, Some("http://evil.example"));
@@ -978,28 +1169,20 @@ mod tests {
     #[tokio::test]
     async fn bearer_guesses_on_protected_routes_hit_the_login_limiter() {
         let app = test_app("secret");
-        let bearer = |password: &str| {
-            let mut req = HttpRequest::get("/logs")
-                .header("host", "127.0.0.1:3000")
-                .header("authorization", format!("Bearer {password}"))
-                .body(Body::empty())
-                .expect("req");
-            req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                1234,
-            )));
-            req
+        let logs_with = |authorization: &str| {
+            let builder = HttpRequest::get("/logs").header("authorization", authorization);
+            from_localhost(builder, Body::empty())
         };
-        for _ in 0..10 {
-            assert_eq!(
-                status_of(&app, bearer("wrong")).await,
-                StatusCode::UNAUTHORIZED
-            );
+        for _ in 0..11 {
+            let proxied = status_of(&app, logs_with("Basic dXNlcjpwYXNz")).await;
+            assert_eq!(proxied, StatusCode::UNAUTHORIZED);
         }
-        assert_eq!(
-            status_of(&app, bearer("secret")).await,
-            StatusCode::TOO_MANY_REQUESTS
-        );
+        for _ in 0..10 {
+            let guess = status_of(&app, logs_with("Bearer wrong")).await;
+            assert_eq!(guess, StatusCode::UNAUTHORIZED);
+        }
+        let locked = status_of(&app, logs_with("Bearer secret")).await;
+        assert_eq!(locked, StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]
@@ -1007,14 +1190,7 @@ mod tests {
         let app = test_app("secret");
         let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234);
 
-        let mut enable = HttpRequest::post("/screen/takeover")
-            .header("authorization", "Bearer secret")
-            .header("host", "127.0.0.1:3000")
-            .header("origin", "http://127.0.0.1:3000")
-            .body(Body::empty())
-            .expect("req");
-        enable.extensions_mut().insert(ConnectInfo(local));
-        let _ = app.clone().oneshot(enable).await.expect("enable");
+        redirect_target(&app, form_post("/screen/takeover", "switch=on")).await;
 
         let mut bad_key = HttpRequest::post("/screen/input")
             .header("authorization", "Bearer secret")

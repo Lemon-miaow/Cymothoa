@@ -44,41 +44,85 @@
 })();
 
 (function () {
-  const target = document.querySelector('[data-sse-refresh]');
   const statusEl = document.getElementById('sse-conn-text');
   const dotEl = document.getElementById('sse-conn-dot');
-  if (typeof EventSource === 'undefined') return;
-  let pending = null;
-  function scheduleReload() {
-    if (!target || document.querySelector('dialog[open]')) return;
-    if (pending) return;
-    pending = setTimeout(async () => {
-      pending = null;
-      try {
-        const resp = await fetch(window.location.href, { headers: { 'X-Partial-Refresh': '1' } });
-        if (!resp.ok) return;
-        const doc = new DOMParser().parseFromString(await resp.text(), 'text/html');
-        const fresh = doc.querySelector('[data-sse-refresh]');
-        if (fresh) {
-          target.innerHTML = fresh.innerHTML;
-          window.dispatchEvent(new CustomEvent('cym:partial-swapped'));
-        }
-      } catch {}
-    }, 450);
+  if (!statusEl || !dotEl) return;
+  const target = document.querySelector('[data-sse-refresh]');
+  const REFRESH_DELAY_MS = 450;
+  const STREAM_RETRY_MS = 5000;
+  let serverMarkup = target ? target.innerHTML : '';
+  let refreshing = false;
+  let refreshWanted = false;
+  let missedEvents = false;
+
+  async function scheduleRefresh() {
+    if (!target) return;
+    refreshWanted = true;
+    if (refreshing) return;
+    refreshing = true;
+    while (refreshWanted) {
+      await new Promise((resolve) => { setTimeout(resolve, REFRESH_DELAY_MS); });
+      refreshWanted = false;
+      await refreshTarget().catch(() => {});
+    }
+    refreshing = false;
   }
-  const es = new EventSource('/events/stream');
-  es.onopen = () => {
-    if (statusEl) statusEl.textContent = '实时事件流已连接';
-    if (dotEl) dotEl.classList.add('pulse');
-  };
-  es.onerror = () => {
-    if (statusEl) statusEl.textContent = '事件流重连中';
-    if (dotEl) dotEl.classList.remove('pulse');
-  };
-  es.onmessage = (ev) => {
-    scheduleReload();
-    window.dispatchEvent(new CustomEvent('cym:sse', { detail: ev.data }));
-  };
+
+  async function refreshTarget() {
+    const resp = await fetch(window.location.href, { headers: { 'X-Partial-Refresh': '1' } });
+    if (!resp.ok) return;
+    const doc = new DOMParser().parseFromString(await resp.text(), 'text/html');
+    const fresh = doc.querySelector('[data-sse-refresh]');
+    if (!fresh || fresh.innerHTML === serverMarkup) return;
+    serverMarkup = fresh.innerHTML;
+    swapKeepingLogScroll(serverMarkup);
+  }
+
+  function swapKeepingLogScroll(markup) {
+    const before = document.getElementById('runtime-logs-pre');
+    const scrollTop = before ? before.scrollTop : 0;
+    const atNewest = before && before.scrollHeight - scrollTop - before.clientHeight < 8;
+    target.innerHTML = markup;
+    window.dispatchEvent(new CustomEvent('cym:partial-swapped'));
+    const after = document.getElementById('runtime-logs-pre');
+    if (after) after.scrollTop = atNewest ? after.scrollHeight : scrollTop;
+  }
+
+  function showConnection(text, live) {
+    statusEl.textContent = text;
+    dotEl.classList.toggle('pulse', live);
+  }
+
+  function openStream() {
+    const es = new EventSource('/events/stream');
+    es.onopen = () => {
+      showConnection('实时事件流已连接', true);
+      if (missedEvents) scheduleRefresh();
+      missedEvents = false;
+    };
+    es.onerror = () => {
+      missedEvents = true;
+      if (es.readyState !== EventSource.CLOSED) {
+        showConnection('事件流重连中', false);
+        return;
+      }
+      showConnection('事件流已断开', false);
+      setTimeout(reopenStream, STREAM_RETRY_MS);
+    };
+    es.onmessage = (ev) => {
+      scheduleRefresh();
+      window.dispatchEvent(new CustomEvent('cym:sse', { detail: ev.data }));
+    };
+  }
+
+  // EventSource hides the HTTP status, so a plain request tells an ended session from an outage.
+  async function reopenStream() {
+    const probe = await fetch('/system').catch(() => null);
+    if (probe && probe.status === 401) window.location.href = '/auth';
+    else openStream();
+  }
+
+  openStream();
 })();
 
 (function () {
@@ -107,15 +151,58 @@
     if (box) box.value = paramsJson;
   };
 
-  window.cymCopyText = function (text, el) {
-    if (!navigator.clipboard) return;
-    navigator.clipboard.writeText(text).then(() => {
-      if (!el) return;
-      const prev = el.textContent;
-      el.textContent = '已复制';
-      setTimeout(() => { el.textContent = prev; }, 1200);
-    }).catch(() => {});
-  };
+  const copyFeedback = new WeakMap();
+  function showCopyResult(button, text) {
+    const feedback = copyFeedback.get(button) || { label: button.textContent, timer: 0 };
+    copyFeedback.set(button, feedback);
+    clearTimeout(feedback.timer);
+    button.textContent = text;
+    feedback.timer = setTimeout(() => { button.textContent = feedback.label; }, 1200);
+  }
+
+  // navigator.clipboard is missing when the console is served over plain HTTP on a LAN address.
+  function copyThroughSelection(text) {
+    const focused = document.activeElement;
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.append(area);
+    area.select();
+    const copied = document.execCommand('copy');
+    area.remove();
+    if (focused) focused.focus();
+    return copied;
+  }
+
+  async function writeClipboard(text) {
+    if (!navigator.clipboard) return copyThroughSelection(text);
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return copyThroughSelection(text);
+    }
+  }
+
+  async function copyFrom(button) {
+    const copied = await writeClipboard(button.dataset.copy);
+    showCopyResult(button, copied ? '已复制' : '复制失败');
+  }
+
+  function openAdapterDialog(config) {
+    const dlg = document.getElementById('add-adapter-dialog');
+    const form = dlg.querySelector('form');
+    form.reset();
+    for (const [name, value] of Object.entries(config)) {
+      const field = form.elements.namedItem(name);
+      if (!field) continue;
+      if (field.type === 'checkbox') field.checked = value;
+      else field.value = value;
+    }
+    syncAdapterFields();
+    dlg.showModal();
+  }
 
   document.addEventListener('click', (ev) => {
     const preview = ev.target.closest('[data-preview-url]');
@@ -130,7 +217,12 @@
     }
     const copy = ev.target.closest('[data-copy]');
     if (copy) {
-      window.cymCopyText(copy.dataset.copy, copy);
+      copyFrom(copy);
+      return;
+    }
+    const adapter = ev.target.closest('[data-adapter]');
+    if (adapter) {
+      openAdapterDialog(JSON.parse(adapter.dataset.adapter));
       return;
     }
     if (ev.target.tagName === 'DIALOG' && ev.target.open) {
@@ -234,13 +326,17 @@
     next.src = stillUrl + '?t=' + Date.now();
   }
 
-  img.addEventListener('error', () => {
+  function fallBackToStills() {
     if (mode !== 'live') return;
     mode = 'poll';
     clearTimeout(restartTimer);
     setStatus('实时画面不可用，已改为每秒刷新快照');
     pollStill();
-  });
+  }
+
+  img.addEventListener('error', fallBackToStills);
+  // The stream starts during HTML parsing, so it may have failed before this listener existed.
+  if (img.complete && img.naturalWidth === 0) fallBackToStills();
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && mode === 'live') {
@@ -267,6 +363,7 @@
   let wsReady = false;
   let failedConnects = 0;
   let lastPoint = null;
+  let heldButton = null;
   let lastMoveAt = 0;
   const wheelAcc = { x: 0, y: 0 };
 
@@ -321,7 +418,8 @@
     img.focus({ preventScroll: true });
     img.setPointerCapture(ev.pointerId);
     lastPoint = p;
-    send({ t: 'down', x: p.x, y: p.y, b: ev.button });
+    heldButton = ev.button;
+    send({ t: 'down', x: p.x, y: p.y, b: heldButton, at: Math.round(ev.timeStamp) });
   });
   img.addEventListener('pointermove', (ev) => {
     const now = performance.now();
@@ -332,9 +430,12 @@
     lastPoint = p;
     send({ t: 'move', x: p.x, y: p.y });
   });
+  // With several buttons down, pointerup reports the last one released, not the one pressed first.
   function release(ev) {
+    if (heldButton === null) return;
     const p = point(ev) || lastPoint;
-    if (p) send({ t: 'up', x: p.x, y: p.y, b: ev.button < 0 ? 0 : ev.button });
+    send({ t: 'up', x: p.x, y: p.y, b: heldButton, at: Math.round(ev.timeStamp) });
+    heldButton = null;
   }
   img.addEventListener('pointerup', release);
   img.addEventListener('pointercancel', release);

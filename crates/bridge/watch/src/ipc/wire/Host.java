@@ -86,7 +86,7 @@ final class Host {
         return runtimeService(runtime, TICKET_SERVICE);
     }
 
-    /** Accounts the app has signed in before, as the app's own login screen lists them; null until the first login. */
+    /** Returns the accounts the app's own login screen offers, empty until the first login. */
     List<?> savedAccounts() throws Exception {
         List<?> accounts = (List<?>) Reflect.call(application(), "getAllAccounts");
         return accounts == null ? Collections.emptyList() : accounts;

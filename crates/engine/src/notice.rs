@@ -6,7 +6,7 @@ use bridge::{BridgeHandle, RpcCall};
 use control::{
     ControlEvent, ConversationId, EmojiLikeItem, MessageView, NoticeEvent, RequestEvent,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::decode::is_chat_record;
@@ -64,6 +64,12 @@ impl NoticeDedup {
         self.order.push_back(key.clone());
         self.seen.insert(key)
     }
+
+    fn release(&mut self, key: &str) {
+        if self.seen.remove(key) {
+            self.order.retain(|held| held != key);
+        }
+    }
 }
 
 /// Decodes buddy request snapshots with deduplication and real UIN resolution.
@@ -79,26 +85,36 @@ pub fn spawn_buddy_req(
     let tx = event_tx.clone();
     let dedup = Arc::clone(dedup);
     tokio::spawn(async move {
-        let items = raw
-            .get("buddyReqs")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let pending = pending_buddy_reqs(&raw);
         let mut emitted = false;
-        for req in items {
-            let key = buddy_dedup_key(&req);
-            if !mark_dedup(&dedup, key) {
-                continue;
-            }
-            if let Some(ev) = decode_buddy_req(&store, &bridge, &req).await {
+        for req in &pending {
+            let decode = decode_buddy_req(&store, &bridge, req);
+            if let Some(ev) = decode_once(&dedup, buddy_dedup_key(req), decode).await {
                 emitted = true;
                 let _ = tx.send(ev);
             }
         }
-        if emitted {
+        if emitted && all_reported(&dedup, &pending) {
             clear_buddy_req_unread(&bridge).await;
         }
     });
+}
+
+fn pending_buddy_reqs(raw: &Value) -> Vec<&Value> {
+    let items = raw.get("buddyReqs").and_then(Value::as_array);
+    items
+        .into_iter()
+        .flatten()
+        .filter(|req| is_pending_incoming_req(req))
+        .collect()
+}
+
+fn all_reported(dedup: &StdMutex<NoticeDedup>, pending: &[&Value]) -> bool {
+    dedup.lock().is_ok_and(|held| {
+        pending
+            .iter()
+            .all(|req| held.seen.contains(&buddy_dedup_key(req)))
+    })
 }
 
 // Marking requests read keeps a restart from replaying them.
@@ -119,6 +135,10 @@ pub fn spawn_group_notify(
     dedup: &Arc<StdMutex<NoticeDedup>>,
     raw: Value,
 ) {
+    // Only the answer to a system message query carries `seq`, and it lists history.
+    if raw.get("seq").is_some() {
+        return;
+    }
     let store = Arc::clone(store);
     let bridge = bridge.clone();
     let tx = event_tx.clone();
@@ -131,11 +151,8 @@ pub fn spawn_group_notify(
             .unwrap_or_default();
         let doubt = raw.get("doubt").and_then(Value::as_bool).unwrap_or(false);
         for item in items {
-            let key = group_notify_dedup_key(&item);
-            if !mark_dedup(&dedup, key) {
-                continue;
-            }
-            if let Some(ev) = decode_group_notify(&store, &bridge, &item).await {
+            let decode = decode_group_notify(&store, &bridge, &item);
+            if let Some(ev) = decode_once(&dedup, group_notify_dedup_key(&item), decode).await {
                 let _ = tx.send(mark_doubtful(ev, doubt));
             }
         }
@@ -227,14 +244,13 @@ pub fn spawn_group_file_upload(
     let Some(key) = group_upload_dedup_key(&raw) else {
         return;
     };
-    if !mark_dedup(dedup, key) {
-        return;
-    }
     let store = Arc::clone(store);
     let bridge = bridge.clone();
     let tx = event_tx.clone();
+    let dedup = Arc::clone(dedup);
     tokio::spawn(async move {
-        if let Some(ev) = decode_group_upload(&store, &bridge, &raw).await {
+        let decode = decode_group_upload(&store, &bridge, &raw);
+        if let Some(ev) = decode_once(&dedup, key, decode).await {
             let _ = tx.send(ev);
         }
     });
@@ -378,12 +394,13 @@ async fn emit_gray_tip_notices(
         let Some(gray) = el.get("grayTipElement") else {
             continue;
         };
-        let key = format!("gray:{msg_id_str}:{idx}");
-        if !msg_id_str.is_empty() && !mark_dedup(dedup, key) {
-            continue;
-        }
-        if let Some(ev) = decode_gray_tip_event(store, bridge, raw, group_id, gray, self_uin).await
-        {
+        let decode = decode_gray_tip_event(store, bridge, raw, group_id, gray, self_uin);
+        let event = if msg_id_str.is_empty() {
+            decode.await
+        } else {
+            decode_once(dedup, format!("gray:{msg_id_str}:{idx}"), decode).await
+        };
+        if let Some(ev) = event {
             let _ = tx.send(ev);
         }
     }
@@ -457,8 +474,6 @@ async fn decode_revoke_gray_tip(
     rev: &Value,
 ) -> Option<ControlEvent> {
     let native_id = parse_u64_field(raw, "msgId")?;
-    let view = store.messages().mark_recalled(native_id).ok().flatten()?;
-    let onebot_id = view.onebot_id;
     let orig_uid = rev
         .get("origMsgSenderUid")
         .and_then(Value::as_str)
@@ -467,6 +482,9 @@ async fn decode_revoke_gray_tip(
         .get("operatorUid")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let push = json!({ "msgId": native_id.to_string(), "operatorUid": op_uid });
+    let view = claim_recall(store, native_id, push)?;
+    let onebot_id = view.onebot_id;
     let Some(user_id) = resolve_user(store, bridge, view.sender_uin, orig_uid).await else {
         return Some(ControlEvent::Recall {
             onebot_id,
@@ -773,13 +791,34 @@ async fn essence_operator_id(
     None
 }
 
+/// Marks a message recalled, parking `push` for later when the message is not stored yet.
+fn claim_recall(store: &EngineStore, native_id: u64, push: Value) -> Option<MessageView> {
+    let messages = store.messages();
+    if let Some(view) = messages.mark_recalled(native_id).ok()? {
+        return Some(view);
+    }
+    if messages.onebot_id_for_native(native_id).ok()?.is_none() {
+        let named = store.take_early_recall(native_id).filter(names_operator);
+        store.park_early_recall(native_id, named.unwrap_or(push));
+    }
+    // The inbound pipeline may have stored the message since the first attempt.
+    let view = messages.mark_recalled(native_id).ok()??;
+    let _ = store.take_early_recall(native_id);
+    Some(view)
+}
+
+fn names_operator(push: &Value) -> bool {
+    let uid = push.get("operatorUid").and_then(Value::as_str);
+    uid.is_some_and(|uid| !uid.is_empty())
+}
+
 async fn decode_recall_event(
     store: &EngineStore,
     bridge: &BridgeHandle,
     raw: &Value,
 ) -> Option<ControlEvent> {
     let native_id = parse_u64_field(raw, "msgId")?;
-    let view = store.messages().mark_recalled(native_id).ok().flatten()?;
+    let view = claim_recall(store, native_id, raw.clone())?;
     let op_uid = raw
         .get("operatorUid")
         .and_then(Value::as_str)
@@ -816,9 +855,6 @@ async fn decode_buddy_req(
     bridge: &BridgeHandle,
     req: &Value,
 ) -> Option<ControlEvent> {
-    if !is_pending_incoming_req(req) {
-        return None;
-    }
     let uid = req
         .get("friendUid")
         .and_then(Value::as_str)
@@ -860,46 +896,52 @@ async fn decode_group_notify(
         .or_else(|| parse_u64_field(item, "groupCode"))?;
     let ntype = item.get("type").and_then(Value::as_u64).unwrap_or(0);
     let status = item.get("status").and_then(Value::as_u64).unwrap_or(1);
-    let user_uid = nested_str(item, "user1", "uid");
-    let op_uid = nested_str(item, "user2", "uid");
-    let user_id = resolve_user(store, bridge, None, user_uid).await?;
-    let operator_id = resolve_user(store, bridge, None, op_uid)
-        .await
-        .unwrap_or(user_id);
+    let subject_uid = nested_str(item, "user1", "uid");
+    let actor_uid = nested_str(item, "user2", "uid");
 
     match ntype {
-        NOTIFY_INVITED_BY_MEMBER | NOTIFY_INVITE_NEEDS_ADMIN | NOTIFY_JOIN_NEEDS_ADMIN
-            if status <= 1 =>
-        {
-            let is_invite = ntype == NOTIFY_INVITED_BY_MEMBER;
-            Some(build_group_request(item, group_id, user_id, is_invite))
+        NOTIFY_INVITED_BY_MEMBER if status <= 1 => {
+            let inviter = resolve_user(store, bridge, None, actor_uid).await?;
+            Some(build_group_request(item, group_id, inviter, "invite"))
+        }
+        NOTIFY_INVITE_NEEDS_ADMIN | NOTIFY_JOIN_NEEDS_ADMIN if status <= 1 => {
+            let joiner = resolve_user(store, bridge, None, subject_uid).await?;
+            Some(build_group_request(item, group_id, joiner, "add"))
         }
         NOTIFY_SET_ADMIN | NOTIFY_ADMIN_REMOVED | NOTIFY_ADMIN_REMOVED_ADMIN => {
             Some(ControlEvent::Notice(NoticeEvent::GroupAdmin {
                 group_id,
-                user_id,
+                user_id: resolve_user(store, bridge, None, subject_uid).await?,
                 set: ntype == NOTIFY_SET_ADMIN,
             }))
         }
-        NOTIFY_KICKED | NOTIFY_KICKED_ME | NOTIFY_LEFT => {
-            Some(ControlEvent::Notice(NoticeEvent::GroupDecrease {
-                group_id,
-                user_id,
-                operator_id: if ntype == NOTIFY_LEFT {
-                    user_id
-                } else {
-                    operator_id
-                },
-                sub_type: match ntype {
-                    NOTIFY_KICKED => "kick",
-                    NOTIFY_KICKED_ME => "kick_me",
-                    _ => "leave",
-                }
-                .into(),
-            }))
+        NOTIFY_LEFT => {
+            let user_id = resolve_user(store, bridge, None, subject_uid).await?;
+            Some(group_decrease(group_id, user_id, user_id, "leave"))
+        }
+        NOTIFY_KICKED | NOTIFY_KICKED_ME => {
+            let user_id = resolve_user(store, bridge, None, subject_uid).await?;
+            let operator_id = resolve_user(store, bridge, None, actor_uid)
+                .await
+                .unwrap_or(user_id);
+            let sub_type = if ntype == NOTIFY_KICKED {
+                "kick"
+            } else {
+                "kick_me"
+            };
+            Some(group_decrease(group_id, user_id, operator_id, sub_type))
         }
         _ => None,
     }
+}
+
+fn group_decrease(group_id: u64, user_id: u64, operator_id: u64, sub_type: &str) -> ControlEvent {
+    ControlEvent::Notice(NoticeEvent::GroupDecrease {
+        group_id,
+        user_id,
+        operator_id,
+        sub_type: sub_type.into(),
+    })
 }
 
 fn nested_str<'a>(item: &'a Value, parent: &str, key: &str) -> &'a str {
@@ -909,8 +951,7 @@ fn nested_str<'a>(item: &'a Value, parent: &str, key: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-fn build_group_request(item: &Value, group_id: u64, user_id: u64, is_invite: bool) -> ControlEvent {
-    let sub_type = if is_invite { "invite" } else { "add" }.to_string();
+fn build_group_request(item: &Value, group_id: u64, user_id: u64, sub_type: &str) -> ControlEvent {
     let comment = item
         .get("postscript")
         .and_then(Value::as_str)
@@ -924,7 +965,7 @@ fn build_group_request(item: &Value, group_id: u64, user_id: u64, is_invite: boo
         user_id,
         comment,
         flag,
-        sub_type,
+        sub_type: sub_type.into(),
     })
 }
 
@@ -973,9 +1014,6 @@ async fn emit_file_upload_notice(
     if raw.get("chatType").and_then(Value::as_u64) != Some(2) {
         return;
     }
-    let Some(group_id) = parse_u64_field(raw, "peerUid") else {
-        return;
-    };
     let Some(file) = raw
         .get("elements")
         .and_then(Value::as_array)
@@ -988,19 +1026,30 @@ async fn emit_file_upload_notice(
         .get("fileUuid")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if file_id.is_empty() || !mark_dedup(dedup, format!("upload:{file_id}")) {
+    if file_id.is_empty() {
         return;
     }
+    let decode = decode_file_message(store, bridge, raw, file, file_id);
+    if let Some(ev) = decode_once(dedup, format!("upload:{file_id}"), decode).await {
+        let _ = tx.send(ev);
+    }
+}
+
+async fn decode_file_message(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    raw: &Value,
+    file: &Value,
+    file_id: &str,
+) -> Option<ControlEvent> {
+    let group_id = parse_u64_field(raw, "peerUid")?;
     let sender_uid = raw
         .get("senderUid")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let Some(user_id) =
-        resolve_user(store, bridge, parse_u64_field(raw, "senderUin"), sender_uid).await
-    else {
-        return;
-    };
-    let _ = tx.send(ControlEvent::Notice(NoticeEvent::GroupUpload {
+    let user_id =
+        resolve_user(store, bridge, parse_u64_field(raw, "senderUin"), sender_uid).await?;
+    Some(ControlEvent::Notice(NoticeEvent::GroupUpload {
         group_id,
         user_id,
         file_id: file_id.into(),
@@ -1011,7 +1060,7 @@ async fn emit_file_upload_notice(
             .into(),
         file_size: parse_u64_field(file, "fileSize").unwrap_or(0),
         busid: parse_param_i64(file.get("fileBizId")).unwrap_or(102),
-    }));
+    }))
 }
 
 fn group_upload_dedup_key(raw: &Value) -> Option<String> {
@@ -1019,8 +1068,22 @@ fn group_upload_dedup_key(raw: &Value) -> Option<String> {
     Some(format!("upload:{file_id}"))
 }
 
-fn mark_dedup(dedup: &Arc<StdMutex<NoticeDedup>>, key: String) -> bool {
-    dedup.lock().is_ok_and(|mut g| g.record_new(key))
+/// Runs `decode` unless `key` is claimed, giving the key back when no event came out.
+async fn decode_once(
+    dedup: &StdMutex<NoticeDedup>,
+    key: String,
+    decode: impl Future<Output = Option<ControlEvent>>,
+) -> Option<ControlEvent> {
+    if !dedup.lock().is_ok_and(|mut g| g.record_new(key.clone())) {
+        return None;
+    }
+    let event = decode.await;
+    if event.is_none()
+        && let Ok(mut held) = dedup.lock()
+    {
+        held.release(&key);
+    }
+    event
 }
 
 fn buddy_dedup_key(req: &Value) -> String {
@@ -1110,7 +1173,6 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use bridge::BridgeServer;
-    use serde_json::json;
     use tokio::task::JoinHandle;
 
     use super::*;
@@ -1565,6 +1627,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recall_of_an_unstored_message_waits_and_keeps_its_operator() {
+        let fx = Fixture::new("recall_early", &[("u_op", 2002)]).await;
+        let raw = json!({ "msgId": "780" });
+        let rev = json!({ "origMsgSenderUid": "u_s", "operatorUid": "u_op" });
+        let gray = decode_revoke_gray_tip(&fx.store, &fx.bridge, &raw, Some(555), &rev).await;
+        assert_eq!(gray, None);
+        let fallback = json!({ "chatType": 2, "peerUid": "555", "msgId": "780" });
+        let listener = decode_recall_event(&fx.store, &fx.bridge, &fallback).await;
+        assert_eq!(listener, None);
+
+        fx.store
+            .messages()
+            .save(&group_text(780, Some(1001), None))
+            .expect("save");
+        let parked = fx.store.take_early_recall(780).expect("parked recall");
+        let ev = decode_recall_event(&fx.store, &fx.bridge, &parked).await;
+        let Some(ControlEvent::Notice(NoticeEvent::GroupRecall {
+            user_id,
+            operator_id,
+            ..
+        })) = ev
+        else {
+            panic!("parked recall, got {ev:?}");
+        };
+        assert_eq!((user_id, operator_id), (1001, 2002));
+    }
+
+    #[tokio::test]
     async fn listener_recall_reports_unclaimed_message() {
         let fx = Fixture::new("recall_listener", &[]).await;
         let saved = fx
@@ -1653,6 +1743,63 @@ mod tests {
                 .await
                 .is_none()
         );
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn an_invite_reports_the_inviter() {
+        let fx = Fixture::new("invite", &[("u_member", 1001), ("u_admin", 2002)]).await;
+        let invite = decode_group_notify(&fx.store, &fx.bridge, &notify(1, 1)).await;
+        let Some(ControlEvent::Request(RequestEvent::Group {
+            user_id, sub_type, ..
+        })) = invite
+        else {
+            panic!("invite, got {invite:?}");
+        };
+        assert_eq!((user_id, sub_type.as_str()), (2002, "invite"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_leaves_the_notice_reportable() {
+        let fx = Fixture::new("release", &[]).await;
+        let dedup = StdMutex::new(NoticeDedup::default());
+        let item = notify(8, 1);
+        let report = || {
+            let decode = decode_group_notify(&fx.store, &fx.bridge, &item);
+            decode_once(&dedup, group_notify_dedup_key(&item), decode)
+        };
+        assert_eq!(report().await, None);
+        fx.store
+            .identities()
+            .put(&[("u_member".into(), 1001)])
+            .expect("put");
+        assert!(report().await.is_some());
+        assert_eq!(report().await, None);
+    }
+
+    #[tokio::test]
+    async fn the_answer_to_a_system_message_query_is_not_reported() {
+        let db = tmp("query", "redb");
+        let sock = tmp("query", "sock");
+        let store = Arc::new(EngineStore::open(&db).expect("open"));
+        let (_server, handle, _ev) = BridgeServer::bind(&sock).expect("bind");
+        store
+            .identities()
+            .put(&[("u_member".into(), 1001)])
+            .expect("put");
+        let (tx, mut events) = broadcast::channel(4);
+        let dedup = Arc::new(StdMutex::new(NoticeDedup::default()));
+        let answer = json!({ "seq": "9", "doubt": false, "notifies": [notify(8, 1)] });
+        spawn_group_notify(&store, &handle, &tx, &dedup, answer);
+        let live = json!({ "doubt": false, "notifies": [notify(13, 1)] });
+        spawn_group_notify(&store, &handle, &tx, &dedup, live);
+
+        let first = events.recv().await.expect("live notice");
+        let ControlEvent::Notice(NoticeEvent::GroupAdmin { set, .. }) = first else {
+            panic!("admin change, got {first:?}");
+        };
+        assert!(!set, "only the live removal is news");
+        assert!(events.try_recv().is_err());
         let _ = std::fs::remove_file(&db);
     }
 

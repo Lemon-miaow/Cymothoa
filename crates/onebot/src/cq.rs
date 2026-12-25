@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use control::OutSegment;
 
-use crate::segment::SegmentError;
+use crate::segment::{SegmentError, contact_segment};
 
 /// Parses a OneBot v11 CQ-code string; unknown kinds and bad parameters are rejected, unparsable tags stay text.
 pub fn parse_cq_string(input: &str) -> Result<Vec<OutSegment>, SegmentError> {
@@ -52,8 +52,9 @@ fn push_text(out: &mut Vec<OutSegment>, raw: &str) {
     }
 }
 
-const CQ_KINDS: [&str; 9] = [
-    "at", "reply", "face", "image", "file", "record", "video", "json", "mface",
+const CQ_KINDS: [&str; 12] = [
+    "at", "reply", "face", "image", "file", "record", "video", "json", "mface", "dice", "rps",
+    "contact",
 ];
 
 fn parse_cq_tag(kind: &str, params: &HashMap<&str, String>) -> Result<OutSegment, SegmentError> {
@@ -100,8 +101,19 @@ fn decode_cq_params(kind: &str, params: &HashMap<&str, String>) -> Option<OutSeg
             key: params.get("key")?.clone(),
             summary: params.get("summary").cloned(),
         }),
+        "dice" => Some(OutSegment::Dice),
+        "rps" => Some(OutSegment::Rps),
+        "contact" => {
+            let kind = params.get("type").map_or("qq", String::as_str);
+            contact_segment(kind, id_cq(params, "id")?)
+        }
         _ => None,
     }
+}
+
+fn id_cq(params: &HashMap<&str, String>, key: &str) -> Option<u64> {
+    let id = params.get(key)?.parse::<u64>().ok()?;
+    (id > 0).then_some(id)
 }
 
 fn split_cq_tag(tag: &str) -> Option<(&str, HashMap<&str, String>)> {
@@ -122,22 +134,22 @@ fn split_cq_tag(tag: &str) -> Option<(&str, HashMap<&str, String>)> {
 }
 
 fn parse_at_cq(params: &HashMap<&str, String>) -> Option<OutSegment> {
-    let qq = params.get("qq")?;
-    if qq == "all" {
+    if params.get("qq")? == "all" {
         return Some(OutSegment::At {
             uin: None,
             all: true,
         });
     }
-    let uin = qq.parse::<u64>().ok()?;
     Some(OutSegment::At {
-        uin: Some(uin),
+        uin: Some(id_cq(params, "qq")?),
         all: false,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use control::ShareTarget;
+
     use super::*;
 
     #[test]
@@ -162,6 +174,19 @@ mod tests {
     }
 
     #[test]
+    fn dice_rps_and_contact_codes_are_sendable() {
+        let target = ShareTarget::Group { group_id: 77 };
+        assert_eq!(
+            parse_cq_string("[CQ:dice][CQ:rps][CQ:contact,type=group,id=77]"),
+            Ok(vec![
+                OutSegment::Dice,
+                OutSegment::Rps,
+                OutSegment::Contact { target },
+            ])
+        );
+    }
+
+    #[test]
     fn rejects_unknown_kinds_and_bad_params_but_keeps_unparsable_tags_as_text() {
         assert_eq!(
             parse_cq_string("bad [CQ:unclosed"),
@@ -174,8 +199,12 @@ mod tests {
             Err(SegmentError::Malformed("at".into()))
         );
         assert_eq!(
-            parse_cq_string("[CQ:dice]"),
-            Err(SegmentError::Unsupported("dice".into()))
+            parse_cq_string("[CQ:shake]"),
+            Err(SegmentError::Unsupported("shake".into()))
+        );
+        assert_eq!(
+            parse_cq_string("[CQ:contact,type=room,id=5]"),
+            Err(SegmentError::Malformed("contact".into()))
         );
         assert_eq!(
             parse_cq_string("hi [CQ:face,id=1]"),

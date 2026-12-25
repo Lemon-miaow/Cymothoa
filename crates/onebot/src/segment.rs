@@ -1,5 +1,8 @@
-use control::{ForwardNode, ForwardNodeView, MessageSegment, MessageView, OutSegment};
+use control::{ForwardNode, ForwardNodeView, MessageSegment, MessageView, OutSegment, ShareTarget};
 use serde_json::{Value, json};
+
+const DICE_FACE_ID: u32 = 358;
+const RPS_FACE_ID: u32 = 359;
 
 /// The stored message whose segments are being encoded.
 #[derive(Debug, Clone, Copy)]
@@ -121,8 +124,11 @@ fn encode_onebot_seg(seg: &MessageSegment, scope: Scope<'_>) -> Option<Value> {
         MessageSegment::Reply { onebot_id, .. } => {
             Some(json!({ "type": "reply", "data": { "id": (*onebot_id)?.to_string() } }))
         }
-        MessageSegment::Face { id, .. } => {
-            Some(json!({ "type": "face", "data": { "id": id.to_string() } }))
+        MessageSegment::Face { id, result_id, .. } => {
+            Some(match rolled_face(*id, result_id.as_deref()) {
+                Some((kind, result)) => json!({ "type": kind, "data": { "result": result } }),
+                None => json!({ "type": "face", "data": { "id": id.to_string() } }),
+            })
         }
         MessageSegment::MarketFace {
             package_id,
@@ -146,6 +152,15 @@ fn encode_onebot_seg(seg: &MessageSegment, scope: Scope<'_>) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+fn rolled_face(id: u32, result_id: Option<&str>) -> Option<(&'static str, &str)> {
+    let kind = match id {
+        DICE_FACE_ID => "dice",
+        RPS_FACE_ID => "rps",
+        _ => return None,
+    };
+    Some((kind, result_id?))
 }
 
 fn extract_media_ref<'a>(
@@ -262,7 +277,9 @@ fn render_segments(
                 onebot_id: Some(id),
                 ..
             } => out.push_str(&format!("[CQ:reply,id={id}]")),
-            MessageSegment::Face { id, .. } => out.push_str(&format!("[CQ:face,id={id}]")),
+            MessageSegment::Face { id, result_id, .. } => {
+                out.push_str(&render_face(*id, result_id.as_deref()));
+            }
             MessageSegment::MarketFace {
                 package_id,
                 emoji_id,
@@ -295,6 +312,13 @@ fn render_segments(
     out
 }
 
+fn render_face(id: u32, result_id: Option<&str>) -> String {
+    match rolled_face(id, result_id) {
+        Some((kind, result)) => format!("[CQ:{kind},result={}]", escape_cq_param(result)),
+        None => format!("[CQ:face,id={id}]"),
+    }
+}
+
 fn escape_cq_text(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('[', "&#91;")
@@ -305,8 +329,9 @@ fn escape_cq_param(s: &str) -> String {
     escape_cq_text(s).replace(',', "&#44;")
 }
 
-const SENDABLE_KINDS: [&str; 10] = [
-    "text", "at", "reply", "face", "image", "video", "json", "file", "record", "mface",
+const SENDABLE_KINDS: [&str; 13] = [
+    "text", "at", "reply", "face", "image", "video", "json", "file", "record", "mface", "dice",
+    "rps", "contact",
 ];
 
 /// Rejects outbound message content that cannot be sent as written.
@@ -383,8 +408,26 @@ fn decode_segment_data(kind: &str, data: &Value) -> Option<OutSegment> {
             data: str_param(data, "data")?,
         }),
         "mface" => decode_market_face_data(data),
+        "dice" => Some(OutSegment::Dice),
+        "rps" => Some(OutSegment::Rps),
+        "contact" => {
+            let kind = data.get("type").map_or(Some("qq"), Value::as_str)?;
+            contact_segment(kind, id_param(data, "id")?)
+        }
         media => decode_media_data(media, data),
     }
+}
+
+pub(crate) fn contact_segment(kind: &str, id: u64) -> Option<OutSegment> {
+    let target = match kind {
+        "qq" => ShareTarget::User {
+            user_id: id,
+            phone: String::new(),
+        },
+        "group" => ShareTarget::Group { group_id: id },
+        _ => return None,
+    };
+    Some(OutSegment::Contact { target })
 }
 
 fn decode_media_data(kind: &str, data: &Value) -> Option<OutSegment> {
@@ -428,6 +471,11 @@ fn int_param(data: &Value, key: &str) -> Option<i64> {
         .or_else(|| val.as_str().and_then(|s| s.parse().ok()))
 }
 
+fn id_param(data: &Value, key: &str) -> Option<u64> {
+    let id = u64::try_from(int_param(data, key)?).ok()?;
+    (id > 0).then_some(id)
+}
+
 fn parse_at_out_seg(data: &Value) -> Option<OutSegment> {
     if data.get("qq").and_then(Value::as_str) == Some("all") {
         return Some(OutSegment::At {
@@ -435,19 +483,27 @@ fn parse_at_out_seg(data: &Value) -> Option<OutSegment> {
             all: true,
         });
     }
-    let uin = data.get("qq").and_then(|v| {
-        v.as_u64()
-            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-    });
-    Some(OutSegment::At { uin, all: false })
+    Some(OutSegment::At {
+        uin: Some(id_param(data, "qq")?),
+        all: false,
+    })
 }
 
-/// Parses OneBot v11 `messages` node arrays for custom or existing multi-forward calls.
+pub(crate) fn is_node_message(raw: &Value) -> bool {
+    let is_node = |seg: &Value| seg["type"] == "node";
+    match raw {
+        Value::Array(items) => !items.is_empty() && items.iter().all(is_node),
+        single => is_node(single),
+    }
+}
+
+/// Parses one forward node or an array of them; content made only of nodes becomes a nested card.
 pub fn parse_forward_nodes(raw: &Value) -> Result<Vec<ForwardNode>, SegmentError> {
-    let Some(items) = raw.as_array() else {
-        return Err(SegmentError::Malformed("messages".into()));
-    };
-    items.iter().map(parse_single_forward_node).collect()
+    match raw {
+        Value::Array(items) => items.iter().map(parse_single_forward_node).collect(),
+        Value::Object(_) => Ok(vec![parse_single_forward_node(raw)?]),
+        _ => Err(SegmentError::Malformed("messages".into())),
+    }
 }
 
 fn parse_single_forward_node(item: &Value) -> Result<ForwardNode, SegmentError> {
@@ -463,6 +519,10 @@ fn parse_single_forward_node(item: &Value) -> Result<ForwardNode, SegmentError> 
     let content = data
         .get("content")
         .ok_or_else(|| SegmentError::Malformed("node".into()))?;
+    if is_node_message(content) {
+        let nodes = parse_forward_nodes(content)?;
+        return Ok(ForwardNode::Nested { nodes });
+    }
     let content = parse_out_segments(content)?;
     Ok(ForwardNode::Custom { content })
 }
@@ -517,6 +577,35 @@ mod tests {
             summary: None,
             sub_type: None,
         }
+    }
+
+    #[test]
+    fn rolled_dice_and_rps_carry_their_result() {
+        let face = |id, result: Option<&str>| MessageSegment::Face {
+            id,
+            face_type: 3,
+            text: None,
+            result_id: result.map(Into::into),
+        };
+        let segments = [
+            face(358, Some("5")),
+            face(359, Some("2")),
+            face(358, None),
+            face(14, Some("1")),
+        ];
+        assert_eq!(
+            to_onebot_segments(&segments, ctx(1, "http://h")),
+            [
+                json!({ "type": "dice", "data": { "result": "5" } }),
+                json!({ "type": "rps", "data": { "result": "2" } }),
+                json!({ "type": "face", "data": { "id": "358" } }),
+                json!({ "type": "face", "data": { "id": "14" } }),
+            ]
+        );
+        assert_eq!(
+            render_raw_message(&segments, ctx(1, "http://h")),
+            "[CQ:dice,result=5][CQ:rps,result=2][CQ:face,id=358][CQ:face,id=14]"
+        );
     }
 
     #[test]
@@ -761,20 +850,71 @@ mod tests {
     #[test]
     fn rejects_unknown_and_malformed_segments_instead_of_dropping_them() {
         let unknown =
-            json!([{ "type": "text", "data": { "text": "a" } }, { "type": "dice", "data": {} }]);
+            json!([{ "type": "text", "data": { "text": "a" } }, { "type": "shake", "data": {} }]);
         assert_eq!(
             parse_out_segments(&unknown),
-            Err(SegmentError::Unsupported("dice".into()))
+            Err(SegmentError::Unsupported("shake".into()))
         );
-        let no_file = json!([{ "type": "image", "data": {} }]);
-        assert_eq!(
-            parse_out_segments(&no_file),
-            Err(SegmentError::Malformed("image".into()))
-        );
+        for (kind, data) in [
+            ("image", json!({})),
+            ("at", json!({})),
+            ("at", json!({ "qq": "bob" })),
+            ("contact", json!({ "type": "room", "id": 5 })),
+            ("contact", json!({ "type": "qq", "id": 0 })),
+        ] {
+            assert_eq!(
+                parse_out_segments(&json!([{ "type": kind, "data": data }])),
+                Err(SegmentError::Malformed(kind.into())),
+                "{data}"
+            );
+        }
         let bad_node = json!([{ "type": "text", "data": { "text": "x" } }]);
         assert_eq!(
             parse_forward_nodes(&bad_node),
             Err(SegmentError::Unsupported("text".into()))
+        );
+    }
+
+    #[test]
+    fn dice_rps_and_contact_cards_are_sendable() {
+        let raw = json!([
+            { "type": "dice", "data": {} },
+            { "type": "rps" },
+            { "type": "contact", "data": { "type": "group", "id": "77" } },
+            { "type": "contact", "data": { "id": 5 } },
+        ]);
+        let group = ShareTarget::Group { group_id: 77 };
+        let user = ShareTarget::User {
+            user_id: 5,
+            phone: String::new(),
+        };
+        assert_eq!(
+            parse_out_segments(&raw),
+            Ok(vec![
+                OutSegment::Dice,
+                OutSegment::Rps,
+                OutSegment::Contact { target: group },
+                OutSegment::Contact { target: user },
+            ])
+        );
+    }
+
+    #[test]
+    fn node_content_made_of_nodes_becomes_a_nested_card() {
+        let leaf = json!({ "type": "node", "data": { "content": "hi" } });
+        let raw = json!([
+            { "type": "node", "data": { "id": "3" } },
+            { "type": "node", "data": { "content": [leaf] } },
+        ]);
+        let leaf = ForwardNode::Custom {
+            content: vec![OutSegment::Text { text: "hi".into() }],
+        };
+        assert_eq!(
+            parse_forward_nodes(&raw),
+            Ok(vec![
+                ForwardNode::Existing { message_id: 3 },
+                ForwardNode::Nested { nodes: vec![leaf] },
+            ])
         );
     }
 

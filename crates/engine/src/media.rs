@@ -2,26 +2,29 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
-use bridge::{BridgeHandle, ChatType, RpcCall};
-use control::{ConversationId, MediaConfig, MediaView, MessageSegment, MessageView, OutSegment};
+use bridge::{BridgeHandle, RpcCall};
+use control::{MediaConfig, MediaView, MessageSegment, MessageView, OutSegment};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::error::EngineError;
-use crate::identity::resolve_uin_to_uid;
+use crate::peer::{message_peer, peer_json};
 use crate::silk::silk_duration_secs;
-use crate::store::EngineStore;
+use crate::store::{EngineStore, ListedGroupFile};
 use crate::transcode::{VideoMeta, prepare_outbound_audio, prepare_outbound_video};
 
 const MEDIA_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longer than the bridge waits for a group file, so its own error arrives first.
+const GROUP_FILE_RPC_TIMEOUT: Duration = Duration::from_secs(125);
 const RELAY_CHUNK_BYTES: usize = 512 * 1024;
 const RELAY_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const OUTBOUND_PATH_FIELDS: [(&str, &str); 5] = [
@@ -37,17 +40,44 @@ const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const HEADER_SNIFF_BYTES: usize = 64 * 1024;
 // Conservative host upload rate used to size send confirmation waits.
 const UPLOAD_BYTES_PER_SEC: u64 = 256 * 1024;
+/// Matches how long the watch bridge keeps relayed uploads.
+pub(crate) const HOST_READ_GRACE: Duration = Duration::from_secs(60 * 60);
 /// Extra engine-side wait so the bridge's own timeout message arrives first.
 pub const BRIDGE_REPLY_MARGIN: Duration = Duration::from_secs(3);
+/// Counts every entry of an uploaded folder.
+const MAX_REQUEST_FILES: usize = 1000;
+/// Total size of one request, in multiples of the single-file limit.
+const REQUEST_SIZE_FILES: u64 = 10;
+/// Total size of all staging directories, in multiples of the single-file limit.
+const HELD_SIZE_FILES: u64 = 40;
+const MAX_NAME_BYTES: usize = 255;
+const MAX_SUFFIX_BYTES: usize = 16;
+const TRANSFER_DIR: &str = "dir";
+const STREAM_DIR: &str = "stream";
+/// Entries only a call or its host reads; everything else in the cache belongs to stored messages.
+const STAGE_PREFIXES: [&str; 8] = [
+    TRANSFER_DIR,
+    STREAM_DIR,
+    "out",
+    "audio",
+    "dec",
+    "thumb",
+    "listed",
+    ".tmp",
+];
+/// Stands in for the message id of a file that no stored message carries.
+pub(crate) const LISTED_FILE_MSG_ID: u64 = 0;
+const STREAM_SCHEME: &str = "stream://";
+/// A finished upload's fixed name on disk, since the client's name must never become a path.
+pub(crate) const STREAMED_FILE: &str = "upload.bin";
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
-/// Each remote fetch holds one bridge worker while the host downloads, so a few must stay free for other calls.
-static REMOTE_MEDIA_FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+/// Each remote fetch holds a bridge worker, and a few must stay free for other calls.
+static REMOTE_MEDIA_FETCHES: Semaphore = Semaphore::const_new(8);
 
 // Nonblocking keeps a planted FIFO from hanging the open.
 const SAFE_OPEN_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 
-/// Parsed image header dimensions and host picType code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageMeta {
     pub width: u32,
@@ -56,7 +86,40 @@ pub struct ImageMeta {
     pub ext: &'static str,
 }
 
+/// What one request may still copy into the cache before it is refused.
+#[derive(Debug, Clone)]
+pub(crate) struct StageBudget {
+    file_bytes: u64,
+    total_bytes: u64,
+    files: usize,
+}
+
+impl StageBudget {
+    pub(crate) fn per_request(cfg: &MediaConfig) -> Self {
+        Self {
+            file_bytes: cfg.max_file_bytes,
+            total_bytes: cfg.max_file_bytes.saturating_mul(REQUEST_SIZE_FILES),
+            files: MAX_REQUEST_FILES,
+        }
+    }
+
+    pub(crate) fn take_files(&mut self, count: usize) -> Result<(), EngineError> {
+        let left = self.files.checked_sub(count);
+        self.files = left.ok_or(EngineError::TooManyFiles(MAX_REQUEST_FILES))?;
+        Ok(())
+    }
+
+    pub(crate) fn next_file_cap(&self) -> u64 {
+        self.file_bytes.min(self.total_bytes)
+    }
+
+    pub(crate) fn charge(&mut self, bytes: u64) {
+        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+    }
+}
+
 /// Outbound segments rewritten to staged local files, with automatic temp-file cleanup.
+#[derive(Default)]
 pub struct PreparedOutbound {
     pub segments: Vec<OutSegment>,
     pub image_meta: HashMap<String, ImageMeta>,
@@ -73,22 +136,138 @@ pub struct StagedFile {
 
 impl Drop for StagedFile {
     fn drop(&mut self) {
-        if let Some(p) = &self.temp_file {
-            let _ = fs::remove_file(p);
+        if let Some(file) = self.temp_file.take() {
+            let _ = fs::remove_file(file);
         }
     }
 }
 
-/// Stages a single media/file argument for extended RPCs (OCR, avatar, notice image).
-pub async fn stage_single_file(source: &str, cfg: &MediaConfig) -> Result<StagedFile, EngineError> {
-    let mut prepared = PreparedOutbound {
-        segments: Vec::new(),
-        image_meta: HashMap::new(),
-        video_meta: HashMap::new(),
-        record_secs: HashMap::new(),
-        temp_files: Vec::new(),
+impl StagedFile {
+    /// Moves the file into `folder` as `name`, leaving its cleanup to the folder's owner.
+    pub(crate) fn settle_in(self, folder: &Path, name: &str) -> Result<PathBuf, EngineError> {
+        let target = folder.join(name);
+        fs::rename(&self.path, &target)?;
+        Ok(target)
+    }
+}
+
+/// A private directory of staged copies, removed with them when dropped.
+pub(crate) struct StageDir {
+    path: PathBuf,
+}
+
+impl Drop for StageDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+impl StageDir {
+    pub(crate) fn for_transfer(cfg: &MediaConfig) -> Result<Self, EngineError> {
+        Self::create(cfg, TRANSFER_DIR)
+    }
+
+    pub(crate) fn for_stream(cfg: &MediaConfig) -> Result<Self, EngineError> {
+        Self::create(cfg, STREAM_DIR)
+    }
+
+    fn create(cfg: &MediaConfig, prefix: &str) -> Result<Self, EngineError> {
+        let cache_root = ensure_cache_root(cfg)?;
+        sweep_stale_stage_dirs(&cache_root);
+        let held = staged_dir_bytes(&cache_root);
+        if held > cfg.max_file_bytes.saturating_mul(HELD_SIZE_FILES) {
+            return Err(EngineError::NotReady(format!(
+                "earlier uploads still hold {held} bytes of staged copies"
+            )));
+        }
+        let path = cache_root.join(stage_stem(prefix));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self { path })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The source that names this directory's finished upload in later calls.
+    pub(crate) fn stream_handle(&self, name: &str) -> String {
+        let token = self.path.file_name().unwrap_or_default().to_string_lossy();
+        format!("{STREAM_SCHEME}{token}/{name}")
+    }
+
+    /// Keeps the copies for a host that reads them after the call, even past an engine exit.
+    pub(crate) fn linger(mut self) {
+        let path = std::mem::take(&mut self.path);
+        tokio::spawn(async move {
+            tokio::time::sleep(HOST_READ_GRACE).await;
+            let _ = fs::remove_dir_all(path);
+        });
+    }
+}
+
+/// The name a source goes by: one plain path component that fits a file system entry.
+pub fn source_file_name(source: &str) -> Option<String> {
+    if source.starts_with("base64://") {
+        return None;
+    }
+    if let Some(handle) = source.strip_prefix(STREAM_SCHEME) {
+        return plain_file_name(handle.split_once('/')?.1);
+    }
+    if !is_http_url(source) {
+        return plain_file_name(&local_source_path(source).to_string_lossy());
+    }
+    let url = reqwest::Url::parse(source).ok()?;
+    plain_file_name(&percent_decoded(url.path_segments()?.next_back()?))
+}
+
+pub(crate) fn plain_file_name(path: &str) -> Option<String> {
+    let name = Path::new(path).file_name()?.to_string_lossy();
+    (!name.contains('\0')).then(|| shortened_name(&name))
+}
+
+fn shortened_name(name: &str) -> String {
+    if name.len() <= MAX_NAME_BYTES {
+        return name.to_owned();
+    }
+    let suffix = name.rfind('.').map_or("", |dot| &name[dot..]);
+    let suffix = if suffix.len() <= MAX_SUFFIX_BYTES {
+        suffix
+    } else {
+        ""
     };
-    let path = stage_outbound_source(source, cfg, MediaKind::Image, &mut prepared).await?;
+    let stem_end = name.floor_char_boundary(MAX_NAME_BYTES - suffix.len());
+    format!("{}{suffix}", &name[..stem_end])
+}
+
+/// Decodes `%XX` escapes, keeping invalid ones as they are.
+fn percent_decoded(text: &str) -> String {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let mut byte = [0u8];
+        let digits = tail.get(..2).filter(|_| *first == b'%');
+        if digits.is_some_and(|d| hex::decode_to_slice(d, &mut byte).is_ok()) {
+            out.push(byte[0]);
+            rest = &tail[2..];
+        } else {
+            out.push(*first);
+            rest = tail;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
+pub async fn stage_single_file(source: &str, cfg: &MediaConfig) -> Result<StagedFile, EngineError> {
+    stage_file_within(source, cfg, &mut StageBudget::per_request(cfg)).await
+}
+
+pub(crate) async fn stage_file_within(
+    source: &str,
+    cfg: &MediaConfig,
+    budget: &mut StageBudget,
+) -> Result<StagedFile, EngineError> {
+    let mut prepared = PreparedOutbound::default();
+    let path = stage_outbound_source(source, cfg, MediaKind::Image, budget, &mut prepared).await?;
     let temp_file = prepared.temp_files.pop();
     Ok(StagedFile { path, temp_file })
 }
@@ -113,7 +292,6 @@ impl PreparedOutbound {
     }
 }
 
-/// Converts a wait into the millisecond count the bridge expects.
 pub fn duration_ms(wait: Duration) -> u64 {
     u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
 }
@@ -124,7 +302,15 @@ fn staged_media_path(seg: &OutSegment) -> Option<&str> {
         | OutSegment::Record { path_or_url }
         | OutSegment::Video { path_or_url } => Some(path_or_url),
         OutSegment::File { path, .. } => Some(path),
-        _ => None,
+        OutSegment::Text { .. }
+        | OutSegment::At { .. }
+        | OutSegment::Reply { .. }
+        | OutSegment::Face { .. }
+        | OutSegment::Json { .. }
+        | OutSegment::MarketFace { .. }
+        | OutSegment::Dice
+        | OutSegment::Rps
+        | OutSegment::Contact { .. } => None,
     }
 }
 
@@ -143,7 +329,6 @@ enum MediaKind {
     Record,
 }
 
-/// Inspects image magic bytes and dimensions without full decoding.
 pub fn inspect_image_header(bytes: &[u8]) -> Option<ImageMeta> {
     parse_png(bytes)
         .or_else(|| parse_gif(bytes))
@@ -276,15 +461,18 @@ pub async fn prepare_outbound_segments(
     segments: &[OutSegment],
     cfg: &MediaConfig,
 ) -> Result<PreparedOutbound, EngineError> {
-    let mut prepared = PreparedOutbound {
-        segments: Vec::with_capacity(segments.len()),
-        image_meta: HashMap::new(),
-        video_meta: HashMap::new(),
-        record_secs: HashMap::new(),
-        temp_files: Vec::new(),
-    };
+    prepare_within(segments, cfg, &mut StageBudget::per_request(cfg)).await
+}
+
+pub(crate) async fn prepare_within(
+    segments: &[OutSegment],
+    cfg: &MediaConfig,
+    budget: &mut StageBudget,
+) -> Result<PreparedOutbound, EngineError> {
+    budget.take_files(segments.iter().filter_map(staged_media_path).count())?;
+    let mut prepared = PreparedOutbound::default();
     for seg in segments {
-        let next = prepare_single_segment(seg, cfg, &mut prepared).await?;
+        let next = prepare_single_segment(seg, cfg, budget, &mut prepared).await?;
         prepared.segments.push(next);
     }
     Ok(prepared)
@@ -293,6 +481,7 @@ pub async fn prepare_outbound_segments(
 async fn prepare_single_segment(
     seg: &OutSegment,
     cfg: &MediaConfig,
+    budget: &mut StageBudget,
     out: &mut PreparedOutbound,
 ) -> Result<OutSegment, EngineError> {
     match seg {
@@ -301,7 +490,8 @@ async fn prepare_single_segment(
             summary,
             sub_type,
         } => {
-            let path = stage_outbound_source(path_or_url, cfg, MediaKind::Image, out).await?;
+            let path =
+                stage_outbound_source(path_or_url, cfg, MediaKind::Image, budget, out).await?;
             Ok(OutSegment::Image {
                 path_or_url: path,
                 summary: summary.clone(),
@@ -309,7 +499,8 @@ async fn prepare_single_segment(
             })
         }
         OutSegment::Video { path_or_url } => {
-            let path = stage_outbound_source(path_or_url, cfg, MediaKind::File, out).await?;
+            let path =
+                stage_outbound_source(path_or_url, cfg, MediaKind::File, budget, out).await?;
             let stage_dir = ensure_cache_root(cfg)?;
             let meta = prepare_outbound_video(Path::new(&path), &stage_dir).await;
             if let Some(thumb) = &meta.thumb_path {
@@ -318,12 +509,12 @@ async fn prepare_single_segment(
             out.video_meta.insert(path.clone(), meta);
             Ok(OutSegment::Video { path_or_url: path })
         }
-        OutSegment::Record { path_or_url } => prepare_record(path_or_url, cfg, out).await,
+        OutSegment::Record { path_or_url } => prepare_record(path_or_url, cfg, budget, out).await,
         OutSegment::File { path, name } => {
-            let staged = stage_outbound_source(path, cfg, MediaKind::File, out).await?;
+            let staged = stage_outbound_source(path, cfg, MediaKind::File, budget, out).await?;
             Ok(OutSegment::File {
                 path: staged,
-                name: name.clone().or_else(|| local_file_name(path)),
+                name: name.clone().or_else(|| source_file_name(path)),
             })
         }
         other => Ok(other.clone()),
@@ -333,9 +524,10 @@ async fn prepare_single_segment(
 async fn prepare_record(
     path_or_url: &str,
     cfg: &MediaConfig,
+    budget: &mut StageBudget,
     out: &mut PreparedOutbound,
 ) -> Result<OutSegment, EngineError> {
-    let staged = stage_outbound_source(path_or_url, cfg, MediaKind::Record, out).await?;
+    let staged = stage_outbound_source(path_or_url, cfg, MediaKind::Record, budget, out).await?;
     let stage_dir = ensure_cache_root(cfg)?;
     let final_path = prepare_outbound_audio(Path::new(&staged), &stage_dir).await?;
     let final_str = final_path.to_string_lossy().into_owned();
@@ -358,34 +550,78 @@ async fn stage_outbound_source(
     source: &str,
     cfg: &MediaConfig,
     kind: MediaKind,
+    budget: &mut StageBudget,
     out: &mut PreparedOutbound,
 ) -> Result<String, EngineError> {
     if let Some(b64) = source.strip_prefix("base64://") {
-        return stage_base64(b64, cfg, kind, out);
+        return stage_base64(b64, cfg, kind, budget, out);
     }
-    if source.starts_with("http://") || source.starts_with("https://") {
-        return stage_http(source, cfg, kind, out).await;
+    if is_http_url(source) {
+        return stage_http(source, cfg, kind, budget, out).await;
     }
-    stage_local_copy(Path::new(strip_file_uri(source)), cfg, kind, out).await
+    stage_local_copy(local_upload(source, cfg)?, cfg, kind, budget, out).await
+}
+
+fn is_http_url(source: &str) -> bool {
+    source.starts_with("http://") || source.starts_with("https://")
+}
+
+/// A file a client may name, with the directory that confines it.
+struct LocalUpload {
+    path: PathBuf,
+    root: PathBuf,
+    ext: String,
+}
+
+fn local_upload(source: &str, cfg: &MediaConfig) -> Result<LocalUpload, EngineError> {
+    if let Some(handle) = source.strip_prefix(STREAM_SCHEME) {
+        return streamed_upload(handle, cfg);
+    }
+    let root = cfg
+        .upload_dir
+        .clone()
+        .ok_or_else(|| EngineError::NotFound("outbound upload_dir is not configured".into()))?;
+    let path = local_source_path(source);
+    let ext = staged_extension(&path).to_owned();
+    Ok(LocalUpload { path, root, ext })
+}
+
+fn streamed_upload(handle: &str, cfg: &MediaConfig) -> Result<LocalUpload, EngineError> {
+    let missing = || EngineError::NotFound("streamed upload unknown or expired".into());
+    let (token, name) = handle.split_once('/').ok_or_else(missing)?;
+    let plain = token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !plain || stage_prefix(token) != Some(STREAM_DIR) {
+        return Err(missing());
+    }
+    let root = ensure_cache_root(cfg)?.join(token);
+    let path = root.join(STREAMED_FILE);
+    if !path.is_file() {
+        return Err(missing());
+    }
+    let ext = staged_extension(Path::new(name)).to_owned();
+    Ok(LocalUpload { path, root, ext })
 }
 
 // The host reads the private copy, so later swaps in upload_dir cannot redirect it.
 async fn stage_local_copy(
-    local: &Path,
+    upload: LocalUpload,
     cfg: &MediaConfig,
     kind: MediaKind,
+    budget: &mut StageBudget,
     out: &mut PreparedOutbound,
 ) -> Result<String, EngineError> {
-    let allowed_root = outbound_allowed_root(cfg)
-        .ok_or_else(|| EngineError::NotFound("outbound upload_dir is not configured".into()))?;
-    let src = open_confined_upload(local, &allowed_root, cfg.max_file_bytes)?;
-    let dest = next_stage_path(cfg, staged_extension(local))?;
+    let max_bytes = budget.next_file_cap();
+    let src = open_confined_upload(&upload.path, &upload.root, max_bytes)?;
+    let dest = next_stage_path(cfg, &upload.ext)?;
     out.temp_files.push(dest.clone());
     let copy_dest = dest.clone();
-    let max_bytes = cfg.max_file_bytes;
-    tokio::task::spawn_blocking(move || stream_copy_and_hash(src, &copy_dest, max_bytes))
+    let copy = move || stream_copy_and_hash(src, &copy_dest, max_bytes);
+    let (size, _) = tokio::task::spawn_blocking(copy)
         .await
         .map_err(|e| EngineError::Storage(e.to_string()))??;
+    budget.charge(size);
     let path_str = dest.to_string_lossy().into_owned();
     if kind == MediaKind::Image
         && let Some(meta) = sniff_file_image_header(&dest)
@@ -402,40 +638,32 @@ fn staged_extension(path: &Path) -> &str {
         .unwrap_or("bin")
 }
 
-fn local_file_name(source: &str) -> Option<String> {
-    let is_remote = source.starts_with("base64://")
-        || source.starts_with("http://")
-        || source.starts_with("https://");
-    if is_remote {
-        return None;
-    }
-    Path::new(strip_file_uri(source))
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-}
-
-fn strip_file_uri(source: &str) -> &str {
-    if let Some(rest) = source.strip_prefix("file://localhost") {
-        return rest;
-    }
-    source.strip_prefix("file://").unwrap_or(source)
+/// The local path a source names; only `file://` URIs carry percent-escapes.
+pub(crate) fn local_source_path(source: &str) -> PathBuf {
+    let Some(uri_path) = source.strip_prefix("file://") else {
+        return PathBuf::from(source);
+    };
+    let path = uri_path.strip_prefix("localhost").unwrap_or(uri_path);
+    PathBuf::from(percent_decoded(path))
 }
 
 fn stage_base64(
     encoded: &str,
     cfg: &MediaConfig,
     kind: MediaKind,
+    budget: &mut StageBudget,
     out: &mut PreparedOutbound,
 ) -> Result<String, EngineError> {
+    let max_bytes = budget.next_file_cap();
     let compact: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
     let est_bytes = (compact.len() as u64 / 4).saturating_mul(3);
-    if est_bytes > cfg.max_file_bytes.saturating_add(3) {
+    if est_bytes > max_bytes.saturating_add(3) {
         return Err(EngineError::MediaTooLarge(est_bytes));
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&compact)
         .map_err(|e| EngineError::Decode(format!("invalid base64 media: {e}")))?;
-    if bytes.len() as u64 > cfg.max_file_bytes {
+    if bytes.len() as u64 > max_bytes {
         return Err(EngineError::MediaTooLarge(bytes.len() as u64));
     }
     let meta = if kind == MediaKind::Image {
@@ -445,8 +673,9 @@ fn stage_base64(
     };
     let ext = meta.map_or("bin", |m| m.ext);
     let dest = next_stage_path(cfg, ext)?;
-    fs::write(&dest, &bytes)?;
     out.temp_files.push(dest.clone());
+    fs::write(&dest, &bytes)?;
+    budget.charge(bytes.len() as u64);
     let path_str = dest.to_string_lossy().into_owned();
     if let Some(m) = meta {
         out.image_meta.insert(path_str.clone(), m);
@@ -588,8 +817,10 @@ async fn stage_http(
     url: &str,
     cfg: &MediaConfig,
     kind: MediaKind,
+    budget: &mut StageBudget,
     out: &mut PreparedOutbound,
 ) -> Result<String, EngineError> {
+    let max_bytes = budget.next_file_cap();
     let resp = fetch_public_http(url).await?;
     if !resp.status().is_success() {
         return Err(EngineError::NotFound(format!(
@@ -598,17 +829,14 @@ async fn stage_http(
         )));
     }
     if let Some(len) = resp.content_length()
-        && len > cfg.max_file_bytes
+        && len > max_bytes
     {
         return Err(EngineError::MediaTooLarge(len));
     }
 
     let tmp = next_stage_path(cfg, "part")?;
-    let write_res = write_http_stream(resp, &tmp, cfg.max_file_bytes).await;
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
+    out.temp_files.push(tmp.clone());
+    budget.charge(write_http_stream(resp, &tmp, max_bytes).await?);
     finalize_http_stage(tmp, cfg, kind, out)
 }
 
@@ -616,7 +844,7 @@ async fn write_http_stream(
     resp: reqwest::Response,
     dest: &Path,
     max_bytes: u64,
-) -> Result<(), EngineError> {
+) -> Result<u64, EngineError> {
     let mut file = File::create(dest)?;
     let mut stream = resp.bytes_stream();
     let mut total = 0u64;
@@ -629,7 +857,7 @@ async fn write_http_stream(
         file.write_all(&data)?;
     }
     file.flush()?;
-    Ok(())
+    Ok(total)
 }
 
 fn finalize_http_stage(
@@ -647,11 +875,11 @@ fn finalize_http_stage(
         Some(m) => {
             let renamed = next_stage_path(cfg, m.ext)?;
             fs::rename(&tmp, &renamed)?;
+            out.temp_files.push(renamed.clone());
             renamed
         }
         None => tmp,
     };
-    out.temp_files.push(final_path.clone());
     let path_str = final_path.to_string_lossy().into_owned();
     if let Some(m) = meta {
         out.image_meta.insert(path_str.clone(), m);
@@ -659,81 +887,130 @@ fn finalize_http_stage(
     Ok(path_str)
 }
 
-fn sniff_file_image_header(path: &Path) -> Option<ImageMeta> {
-    let file = File::open(path).ok()?;
+pub(crate) fn sniff_file_image_header(path: &Path) -> Option<ImageMeta> {
+    let mut file = File::open(path).ok()?;
     let mut buf = Vec::with_capacity(1024);
-    file.take(HEADER_SNIFF_BYTES as u64)
+    (&mut file)
+        .take(HEADER_SNIFF_BYTES as u64)
         .read_to_end(&mut buf)
         .ok()?;
+    // Color profiles and previews can push a JPEG's size record past any fixed prefix.
+    if inspect_image_header(&buf).is_none() && buf.starts_with(b"\xFF\xD8") {
+        file.read_to_end(&mut buf).ok()?;
+    }
     inspect_image_header(&buf)
-}
-
-fn outbound_allowed_root(cfg: &MediaConfig) -> Option<PathBuf> {
-    cfg.upload_dir.clone()
 }
 
 fn next_stage_path(cfg: &MediaConfig, ext: &str) -> Result<PathBuf, EngineError> {
     let canon = ensure_cache_root(cfg)?;
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    Ok(canon.join(format!("out_{}_{seq}.{ext}", std::process::id())))
+    Ok(canon.join(format!("{}.{ext}", stage_stem("out"))))
 }
 
-/// Validates outbound file/image/record paths against the configured upload directory.
-pub fn validate_outbound_segments(
-    segments: &[OutSegment],
-    cfg: &MediaConfig,
-) -> Result<(), EngineError> {
-    for seg in segments {
-        let path_str = match seg {
-            OutSegment::Image { path_or_url, .. }
-            | OutSegment::Record { path_or_url }
-            | OutSegment::Video { path_or_url } => path_or_url,
-            OutSegment::File { path, .. } => path,
-            OutSegment::Text { .. }
-            | OutSegment::At { .. }
-            | OutSegment::Reply { .. }
-            | OutSegment::Face { .. }
-            | OutSegment::Json { .. }
-            | OutSegment::MarketFace { .. } => continue,
-        };
-        if path_str.starts_with("base64://")
-            || path_str.starts_with("http://")
-            || path_str.starts_with("https://")
-        {
+/// A staging name that stays unique when a restarted engine reuses an earlier pid.
+fn stage_stem(prefix: &str) -> String {
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{prefix}_{}_{nanos}_{seq}", std::process::id())
+}
+
+/// Removes staged entries older than [`HOST_READ_GRACE`], whose owner may have died early.
+pub(crate) fn sweep_stale_stage_dirs(cache_root: &Path) {
+    let Ok(entries) = fs::read_dir(cache_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !is_stale_stage(&entry) {
             continue;
         }
-        let allowed_root = outbound_allowed_root(cfg)
-            .ok_or_else(|| EngineError::NotFound("outbound upload_dir is not configured".into()))?;
-        let local = strip_file_uri(path_str);
-        open_confined_upload(Path::new(local), &allowed_root, cfg.max_file_bytes)?;
+        let path = entry.path();
+        let _ = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
     }
-    Ok(())
 }
 
-// The inode check rejects paths swapped between open and canonicalize.
-fn open_confined_upload(
+fn is_stale_stage(entry: &fs::DirEntry) -> bool {
+    let name = entry.file_name();
+    if stage_prefix(&name.to_string_lossy()).is_none() {
+        return false;
+    }
+    let modified = entry.metadata().and_then(|meta| meta.modified());
+    let age = modified.ok().and_then(|t| t.elapsed().ok());
+    age.is_some_and(|age| age >= HOST_READ_GRACE)
+}
+
+/// The staging prefix of a cache entry name, or `None` for the media of stored messages.
+fn stage_prefix(name: &str) -> Option<&'static str> {
+    let (prefix, _) = name.split_once('_')?;
+    STAGE_PREFIXES.into_iter().find(|known| *known == prefix)
+}
+
+/// Skips loose copies, which end with the call that made them.
+fn staged_dir_bytes(cache_root: &Path) -> u64 {
+    let mut total = 0;
+    let mut pending = vec![cache_root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if dir != cache_root {
+                total += entry.metadata().map_or(0, |meta| meta.len());
+            }
+        }
+    }
+    total
+}
+
+// Paths outside the root and missing ones answer alike, so a client cannot probe for files.
+pub(crate) fn open_confined_upload(
     path: &Path,
     allowed_root: &Path,
     max_bytes: u64,
 ) -> Result<File, EngineError> {
     let root_canon = fs::canonicalize(allowed_root)
         .map_err(|_| EngineError::NotFound("outbound upload directory unavailable".into()))?;
+    let missing = || EngineError::NotFound("outbound media file not found".into());
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(SAFE_OPEN_FLAGS)
         .open(path)
-        .map_err(|_| EngineError::NotFound("outbound media file not found".into()))?;
+        .map_err(|_| missing())?;
     let opened = file.metadata()?;
-    check_upload_metadata(&opened, max_bytes)?;
-    let canon = fs::canonicalize(path)?;
-    let resolved = fs::metadata(&canon)?;
+    let canon = fs::canonicalize(path).map_err(|_| missing())?;
+    let resolved = fs::metadata(&canon).map_err(|_| missing())?;
+    // The inode check rejects paths swapped between open and canonicalize.
     let same_file = opened.dev() == resolved.dev() && opened.ino() == resolved.ino();
-    if !canon.starts_with(&root_canon) || !same_file {
-        return Err(EngineError::NotFound(
-            "outbound media path outside upload root".into(),
-        ));
+    if !canon.starts_with(&root_canon) || !same_file || !opened_inside(&file, &root_canon) {
+        return Err(missing());
     }
+    check_upload_metadata(&opened, max_bytes)?;
     Ok(file)
+}
+
+// The kernel names where a handle really landed, even when path parts were swapped back.
+pub(crate) fn opened_inside(file: &File, root: &Path) -> bool {
+    handle_path(file)
+        .is_none_or(|link| fs::read_link(link).is_ok_and(|real| real.starts_with(root)))
+}
+
+/// A path that reaches an open file through its handle, on platforms that have one.
+#[cfg(target_os = "linux")]
+pub(crate) fn handle_path(file: &File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    Some(PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd())))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn handle_path(_file: &File) -> Option<PathBuf> {
+    None
 }
 
 fn check_upload_metadata(meta: &fs::Metadata, max_bytes: u64) -> Result<(), EngineError> {
@@ -774,20 +1051,14 @@ pub async fn fetch_media(
         return Err(EngineError::MediaTooLarge(reported_size));
     }
 
-    let (dest, actual_size, digest) = if bridge.remote_files() {
-        pull_remote_media(store, bridge, msg, element_id, &cache_root, cfg).await?
-    } else {
-        copy_local_media(
-            store,
-            bridge,
-            msg,
-            element_id,
-            cache_root,
-            cfg,
-            existing_path,
-        )
-        .await?
+    let _slot = remote_fetch_slot(bridge).await?;
+    let host_path = match existing_path {
+        Some(p) if !bridge.remote_files() && is_regular_non_symlink(Path::new(&p)) => p,
+        _ => download_via_bridge(store, bridge, msg, element_id).await?,
     };
+    let stem = message_cache_stem(msg.native_msg_id, element_id);
+    let (dest, actual_size, digest) =
+        cache_host_file(bridge, cfg, &host_path, &cache_root.join(stem)).await?;
 
     let view = MediaView {
         native_msg_id: msg.native_msg_id,
@@ -800,6 +1071,52 @@ pub async fn fetch_media(
     };
     store.media().save(&view)?;
     Ok(view)
+}
+
+/// Downloads a group file that no stored message carries.
+pub(crate) async fn fetch_listed_file(
+    bridge: &BridgeHandle,
+    cfg: &MediaConfig,
+    file_id: &str,
+    listed: &ListedGroupFile,
+) -> Result<MediaView, EngineError> {
+    if listed.size > cfg.max_file_bytes {
+        return Err(EngineError::MediaTooLarge(listed.size));
+    }
+    let cache_root = ensure_cache_root(cfg)?;
+    sweep_stale_stage_dirs(&cache_root);
+    let _slot = remote_fetch_slot(bridge).await?;
+    let call = RpcCall::ServiceCall {
+        service: "helper".into(),
+        fn_name: "downloadGroupFile".into(),
+        args: vec![json!(listed.group_id.to_string()), json!(listed.model_id)],
+    };
+    let host_path = downloaded_path(&bridge.call(call, GROUP_FILE_RPC_TIMEOUT).await?)?;
+    let stem = format!("listed_{}", hex::encode(Sha256::digest(file_id)));
+    let (dest, size, digest) =
+        cache_host_file(bridge, cfg, &host_path, &cache_root.join(stem)).await?;
+    Ok(MediaView {
+        native_msg_id: LISTED_FILE_MSG_ID,
+        element_id: file_id.to_owned(),
+        file_name: listed.file_name.clone(),
+        local_path: dest.to_string_lossy().into_owned(),
+        size,
+        sha256: Some(digest),
+        md5: None,
+    })
+}
+
+async fn remote_fetch_slot(
+    bridge: &BridgeHandle,
+) -> Result<Option<SemaphorePermit<'static>>, EngineError> {
+    if !bridge.remote_files() {
+        return Ok(None);
+    }
+    let slot = REMOTE_MEDIA_FETCHES
+        .acquire()
+        .await
+        .map_err(|_| EngineError::NotReady("media fetch limiter closed".into()))?;
+    Ok(Some(slot))
 }
 
 pub(crate) fn ensure_cache_root(cfg: &MediaConfig) -> Result<PathBuf, EngineError> {
@@ -837,11 +1154,9 @@ pub(crate) fn is_confined_regular_file(path: &Path, cache_root: &Path) -> bool {
 
 fn copy_and_hash_bounded(
     src: &Path,
-    cache_root: &Path,
-    native_msg_id: u64,
-    element_id: &str,
+    dest: &Path,
     max_bytes: u64,
-) -> Result<(PathBuf, u64, String), EngineError> {
+) -> Result<(u64, String), EngineError> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(SAFE_OPEN_FLAGS)
@@ -855,17 +1170,10 @@ fn copy_and_hash_bounded(
     if meta.len() > max_bytes {
         return Err(EngineError::MediaTooLarge(meta.len()));
     }
-
-    let (tmp_path, final_path) = cache_entry_paths(cache_root, native_msg_id, element_id);
-    let copy_res = stream_copy_and_hash(file, &tmp_path, max_bytes);
-    commit_cache_entry(copy_res, &tmp_path, &final_path)
+    stream_copy_and_hash(file, dest, max_bytes)
 }
 
-fn cache_entry_paths(
-    cache_root: &Path,
-    native_msg_id: u64,
-    element_id: &str,
-) -> (PathBuf, PathBuf) {
+fn message_cache_stem(native_msg_id: u64, element_id: &str) -> String {
     let safe_el: String = element_id
         .chars()
         .map(|c| {
@@ -876,73 +1184,48 @@ fn cache_entry_paths(
             }
         })
         .collect();
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = cache_root.join(format!(".tmp_{native_msg_id}_{safe_el}_{seq}"));
-    let final_path = cache_root.join(format!("{native_msg_id}_{safe_el}.bin"));
-    (tmp_path, final_path)
+    format!("{native_msg_id}_{safe_el}")
 }
 
-fn commit_cache_entry(
-    written: Result<(u64, String), EngineError>,
-    tmp_path: &Path,
-    final_path: &Path,
-) -> Result<(PathBuf, u64, String), EngineError> {
-    let (size, digest) = match written {
-        Ok(pair) => pair,
-        Err(err) => {
-            let _ = fs::remove_file(tmp_path);
-            return Err(err);
-        }
-    };
-    fs::rename(tmp_path, final_path)?;
-    Ok((fs::canonicalize(final_path)?, size, digest))
-}
-
-async fn copy_local_media(
-    store: &EngineStore,
+/// Copies a file the host wrote into the cache as `<entry>.bin`, never exposing a partial copy.
+async fn cache_host_file(
     bridge: &BridgeHandle,
-    msg: &MessageView,
-    element_id: &str,
-    cache_root: PathBuf,
     cfg: &MediaConfig,
-    existing_path: Option<String>,
+    host_path: &str,
+    entry: &Path,
 ) -> Result<(PathBuf, u64, String), EngineError> {
-    let source_path = match existing_path {
-        Some(p) if is_regular_non_symlink(Path::new(&p)) => p,
-        _ => download_via_bridge(store, bridge, msg, element_id).await?,
+    let tmp_path = entry.with_file_name(stage_stem(".tmp"));
+    let copied = if bridge.remote_files() {
+        pull_file(bridge, host_path, &tmp_path, cfg.max_file_bytes).await
+    } else {
+        copy_host_file(host_path, &tmp_path, cfg).await
     };
-    if is_inside_upload_dir(Path::new(&source_path), cfg) {
+    let committed = copied.and_then(|(size, digest)| {
+        let final_path = entry.with_extension("bin");
+        fs::rename(&tmp_path, &final_path)?;
+        Ok((final_path, size, digest))
+    });
+    if committed.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    committed
+}
+
+async fn copy_host_file(
+    host_path: &str,
+    dest: &Path,
+    cfg: &MediaConfig,
+) -> Result<(u64, String), EngineError> {
+    let src = PathBuf::from(host_path);
+    if is_inside_upload_dir(&src, cfg) {
         return Err(EngineError::NotFound(
             "media source lies in the writable upload_dir".into(),
         ));
     }
-    let src = PathBuf::from(source_path);
-    let max_bytes = cfg.max_file_bytes;
-    let msg_id = msg.native_msg_id;
-    let el_owned = element_id.to_string();
-    tokio::task::spawn_blocking(move || {
-        copy_and_hash_bounded(&src, &cache_root, msg_id, &el_owned, max_bytes)
-    })
-    .await
-    .map_err(|e| EngineError::Storage(e.to_string()))?
-}
-
-async fn pull_remote_media(
-    store: &EngineStore,
-    bridge: &BridgeHandle,
-    msg: &MessageView,
-    element_id: &str,
-    cache_root: &Path,
-    cfg: &MediaConfig,
-) -> Result<(PathBuf, u64, String), EngineError> {
-    let _slot = REMOTE_MEDIA_FETCHES
-        .acquire()
+    let (dest, max_bytes) = (dest.to_path_buf(), cfg.max_file_bytes);
+    tokio::task::spawn_blocking(move || copy_and_hash_bounded(&src, &dest, max_bytes))
         .await
-        .map_err(|_| EngineError::NotReady("media fetch limiter closed".into()))?;
-    let remote = download_via_bridge(store, bridge, msg, element_id).await?;
-    let (tmp_path, final_path) = cache_entry_paths(cache_root, msg.native_msg_id, element_id);
-    let pulled = pull_file(bridge, &remote, &tmp_path, cfg.max_file_bytes).await;
-    commit_cache_entry(pulled, &tmp_path, &final_path)
+        .map_err(|e| EngineError::Storage(e.to_string()))?
 }
 
 async fn pull_file(
@@ -1024,15 +1307,19 @@ pub async fn relay_outbound_files(
     Ok(())
 }
 
-/// Returns the path the host can open for a staged file, copying it over when the bridge keeps its own filesystem.
+/// The path the host can open, after a copy when the bridge keeps its own filesystem.
 pub async fn relay_staged_file(
     bridge: &BridgeHandle,
     staged: &StagedFile,
 ) -> Result<String, EngineError> {
+    relay_file(bridge, Path::new(&staged.path)).await
+}
+
+pub(crate) async fn relay_file(bridge: &BridgeHandle, path: &Path) -> Result<String, EngineError> {
     if !bridge.remote_files() {
-        return Ok(staged.path.clone());
+        return Ok(path.to_string_lossy().into_owned());
     }
-    push_file(bridge, Path::new(&staged.path)).await
+    push_file(bridge, path).await
 }
 
 // The bridge-side copy gets a generated name, so an unnamed file keeps its local one.
@@ -1085,7 +1372,7 @@ async fn push_file(bridge: &BridgeHandle, local: &Path) -> Result<String, Engine
     }
 }
 
-fn stream_copy_and_hash(
+pub(crate) fn stream_copy_and_hash(
     src_file: File,
     tmp_path: &Path,
     max_bytes: u64,
@@ -1164,24 +1451,18 @@ async fn download_via_bridge(
     msg: &MessageView,
     element_id: &str,
 ) -> Result<String, EngineError> {
-    let peer_uid = match msg.conversation {
-        ConversationId::Group { group_id } => group_id.to_string(),
-        ConversationId::Private { uin } => resolve_uin_to_uid(store, bridge, uin)
-            .await
-            .ok_or_else(|| EngineError::NotReady("private peer uid unresolved".into()))?,
-    };
+    let peer = message_peer(store, bridge, msg)
+        .await
+        .ok_or_else(|| EngineError::NotReady("message peer unresolved".into()))?;
+    let peer = peer_json(&peer);
     let params = json!({
         "fileModelId": "0",
         "downSourceType": 0,
         "downloadSourceType": 0,
         "triggerType": 1,
         "msgId": msg.native_msg_id.to_string(),
-        "chatType": match msg.conversation.chat_type() {
-            ChatType::C2c => 1,
-            ChatType::Group => 2,
-            ChatType::Temp => 100,
-        },
-        "peerUid": peer_uid,
+        "chatType": peer["chatType"],
+        "peerUid": peer["peerUid"],
         "elementId": element_id,
         "thumbSize": 0,
         "downloadType": 1,
@@ -1190,6 +1471,10 @@ async fn download_via_bridge(
     let reply = bridge
         .call(RpcCall::DownloadRichMedia { params }, MEDIA_RPC_TIMEOUT)
         .await?;
+    downloaded_path(&reply)
+}
+
+fn downloaded_path(reply: &Value) -> Result<String, EngineError> {
     let path = reply
         .get("filePath")
         .and_then(|v| v.as_str())
@@ -1204,6 +1489,7 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     use bridge::{BridgeEvent, BridgeFrame, BridgeServer, RpcReply};
+    use control::ConversationId;
     use futures_util::future::join_all;
     use tokio::io::AsyncBufReadExt;
     use tokio::net::UnixStream;
@@ -1271,7 +1557,8 @@ pub(crate) mod tests {
             path: "/etc/hosts".into(),
             name: None,
         }];
-        assert!(validate_outbound_segments(&outside, &cfg).is_err());
+        let refused = prepare_outbound_segments(&outside, &cfg).await;
+        assert!(matches!(refused, Err(EngineError::NotFound(_))));
 
         let err = fetch_media(&store, &handle, &cfg, &file_message(None, 2048), "e1")
             .await
@@ -1338,6 +1625,187 @@ pub(crate) mod tests {
             ensure_cache_root(&cfg),
             Err(EngineError::NotReady(_))
         ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    pub(crate) fn age_entry(path: &Path, by: Duration) {
+        let past = std::time::SystemTime::now() - by;
+        File::open(path)
+            .expect("open")
+            .set_modified(past)
+            .expect("age");
+    }
+
+    #[test]
+    fn stale_staged_entries_are_swept_when_the_next_dir_is_made() {
+        let (base, cfg) = split_dirs("sweep");
+        let cache = base.join("cache");
+        for name in ["dir_old", "dir_fresh", "keep_old"] {
+            fs::create_dir(cache.join(name)).expect("mkdir");
+        }
+        for name in ["out_old.png", "out_fresh.png", "77_old.bin"] {
+            fs::write(cache.join(name), b"x").expect("write");
+        }
+        for name in ["dir_old", "keep_old", "out_old.png", "77_old.bin"] {
+            age_entry(&cache.join(name), HOST_READ_GRACE * 2);
+        }
+        let made = StageDir::for_transfer(&cfg).expect("stage dir");
+        assert!(made.path().is_dir());
+        let expected = [
+            ("dir_old", false),
+            ("dir_fresh", true),
+            ("keep_old", true),
+            ("out_old.png", false),
+            ("out_fresh.png", true),
+            ("77_old.bin", true),
+        ];
+        for (name, kept) in expected {
+            assert_eq!(cache.join(name).exists(), kept, "{name}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lingering_copies_bound_what_may_still_be_staged() {
+        let (base, cfg) = split_dirs("held");
+        let first = StageDir::for_transfer(&cfg).expect("first");
+        let kept = File::create(first.path().join("kept.bin")).expect("create");
+        kept.set_len(50 * 1024).expect("grow");
+        assert!(matches!(
+            StageDir::for_transfer(&cfg),
+            Err(EngineError::NotReady(_))
+        ));
+        drop(first);
+        assert!(StageDir::for_transfer(&cfg).is_ok());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn file_segment(path: impl Into<String>) -> OutSegment {
+        OutSegment::File {
+            path: path.into(),
+            name: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn one_request_shares_a_size_and_count_budget() {
+        let (base, cfg) = split_dirs("budget");
+        let source = base.join("upload").join("part.bin");
+        fs::write(&source, [7u8; 1000]).expect("write");
+        let source = source.to_string_lossy().into_owned();
+        let ten = vec![file_segment(source.as_str()); 10];
+
+        let mut budget = StageBudget::per_request(&cfg);
+        let staged = prepare_within(&ten, &cfg, &mut budget)
+            .await
+            .expect("10000 of 10240 bytes");
+        let over = prepare_within(&ten[..1], &cfg, &mut budget).await;
+        assert!(matches!(over, Err(EngineError::MediaTooLarge(1000))));
+        drop(staged);
+
+        let crowd = vec![file_segment(source); 1001];
+        let refused = prepare_outbound_segments(&crowd, &cfg).await;
+        assert!(matches!(refused, Err(EngineError::TooManyFiles(1000))));
+        let cached = fs::read_dir(base.join("cache")).expect("cache").count();
+        assert_eq!(cached, 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn paths_outside_the_root_answer_like_missing_ones() {
+        let (base, cfg) = split_dirs("probe");
+        let hidden = base.join("hidden.bin");
+        fs::write(&hidden, [0u8; 2000]).expect("write");
+        let mut answers = Vec::new();
+        for path in [hidden.clone(), base.clone(), base.join("absent.bin")] {
+            let seg = file_segment(path.to_string_lossy());
+            let refused = prepare_outbound_segments(&[seg], &cfg).await;
+            answers.push(refused.err().map(|e| e.to_string()));
+        }
+        assert!(answers[0].is_some());
+        assert_eq!(answers[0], answers[2]);
+        assert_eq!(answers[1], answers[2]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn only_file_uris_are_percent_decoded() {
+        let (base, cfg) = split_dirs("escape");
+        let upload = base.join("upload");
+        fs::write(upload.join("a b.txt"), b"spaced").expect("write");
+        fs::write(upload.join("a%20b.txt"), b"literal").expect("write");
+        let segments = [
+            file_segment(format!("file://{}/a%20b.txt", upload.display())),
+            file_segment(format!("{}/a%20b.txt", upload.display())),
+        ];
+        let prepared = prepare_outbound_segments(&segments, &cfg)
+            .await
+            .expect("prepare");
+        let staged: Vec<_> = prepared
+            .segments
+            .iter()
+            .map(|segment| match segment {
+                OutSegment::File { path, name } => (name.as_deref(), fs::read(path).expect("read")),
+                other => panic!("expected file: {other:?}"),
+            })
+            .collect();
+        let expected = [
+            (Some("a b.txt"), b"spaced".to_vec()),
+            (Some("a%20b.txt"), b"literal".to_vec()),
+        ];
+        assert_eq!(staged, expected);
+        drop(prepared);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn source_names_become_one_plain_component() {
+        let cases = [
+            ("/up/report.pdf", Some("report.pdf")),
+            ("file:///up/a%20b.txt", Some("a b.txt")),
+            ("https://h/x/%E6%8A%A5%E5%91%8A.pdf?t=1#f", Some("报告.pdf")),
+            ("https://h/x/..%2F..%2Fpasswd", Some("passwd")),
+            ("https://h/x/100%.txt", Some("100%.txt")),
+            ("https://h/x/%2E%2E", None),
+            ("https://h/x/..", None),
+            ("https://h/", None),
+            ("stream://stream_1/a%20b.zip", Some("a%20b.zip")),
+            ("base64://AAAA", None),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(source_file_name(source).as_deref(), expected, "{source}");
+        }
+        let long = source_file_name(&format!("/up/{}.pdf", "报".repeat(100))).expect("name");
+        assert_eq!(long, format!("{}.pdf", "报".repeat(83)));
+    }
+
+    #[test]
+    fn jpeg_sizes_behind_large_profiles_are_found() {
+        let mut jpeg: Vec<u8> = vec![0xFF, 0xD8];
+        for _ in 0..2 {
+            jpeg.extend_from_slice(&[0xFF, 0xE2, 0xC3, 0x50]);
+            jpeg.resize(jpeg.len() + 0xC350 - 2, 0);
+        }
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0, 11, 8, 1, 0x2C, 1, 0x90, 1, 1, 0x11, 0]);
+        let path = temp_path("profile", "jpg");
+        fs::write(&path, &jpeg).expect("write");
+        let meta = sniff_file_image_header(&path).expect("size");
+        assert_eq!((meta.width, meta.height), (400, 300));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn handles_landing_outside_the_upload_root_are_caught() {
+        let (base, cfg) = split_dirs("landing");
+        let upload = fs::canonicalize(cfg.upload_dir.clone().expect("upload")).expect("canon");
+        fs::write(upload.join("in.txt"), b"in").expect("write");
+        fs::write(base.join("secret.txt"), b"secret").expect("write");
+        std::os::unix::fs::symlink(&base, upload.join("alias")).expect("ln");
+        let inside = File::open(upload.join("in.txt")).expect("open");
+        let through_link = File::open(upload.join("alias/secret.txt")).expect("open");
+        assert!(opened_inside(&inside, &upload));
+        assert!(!opened_inside(&through_link, &upload));
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1468,15 +1936,15 @@ pub(crate) mod tests {
             cache_dir: Some(stage.clone()),
             upload_dir: None,
         };
-        let local_err = validate_outbound_segments(
+        let local = prepare_outbound_segments(
             &[OutSegment::File {
                 path: cached.to_string_lossy().into_owned(),
                 name: None,
             }],
             &cfg,
         )
-        .expect_err("must reject local path without upload_dir");
-        assert!(matches!(local_err, EngineError::NotFound(_)));
+        .await;
+        assert!(matches!(local, Err(EngineError::NotFound(_))));
 
         for url in [
             "http://127.0.0.1:1/x",
@@ -1507,6 +1975,11 @@ pub(crate) mod tests {
     );
 
     async fn connect_fake_host(label: &str) -> (BridgeHandle, JoinHandle<()>, HostSocket) {
+        let (handle, server_task, socket) = connect_local_host(label).await;
+        (handle.with_remote_files(), server_task, socket)
+    }
+
+    async fn connect_local_host(label: &str) -> (BridgeHandle, JoinHandle<()>, HostSocket) {
         let sock = temp_path(label, "sock");
         let (server, handle, mut events) = BridgeServer::bind(&sock).expect("bind");
         let server_task = tokio::spawn(async move {
@@ -1520,7 +1993,7 @@ pub(crate) mod tests {
             .await
             .expect("hello");
         let _ = events.recv().await;
-        (handle.with_remote_files(), server_task, (r, w))
+        (handle, server_task, (r, w))
     }
 
     pub(crate) async fn remote_bridge(
@@ -1542,6 +2015,17 @@ pub(crate) mod tests {
         answer: HostScript,
     ) -> (BridgeHandle, CallLog, Vec<JoinHandle<()>>) {
         let (handle, server_task, (r, w)) = connect_fake_host(label).await;
+        let log = CallLog::default();
+        let host_task = tokio::spawn(serve_scripted(r, w, Arc::clone(&log), answer));
+        (handle, log, vec![server_task, host_task])
+    }
+
+    /// Like [`scripted_bridge`], for a host that opens the engine's own staged paths.
+    pub(crate) async fn local_scripted_bridge(
+        label: &str,
+        answer: HostScript,
+    ) -> (BridgeHandle, CallLog, Vec<JoinHandle<()>>) {
+        let (handle, server_task, (r, w)) = connect_local_host(label).await;
         let log = CallLog::default();
         let host_task = tokio::spawn(serve_scripted(r, w, Arc::clone(&log), answer));
         (handle, log, vec![server_task, host_task])
@@ -1865,6 +2349,81 @@ pub(crate) mod tests {
         assert_eq!(cache, 0);
         tasks.iter().for_each(JoinHandle::abort);
         let _ = fs::remove_file(&db);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn device_file(call: &RpcCall) -> Value {
+        match call {
+            RpcCall::UinToUid { .. } => json!({ "20002": "u_b" }),
+            RpcCall::ReadFile { .. } => json!({ "data": "SGVsbG8=", "size": 5 }),
+            _ => json!({ "filePath": "/device/got.bin" }),
+        }
+    }
+
+    #[tokio::test]
+    async fn temp_chat_media_is_requested_from_its_temp_session() {
+        let db = temp_path("temp", "redb");
+        let (base, cfg) = split_dirs("temp");
+        let store = EngineStore::open(&db).expect("open store");
+        let (bridge, log, tasks) = rpc_bridge("temp_host", device_file).await;
+        let msg = MessageView {
+            conversation: ConversationId::Private { uin: 20002 },
+            temp_group_id: Some(700),
+            ..file_message(None, 5)
+        };
+
+        fetch_media(&store, &bridge, &cfg, &msg, "e1")
+            .await
+            .expect("fetch");
+
+        let calls = log.lock().expect("log").clone();
+        let params = calls.iter().find_map(|call| match call {
+            RpcCall::DownloadRichMedia { params } => Some(params),
+            _ => None,
+        });
+        let params = params.expect("download");
+        assert_eq!(params["chatType"], 100);
+        assert_eq!(params["peerUid"], "u_b");
+        tasks.iter().for_each(JoinHandle::abort);
+        let _ = fs::remove_file(&db);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn listed_group_files_download_by_model_id() {
+        let (base, cfg) = split_dirs("listed");
+        let (bridge, log, tasks) = rpc_bridge("listed_host", device_file).await;
+        let stale = base.join("cache").join("listed_old.txt");
+        fs::write(&stale, b"x").expect("write");
+        age_entry(&stale, HOST_READ_GRACE * 2);
+        let listed = ListedGroupFile {
+            group_id: 700,
+            model_id: "42".into(),
+            file_name: "plan.txt".into(),
+            size: 5,
+        };
+
+        let view = fetch_listed_file(&bridge, &cfg, "/f-1", &listed)
+            .await
+            .expect("fetch");
+
+        assert!(!stale.exists());
+        assert_eq!(fs::read(&view.local_path).expect("read"), b"Hello");
+        assert_eq!(view.file_name, "plan.txt");
+        assert_eq!(view.element_id, "/f-1");
+        let calls = log.lock().expect("log").clone();
+        let RpcCall::ServiceCall { fn_name, args, .. } = &calls[0] else {
+            panic!("expected a helper call");
+        };
+        assert_eq!(fn_name, "downloadGroupFile");
+        assert_eq!(args, &[json!("700"), json!("42")]);
+        let oversized = ListedGroupFile {
+            size: 5000,
+            ..listed
+        };
+        let refused = fetch_listed_file(&bridge, &cfg, "/f-1", &oversized).await;
+        assert!(matches!(refused, Err(EngineError::MediaTooLarge(5000))));
+        tasks.iter().for_each(JoinHandle::abort);
         let _ = fs::remove_dir_all(&base);
     }
 

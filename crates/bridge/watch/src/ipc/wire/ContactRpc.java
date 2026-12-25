@@ -21,6 +21,7 @@ final class ContactRpc {
     private static final long GROUP_LIST_WAIT_MS = 5000;
     private static final int NOTIFY_AGREE = 1;
     private static final int NOTIFY_REFUSE = 2;
+    private static final int RENAME_NEEDS_MEMBER_MODE = 1287;
 
     private final Bridge bridge;
     private final Services services;
@@ -68,7 +69,23 @@ final class ContactRpc {
         if (!missing.isEmpty()) {
             merge(out, thirdArg(services.callArgs("group", "getUidByUins", missing)));
         }
+        for (Long uin : missing) {
+            if (!out.containsKey(uin.toString())) {
+                String uid = Trees.string(Trees.object(profileDetail(uin.toString())), "uid");
+                merge(out, Collections.singletonMap(uin.toString(), uid));
+            }
+        }
         return out;
+    }
+
+    /** Returns the host's detail record, or null when it has none. */
+    Object profileDetail(String uin) {
+        try {
+            Object[] args = services.callArgs("profile", "getUserDetailInfoByUin", uin);
+            return HostCall.code(args) == 0 ? Marshal.toTree(thirdArg(args)) : null;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     Object selfInfo() {
@@ -130,15 +147,25 @@ final class ContactRpc {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("categoryId", category.get("categoryId"));
         out.put("categoryName", Trees.string(category, "categroyName"));
-        out.put("categoryMbCount", buddies.size());
+        out.put("categoryMbCount", Trees.number(category, "categroyMbCount", buddies.size()));
+        copyPresent(category, out, "categorySortId", "onlineCount");
         out.put("buddyList", buddies);
         return out;
     }
 
-    Object groups() throws Exception {
+    private static void copyPresent(Map<String, Object> from, Map<String, Object> to, String... keys) {
+        for (String key : keys) {
+            Object value = from.get(key);
+            if (value != null) {
+                to.put(key, value);
+            }
+        }
+    }
+
+    Object groups(boolean force) throws Exception {
         CompletableFuture<Object> next = bridge.groups.next();
         try {
-            services.start("group", "getGroupList", false);
+            services.start("group", "getGroupList", force);
             Object list = next.get(GROUP_LIST_WAIT_MS, TimeUnit.MILLISECONDS);
             return Marshal.toTree(list);
         } catch (TimeoutException e) {
@@ -168,7 +195,7 @@ final class ContactRpc {
             case "set_card":
                 return services.callTree("group", "modifyMemberCardName", group, p.get("uid"), Trees.string(p, "card"));
             case "set_name":
-                return services.callTree("group", "modifyGroupName", group, Trees.string(p, "group_name"), false);
+                return renameGroup(group, Trees.string(p, "group_name"));
             case "approve_group_add":
                 return services.callTree("group", "operateSysNotify", Trees.flag(p, "doubt"), groupNotifyOperation(p));
             case "approve_friend_add":
@@ -180,6 +207,14 @@ final class ContactRpc {
             default:
                 throw new HostException("unsupported group_admin action: " + action);
         }
+    }
+
+    private Object renameGroup(Object group, String name) throws Exception {
+        Object reply = services.callTree("group", "modifyGroupName", group, name, false);
+        if (Trees.number(Trees.object(reply), "result", 0) != RENAME_NEEDS_MEMBER_MODE) {
+            return reply;
+        }
+        return services.callTree("group", "modifyGroupName", group, name, true);
     }
 
     private static Map<String, Object> groupNotifyOperation(Map<String, Object> p) throws HostException {
@@ -224,6 +259,7 @@ final class ContactRpc {
         out.put("uid", Trees.string(info, "uid"));
         out.put("nick", firstNonEmpty(Trees.string(core, "nick"), Trees.string(info, "nick")));
         out.put("remark", firstNonEmpty(Trees.string(core, "remark"), Trees.string(info, "remark")));
+        copyPresent(Trees.object(info, "baseInfo"), out, "sex", "age", "qid");
         return out;
     }
 
@@ -231,10 +267,11 @@ final class ContactRpc {
         return a.isEmpty() ? b : a;
     }
 
+    // The host masks some uids with asterisks.
     private static void merge(Map<String, Object> out, Object hostMap) {
         for (Map.Entry<String, Object> e : Trees.object(Marshal.toTree(hostMap)).entrySet()) {
             String value = e.getValue() == null ? "" : String.valueOf(e.getValue());
-            if (!value.isEmpty() && !"0".equals(value)) {
+            if (!value.isEmpty() && !"0".equals(value) && !value.contains("*")) {
                 out.put(e.getKey(), value);
             }
         }

@@ -3,10 +3,13 @@ use thiserror::Error;
 
 use crate::actions::{AccountAction, FileAction, GroupExtAction, MessageAction};
 use crate::events::{NoticeEvent, RequestEvent};
+use crate::extra_actions::{
+    AlbumAction, ChatToolAction, GroupSettingAction, SocialAction, StreamAction, TransferAction,
+};
 use crate::types::{
     AlertView, ConversationId, EngineStatusView, ForwardNode, ForwardNodeView, FriendInfo,
     GroupInfo, GroupMemberInfo, LoginAccount, LoginStateView, MediaView, MessageOrder, MessageView,
-    OutSegment, OutboxConfig, OutboxView,
+    OutSegment, OutboxConfig, OutboxView, RecentContactView,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +118,8 @@ pub enum ControlCommand {
     SendForwardMessage {
         conversation: ConversationId,
         nodes: Vec<ForwardNode>,
+        #[serde(default)]
+        temp_group_id: Option<u64>,
     },
     RecallMessage {
         onebot_id: i32,
@@ -134,9 +139,14 @@ pub enum ControlCommand {
         name: String,
         #[serde(default)]
         folder: Option<String>,
+        #[serde(default)]
+        temp_group_id: Option<u64>,
     },
     GetFriends,
-    GetGroups,
+    GetGroups {
+        #[serde(default)]
+        no_cache: bool,
+    },
     GetGroupMembers {
         group_id: u64,
         #[serde(default)]
@@ -147,6 +157,12 @@ pub enum ControlCommand {
     Account(AccountAction),
     GroupExt(GroupExtAction),
     File(FileAction),
+    Social(SocialAction),
+    ChatTool(ChatToolAction),
+    GroupSetting(GroupSettingAction),
+    Album(AlbumAction),
+    Transfer(TransferAction),
+    Stream(StreamAction),
     GetOutbox {
         limit: usize,
     },
@@ -170,7 +186,7 @@ pub enum ControlCommand {
 pub enum ControlData {
     Ack,
     Status(EngineStatusView),
-    LoginState(LoginStateView),
+    LoginState(Box<LoginStateView>),
     LoginList {
         accounts: Vec<LoginAccount>,
     },
@@ -187,7 +203,7 @@ pub enum ControlData {
         job_id: u64,
         onebot_id: Option<i32>,
     },
-    Media(MediaView),
+    Media(Box<MediaView>),
     Friends {
         friends: Vec<FriendInfo>,
     },
@@ -202,6 +218,9 @@ pub enum ControlData {
     },
     Alerts {
         alerts: Vec<AlertView>,
+    },
+    RecentContacts {
+        contacts: Vec<RecentContactView>,
     },
     Json {
         value: serde_json::Value,

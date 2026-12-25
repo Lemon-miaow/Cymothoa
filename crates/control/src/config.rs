@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::events::MessageFormat;
-use crate::source::{local_network_sources, validate_sources};
+use crate::source::{allows_any_source, local_network_sources, validate_sources};
 use crate::types::OutboxConfig;
 
 /// Returns true when the bind address targets a loopback interface.
@@ -55,11 +55,35 @@ impl CymothoaConfig {
         }
         validate_sources("webui.allowed_ips", &self.webui.allowed_ips)?;
         validate_sources("onebot.allowed_ips", &self.onebot.allowed_ips)?;
+        validate_trusted_proxies(&self.webui.trusted_proxies)?;
         self.media.validate_dirs(&self.data_dir)?;
         if self.host.kind == HostKind::Watch {
             self.watch.validate()?;
         }
+        validate_legacy_bind("onebot.http_bind", self.onebot.http_bind.as_deref())?;
+        validate_legacy_bind("onebot.ws_bind", self.onebot.ws_bind.as_deref())?;
         OneBotConfig::validate_adapters(&self.onebot.effective_adapters())
+    }
+}
+
+// With every hop trusted, no hop counts as the client and source limits only see the proxy.
+fn validate_trusted_proxies(proxies: &[String]) -> Result<(), String> {
+    validate_sources("webui.trusted_proxies", proxies)?;
+    if allows_any_source(proxies) {
+        return Err("webui.trusted_proxies must name specific proxies".into());
+    }
+    Ok(())
+}
+
+fn validate_legacy_bind(field: &str, bind: Option<&str>) -> Result<(), String> {
+    let Some(bind) = bind.map(str::trim).filter(|b| !b.is_empty()) else {
+        return Ok(());
+    };
+    match split_host_port(bind) {
+        Some(_) => Ok(()),
+        None => Err(format!(
+            "{field} '{bind}' must be host:port, or empty to disable the listener"
+        )),
     }
 }
 
@@ -242,13 +266,27 @@ impl MediaConfig {
             .unwrap_or_else(|| data_dir.join("media"))
     }
 
-    /// Rejects a cache directory placed inside the caller-writable upload directory.
+    /// Callers can send files from `upload_dir` and purge `cache_dir`; neither may cover `data_dir`.
     pub fn validate_dirs(&self, data_dir: &Path) -> Result<(), String> {
+        let cache = self.resolved_cache_dir(data_dir);
+        if is_within(data_dir, &cache) {
+            return Err(format!(
+                "media cache_dir '{}' must not contain data_dir '{}'",
+                cache.display(),
+                data_dir.display()
+            ));
+        }
         let Some(upload) = self.upload_dir.as_deref() else {
             return Ok(());
         };
-        let cache = self.resolved_cache_dir(data_dir);
-        if cache.starts_with(upload) {
+        if is_within(data_dir, upload) {
+            return Err(format!(
+                "media upload_dir '{}' must not contain data_dir '{}'",
+                upload.display(),
+                data_dir.display()
+            ));
+        }
+        if is_within(&cache, upload) {
             return Err(format!(
                 "media cache_dir '{}' must lie outside upload_dir '{}'",
                 cache.display(),
@@ -257,6 +295,23 @@ impl MediaConfig {
         }
         Ok(())
     }
+}
+
+/// Checks the path as written and with symlinks resolved, since either form may hide an overlap.
+fn is_within(path: &Path, root: &Path) -> bool {
+    path.starts_with(root) || resolve_existing(path).starts_with(resolve_existing(root))
+}
+
+/// Resolves symlinks in the part of `path` that already exists.
+fn resolve_existing(path: &Path) -> PathBuf {
+    for base in path.ancestors() {
+        if let Ok(real) = base.canonicalize()
+            && let Ok(rest) = path.strip_prefix(base)
+        {
+            return real.join(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -479,8 +534,9 @@ pub struct OneBotConfig {
     pub heartbeat_interval_ms: u64,
     #[serde(default)]
     pub message_format: MessageFormat,
+    /// An empty list means no adapters; only an absent key falls back to the legacy fields.
     #[serde(default)]
-    pub adapters: Vec<AdapterConfig>,
+    pub adapters: Option<Vec<AdapterConfig>>,
     pub allowed_ips: Vec<String>,
 }
 
@@ -495,7 +551,7 @@ impl Default for OneBotConfig {
             ws_reverse_urls: Vec::new(),
             heartbeat_interval_ms: 15_000,
             message_format: MessageFormat::Array,
-            adapters: Vec::new(),
+            adapters: None,
             allowed_ips: local_network_sources(),
         }
     }
@@ -504,8 +560,8 @@ impl Default for OneBotConfig {
 impl OneBotConfig {
     /// Returns explicit `[[onebot.adapters]]` entries or synthesizes them from legacy fields.
     pub fn effective_adapters(&self) -> Vec<AdapterConfig> {
-        if !self.adapters.is_empty() {
-            return self.adapters.clone();
+        if let Some(adapters) = &self.adapters {
+            return adapters.clone();
         }
         let mut out = Vec::new();
         if let Some((host, port)) = self.http_bind.as_deref().and_then(split_host_port) {
@@ -618,7 +674,7 @@ mod tests {
             post_urls: vec!["http://127.0.0.1:9000/ev".into()],
             heartbeat_interval_ms: 10_000,
             message_format: MessageFormat::String,
-            adapters: Vec::new(),
+            adapters: None,
             allowed_ips: Vec::new(),
         };
         let list = cfg.effective_adapters();
@@ -644,7 +700,7 @@ mod tests {
             ..AdapterConfig::default()
         };
         let cfg = OneBotConfig {
-            adapters: vec![a1.clone()],
+            adapters: Some(vec![a1.clone()]),
             ..OneBotConfig::default()
         };
         assert_eq!(cfg.effective_adapters(), vec![a1.clone()]);
@@ -658,6 +714,18 @@ mod tests {
             ..AdapterConfig::default()
         };
         assert!(bad_url.validate().is_err());
+    }
+
+    #[test]
+    fn an_empty_adapter_list_survives_a_save_and_keeps_legacy_listeners_closed() {
+        let mut cfg: CymothoaConfig =
+            toml::from_str("[onebot]\nhttp_bind = \"127.0.0.1:5700\"\n").expect("parse");
+        assert!(!cfg.onebot.effective_adapters().is_empty());
+
+        cfg.onebot.adapters = Some(Vec::new());
+        let saved = toml::to_string_pretty(&cfg).expect("serialize");
+        let reloaded: CymothoaConfig = toml::from_str(&saved).expect("reparse");
+        assert!(reloaded.onebot.effective_adapters().is_empty());
     }
 
     #[test]
@@ -756,5 +824,64 @@ mod tests {
         cfg.media.cache_dir = None;
         cfg.media.upload_dir = Some(PathBuf::from("/srv/cym"));
         assert!(cfg.validate_security().is_err());
+    }
+
+    #[test]
+    fn rejects_upload_and_cache_dirs_that_cover_the_data_dir() {
+        let data = Path::new("/srv/cym");
+        let check = |cache: Option<&str>, upload: Option<&str>| {
+            let media = MediaConfig {
+                cache_dir: cache.map(PathBuf::from),
+                upload_dir: upload.map(PathBuf::from),
+                ..MediaConfig::default()
+            };
+            media.validate_dirs(data)
+        };
+        assert!(check(Some("/var/cache/cym"), Some("/srv/cym/upload")).is_ok());
+        assert!(check(Some("/var/cache/cym"), Some("/srv/cym")).is_err());
+        assert!(check(Some("/var/cache/cym"), Some("/srv")).is_err());
+        assert!(check(Some("/srv/cym"), None).is_err());
+        assert!(check(Some("/srv"), None).is_err());
+    }
+
+    #[test]
+    fn sees_through_a_symlink_that_aliases_the_data_dir() {
+        let base = std::env::temp_dir().join(format!("cym_dirs_{}", std::process::id()));
+        let data = base.join("state");
+        let alias = base.join("alias");
+        std::fs::create_dir_all(&data).expect("create data dir");
+        std::os::unix::fs::symlink(&data, &alias).expect("create alias");
+
+        let media = MediaConfig {
+            cache_dir: Some(base.join("cache")),
+            upload_dir: Some(alias),
+            ..MediaConfig::default()
+        };
+        let checked = media.validate_dirs(&data);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(checked.is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_legacy_binds_and_unusable_trusted_proxies() {
+        let with_bind = |bind: &str| {
+            let mut cfg = CymothoaConfig::default();
+            cfg.onebot.http_bind = Some(bind.into());
+            cfg.validate_security()
+        };
+        assert!(with_bind("").is_ok());
+        for bad in ["0.0.0.0", "127.0.0.1:57000000"] {
+            assert!(with_bind(bad).is_err(), "{bad}");
+        }
+
+        let with_proxy = |entry: &str| {
+            let mut cfg = CymothoaConfig::default();
+            cfg.webui.trusted_proxies = vec![entry.into()];
+            cfg.validate_security()
+        };
+        assert!(with_proxy("172.18.0.0/16").is_ok());
+        for bad in ["caddy", "*", "0.0.0.0/0"] {
+            assert!(with_proxy(bad).is_err(), "{bad}");
+        }
     }
 }

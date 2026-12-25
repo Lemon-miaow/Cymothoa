@@ -19,7 +19,7 @@ use crate::version_lock::clear_ready_version;
 use crate::watch_host::run_watch_supervisor;
 
 const RESTART_BACKOFF: Duration = Duration::from_secs(2);
-const SOCKET_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const SOCKET_WAIT_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAUNCH_ADOPT_WINDOW: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -74,8 +74,9 @@ async fn run_desktop_supervisor(
     apply_host_version_lock(&rt.config, &rt.logs);
     report_host_version(&rt.config, &rt.logs);
 
-    let mut engine_child = spawn_engine(&rt, &slot.0)?;
-    wait_for_socket(&slot.0.ipc_sock, &mut engine_child).await?;
+    let Some(mut engine_child) = start_engine(&rt, &slot.0, &mut shutdown).await? else {
+        return Ok(());
+    };
     let mut host = HostProcess::Child(spawn_host(&rt.config, &slot.0, &rt.logs)?);
     rt.logs.push("supervisor started engine and host processes");
 
@@ -91,14 +92,34 @@ async fn run_desktop_supervisor(
             }
             reason = wait_host_exit(&mut host) => {
                 rt.logs.push(format!("host exited ({reason}); checking self-relaunch"));
-                host = recover_or_relaunch_host(&rt.config, &slot.0, &rt.logs).await?;
+                let relaunch = recover_or_relaunch_host(&rt.config, &slot.0, &rt.logs);
+                match unless_shutdown(&mut shutdown, relaunch).await {
+                    Some(next) => host = next?,
+                    None => break,
+                }
             }
         }
     }
 
-    terminate_host(&mut host).await;
-    terminate_child_gracefully(&mut engine_child).await;
+    tokio::join!(
+        terminate_host(&mut host),
+        terminate_child_gracefully(&mut engine_child)
+    );
     Ok(())
+}
+
+pub(crate) async fn shutdown_requested(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|stop| *stop).await;
+}
+
+pub(crate) async fn unless_shutdown<T>(
+    shutdown: &mut watch::Receiver<bool>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        out = work => Some(out),
+        () = shutdown_requested(shutdown) => None,
+    }
 }
 
 async fn wait_host_exit(host: &mut HostProcess) -> String {
@@ -202,7 +223,17 @@ fn parse_uid_from_proc_status(status: &str) -> Option<u32> {
 }
 
 fn is_pid_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    fs::read(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| stat_is_live(&String::from_utf8_lossy(&stat)))
+}
+
+/// An exited process keeps its `/proc` entry until its parent reaps it.
+fn stat_is_live(stat: &str) -> bool {
+    let Some((_, after_comm)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    let state = after_comm.split_whitespace().next();
+    !matches!(state, None | Some("Z" | "X"))
 }
 
 fn validate_host_paths(cfg: &CymothoaConfig) -> Result<(), SupervisorError> {
@@ -216,26 +247,42 @@ fn validate_host_paths(cfg: &CymothoaConfig) -> Result<(), SupervisorError> {
     Ok(())
 }
 
-pub(crate) async fn wait_for_socket(
+/// Returns `None` when shutdown is requested before the bridge socket is up.
+pub(crate) async fn start_engine(
+    rt: &SupervisorRuntime,
+    slot: &RuntimeSlot,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<Option<Child>, SupervisorError> {
+    let mut engine_child = spawn_engine(rt, slot)?;
+    let ready = wait_for_socket(&slot.ipc_sock, &mut engine_child, &rt.logs);
+    let Some(ready) = unless_shutdown(shutdown, ready).await else {
+        terminate_child_gracefully(&mut engine_child).await;
+        return Ok(None);
+    };
+    ready?;
+    Ok(Some(engine_child))
+}
+
+/// Has no deadline: after an unclean stop the engine may repair its database for minutes before binding.
+async fn wait_for_socket(
     sock: &Path,
     engine_child: &mut Child,
+    logs: &LogRing,
 ) -> Result<(), SupervisorError> {
-    let deadline = Instant::now() + SOCKET_READY_TIMEOUT;
-    while Instant::now() < deadline {
-        if sock.exists() {
-            return Ok(());
-        }
+    let mut last_report = Instant::now();
+    while !sock.exists() {
         if let Some(status) = engine_child.try_wait()? {
             return Err(SupervisorError::Config(format!(
                 "engine exited before binding bridge socket: {status}"
             )));
         }
+        if last_report.elapsed() >= SOCKET_WAIT_REPORT_INTERVAL {
+            logs.push("engine is running but not ready; its database may be under repair");
+            last_report = Instant::now();
+        }
         sleep(Duration::from_millis(50)).await;
     }
-    Err(SupervisorError::Config(format!(
-        "timed out waiting for bridge socket {}",
-        sock.display()
-    )))
+    Ok(())
 }
 
 // The host inherits the supervisor HOME when home_dir is unset.
@@ -250,8 +297,10 @@ fn apply_host_version_lock(cfg: &CymothoaConfig, logs: &LogRing) {
     let Some(home) = host_home(cfg) else {
         return;
     };
-    if let Ok(true) = clear_ready_version(&host_versions_config(&home)) {
-        logs.push("cleared readyVersion in host version config");
+    match clear_ready_version(&host_versions_config(&home)) {
+        Ok(true) => logs.push("cleared readyVersion in host version config"),
+        Ok(false) => {}
+        Err(err) => logs.push(format!("warning: could not lock host version: {err}")),
     }
 }
 
@@ -381,7 +430,7 @@ async fn terminate_pid_gracefully(pid: u32) {
 }
 
 async fn send_signal(sig: &str, pid: u32) {
-    let _ = Command::new("kill")
+    let sent = Command::new("kill")
         .arg(sig)
         .arg(pid.to_string())
         .stdin(Stdio::null())
@@ -389,6 +438,9 @@ async fn send_signal(sig: &str, pid: u32) {
         .stderr(Stdio::null())
         .status()
         .await;
+    if let Err(err) = sent {
+        eprintln!("could not run kill {sig} {pid}: {err}");
+    }
 }
 
 /// Sends SIGTERM first so child processes flush state, escalating to SIGKILL on timeout.
@@ -462,6 +514,41 @@ mod tests {
             bin
         ));
         assert!(!cmdline_is_main_host(b"/usr/bin/other\0", bin));
+    }
+
+    #[test]
+    fn unreaped_process_counts_as_dead() {
+        assert!(stat_is_live("812 (app) S 1 812 812 0 -1"));
+        assert!(!stat_is_live("812 (app) Z 1 812 812 0 -1"));
+        assert!(stat_is_live("812 (a (b) Z) R 1 812 812 0 -1"));
+        assert!(!stat_is_live("812 (a) S b) Z 1 812 812 0 -1"));
+    }
+
+    #[tokio::test]
+    async fn socket_wait_ends_with_the_socket_or_the_engine() {
+        let logs = LogRing::new(4);
+        let sock = std::env::temp_dir().join(format!("cym_wait_{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock);
+        let limit = Duration::from_secs(5);
+
+        let mut dead = Command::new("true").spawn().expect("spawn");
+        let exited = timeout(limit, wait_for_socket(&sock, &mut dead, &logs)).await;
+        assert!(exited.expect("exit is noticed").is_err());
+
+        let mut alive = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn");
+        let (ready, ()) = tokio::join!(
+            timeout(limit, wait_for_socket(&sock, &mut alive, &logs)),
+            async {
+                sleep(Duration::from_millis(200)).await;
+                fs::write(&sock, b"").expect("bind");
+            }
+        );
+        assert!(ready.expect("socket is noticed").is_ok());
+        let _ = fs::remove_file(&sock);
     }
 
     #[test]

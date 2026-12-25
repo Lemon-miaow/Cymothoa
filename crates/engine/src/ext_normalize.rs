@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use control::GroupMemberInfo;
 use serde_json::{Value, json};
 
+use crate::store::ListedGroupFile;
+
 struct ProfileParts<'a> {
     flat: Option<&'a Value>,
     ext: Option<&'a Value>,
@@ -29,7 +31,15 @@ impl<'a> ProfileParts<'a> {
     }
 }
 
-/// Normalizes host profile core/detail response to OneBot v11 `get_stranger_info` shape.
+/// Finds a summary section in either summary record, or the flat detail that inlines its fields.
+fn profile_section<'a>(p: &ProfileParts<'a>, key: &str) -> Option<&'a Value> {
+    [p.core, at(p.flat, "simpleInfo")]
+        .into_iter()
+        .filter_map(|summary| at(summary, key))
+        .find(|section| section.is_object())
+        .or(p.flat)
+}
+
 pub fn normalize_stranger_info(user_id: u64, uid: &str, raw: &Value, now_year: u64) -> Value {
     let p = ProfileParts::new(raw);
     let uid = match uid {
@@ -37,7 +47,8 @@ pub fn normalize_stranger_info(user_id: u64, uid: &str, raw: &Value, now_year: u
         known => known.to_string(),
     };
     let sign = first_str(&[at(p.flat, "longNick"), at(p.base_info, "longNick")]);
-    json!({
+    let level = qq_level(at(p.flat, "qqLevel").or_else(|| at(p.ext, "qqLevel")));
+    let mut info = json!({
         "user_id": user_id,
         "uid": uid,
         "nickname": first_str(&[at(p.flat, "nick"), at(p.core_info, "nick"), at(p.core, "nick")]),
@@ -45,13 +56,37 @@ pub fn normalize_stranger_info(user_id: u64, uid: &str, raw: &Value, now_year: u
         "sex": sex_name(first_nonzero(&[at(p.flat, "sex"), at(p.base_info, "sex")])),
         "age": profile_age(&p, now_year),
         "qid": first_str(&[at(p.flat, "qid"), at(p.base_info, "qid"), at(p.core_info, "qid")]),
-        "level": qq_level(at(p.flat, "qqLevel").or_else(|| at(p.ext, "qqLevel"))),
+        "level": level,
+        "qqLevel": level,
         "sign": sign,
         "long_nick": sign,
         "area": profile_area(&p),
         "reg_time": first_u64(&[at(p.flat, "regTime"), at(p.ext, "regTime")]),
         "login_days": 0,
-    })
+    });
+    let vip = profile_section(&p, "vasInfo");
+    let supplied = [
+        ("is_vip", at(vip, "svipFlag")),
+        ("is_years_vip", at(vip, "yearVipFlag")),
+        ("vip_level", at(vip, "vipLevel")),
+        ("status", at(profile_section(&p, "status"), "status")),
+    ];
+    insert_supplied(&mut info, &supplied);
+    info
+}
+
+pub fn normalize_user_status(raw: &Value) -> Option<Value> {
+    let section = profile_section(&ProfileParts::new(raw), "status");
+    let status = parse_u64(at(section, "status")).filter(|&code| code > 0)?;
+    Some(json!({ "status": status, "ext_status": parse_u64(at(section, "extStatus")) }))
+}
+
+fn insert_supplied(out: &mut Value, fields: &[(&str, Option<&Value>)]) {
+    for (key, value) in fields {
+        if let Some(value) = value.filter(|v| !v.is_null()) {
+            out[*key] = value.clone();
+        }
+    }
 }
 
 fn at<'a>(parent: Option<&'a Value>, key: &str) -> Option<&'a Value> {
@@ -118,40 +153,47 @@ pub fn civil_year(unix_secs: u64) -> u64 {
     era * 400 + yoe + u64::from((5 * doy + 2) / 153 >= 10)
 }
 
-/// Normalizes host `getBuddyListV2` categories into the `get_friends_with_category` shape.
 pub fn normalize_friends_with_category(raw: &Value) -> Value {
     let cats = raw.as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let out: Vec<Value> = cats
-        .iter()
-        .map(|cat| {
-            let buddies = cat
-                .get("buddyList")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|b| {
-                    let uin = parse_u64(b.get("uin"))?;
-                    Some(json!({
-                        "user_id": uin,
-                        "uid": str_field(b, "uid"),
-                        "nickname": str_field(b, "nick"),
-                        "remark": str_field(b, "remark"),
-                    }))
-                })
-                .collect::<Vec<_>>();
-            json!({
-                "categoryId": cat.get("categoryId").and_then(Value::as_u64).unwrap_or(0),
-                "categoryName": str_field(cat, "categoryName"),
-                "categoryMbCount": buddies.len(),
-                "buddyList": buddies,
-            })
-        })
-        .collect();
-    Value::Array(out)
+    Value::Array(cats.iter().map(friend_category).collect())
 }
 
-/// Normalizes host group summary/detail response to OneBot v11 `get_group_info` shape.
+fn friend_category(cat: &Value) -> Value {
+    let listed = cat.get("buddyList").and_then(Value::as_array);
+    let buddies: Vec<Value> = listed
+        .into_iter()
+        .flatten()
+        .filter_map(category_friend)
+        .collect();
+    let member_count = parse_u64(cat.get("categoryMbCount")).unwrap_or(buddies.len() as u64);
+    let mut out = json!({
+        "categoryId": cat.get("categoryId").and_then(Value::as_u64).unwrap_or(0),
+        "categoryName": str_field(cat, "categoryName"),
+        "categoryMbCount": member_count,
+        "buddyList": buddies,
+    });
+    let supplied = ["categorySortId", "onlineCount"].map(|key| (key, cat.get(key)));
+    insert_supplied(&mut out, &supplied);
+    out
+}
+
+fn category_friend(b: &Value) -> Option<Value> {
+    let mut out = json!({
+        "user_id": parse_u64(b.get("uin"))?,
+        "uid": str_field(b, "uid"),
+        "nickname": str_field(b, "nick"),
+        "remark": str_field(b, "remark"),
+    });
+    let sex = parse_u64(b.get("sex")).map(|code| json!(sex_name(code)));
+    let supplied = [
+        ("sex", sex.as_ref()),
+        ("age", b.get("age")),
+        ("qid", b.get("qid")),
+    ];
+    insert_supplied(&mut out, &supplied);
+    Some(out)
+}
+
 pub fn normalize_group_info(group_id: u64, raw: &Value) -> Value {
     let detail = raw.get("detail");
     let summary = raw.get("summary");
@@ -178,7 +220,7 @@ pub fn normalize_group_info(group_id: u64, raw: &Value) -> Value {
         detail.and_then(|d| d.get("groupCreateTime")),
     ]);
     let group_level = first_u64(&[detail.and_then(|d| d.get("groupGrade"))]);
-    json!({
+    let mut info = json!({
         "group_id": group_id,
         "group_name": group_name,
         "member_count": member_count,
@@ -186,10 +228,38 @@ pub fn normalize_group_info(group_id: u64, raw: &Value) -> Value {
         "group_memo": group_memo,
         "group_create_time": create_time,
         "group_level": group_level,
-    })
+    });
+    let all_shut = all_shut_flag(detail, summary);
+    let supplied = [
+        ("group_remark", at(summary, "remarkName")),
+        ("group_all_shut", all_shut.as_ref()),
+    ];
+    insert_supplied(&mut info, &supplied);
+    info
 }
 
-/// Normalizes host `getGroupRemainAtTimes` to OneBot v11 `get_group_at_all_remain`.
+pub fn normalize_emoji_likes(record: &Value) -> Value {
+    let likes = record.get("emojiLikesList").and_then(Value::as_array);
+    likes
+        .into_iter()
+        .flatten()
+        .map(|like| {
+            json!({
+                "emoji_id": str_field(like, "emojiId"),
+                "emoji_type": str_field(like, "emojiType"),
+                "likes_cnt": str_field(like, "likesCnt"),
+            })
+        })
+        .collect()
+}
+
+/// OneBot reports a whole-group mute as -1.
+fn all_shut_flag(detail: Option<&Value>, summary: Option<&Value>) -> Option<Value> {
+    let until = parse_u64(at(detail, "shutUpAllTimestamp"))
+        .or_else(|| parse_u64(at(summary, "groupShutupExpireTime")))?;
+    Some(json!(if until > 0 { -1 } else { 0 }))
+}
+
 pub fn normalize_at_all_remain(raw: &Value) -> Value {
     let info = raw.get("atInfo").unwrap_or(raw);
     let can_at_all = info
@@ -205,7 +275,6 @@ pub fn normalize_at_all_remain(raw: &Value) -> Value {
     })
 }
 
-/// Normalizes muted group members list to OneBot `get_group_shut_list`.
 pub fn normalize_shut_list(raw: &Value) -> Value {
     let items = raw.as_array().map(Vec::as_slice).unwrap_or(&[]);
     let out: Vec<Value> = items
@@ -270,7 +339,10 @@ fn member_level(m: &Value) -> u32 {
     u32::try_from(level).unwrap_or(0)
 }
 
-/// Normalizes `getSingleScreenNotifies` into OneBot `get_group_system_msg`.
+const INVITED_NOTIFY: u64 = 1;
+const MEMBER_INVITE_NOTIFY: u64 = 5;
+const JOIN_REQUEST_NOTIFY: u64 = 7;
+
 pub fn normalize_system_msg(raw: &Value) -> Value {
     let items = raw
         .get("notifies")
@@ -286,43 +358,52 @@ pub fn normalize_system_msg(raw: &Value) -> Value {
     let mut join = Vec::new();
     for item in items {
         let ntype = item.get("type").and_then(Value::as_u64).unwrap_or(0);
-        let group_id = item
-            .get("group")
-            .and_then(|g| parse_u64(g.get("groupCode")))
-            .or_else(|| parse_u64(item.get("groupCode")))
-            .unwrap_or(0);
-        let group_name = item
-            .get("group")
-            .map(|g| str_field(g, "groupName"))
-            .unwrap_or_default();
-        let entry = json!({
-            "request_id": parse_u64(item.get("seq")).unwrap_or(0),
-            "flag": format!("{}|{ntype}|{group_id}{suffix}", str_field(item, "seq")),
-            "group_id": group_id,
-            "group_name": group_name,
-            "invitor_uid": nested_str(item, "user2", "uid"),
-            "invitor_nick": nested_str(item, "user2", "nickName"),
-            "requester_uid": nested_str(item, "user1", "uid"),
-            "requester_nick": nested_str(item, "user1", "nickName"),
-            "message": str_field(item, "postscript"),
-            "checked": item.get("status").and_then(Value::as_u64).unwrap_or(1) > 1,
-        });
         match ntype {
-            1 => invited.push(entry),
-            5 | 7 => join.push(entry),
+            INVITED_NOTIFY => invited.push(system_msg_entry(item, ntype, suffix)),
+            MEMBER_INVITE_NOTIFY | JOIN_REQUEST_NOTIFY => {
+                join.push(system_msg_entry(item, ntype, suffix));
+            }
             _ => {}
         }
     }
     json!({ "invited_requests": invited, "join_requests": join })
 }
 
+fn system_msg_entry(item: &Value, ntype: u64, suffix: &str) -> Value {
+    let group = item.get("group");
+    let group_id = first_u64(&[at(group, "groupCode"), item.get("groupCode")]);
+    let mut entry = json!({
+        "request_id": parse_u64(item.get("seq")).unwrap_or(0),
+        "flag": format!("{}|{ntype}|{group_id}{suffix}", str_field(item, "seq")),
+        "group_id": group_id,
+        "group_name": nested_str(item, "group", "groupName"),
+        "invitor_uid": "",
+        "invitor_nick": "",
+        "requester_uid": nested_str(item, "user1", "uid"),
+        "requester_nick": nested_str(item, "user1", "nickName"),
+        "message": str_field(item, "postscript"),
+        "checked": item.get("status").and_then(Value::as_u64).unwrap_or(1) > 1,
+    });
+    let second_uid = nested_str(item, "user2", "uid");
+    if ntype != JOIN_REQUEST_NOTIFY {
+        entry["invitor_uid"] = json!(second_uid);
+        entry["invitor_nick"] = json!(nested_str(item, "user2", "nickName"));
+        return entry;
+    }
+    if second_uid.is_empty() {
+        entry["actor"] = json!(0);
+    }
+    entry["actor_uid"] = json!(second_uid);
+    entry
+}
+
 const SYSTEM_MSG_LISTS: [&str; 2] = ["invited_requests", "join_requests"];
-const SYSTEM_MSG_UIDS: [(&str, &str); 2] = [
+const SYSTEM_MSG_UIDS: [(&str, &str); 3] = [
     ("requester_uid", "requester_uin"),
     ("invitor_uid", "invitor_uin"),
+    ("actor_uid", "actor"),
 ];
 
-/// Every non-empty requester and inviter uid named by normalized system messages.
 pub fn system_msg_uids(msgs: &Value) -> Vec<String> {
     SYSTEM_MSG_LISTS
         .iter()
@@ -333,7 +414,7 @@ pub fn system_msg_uids(msgs: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Adds `requester_uin` / `invitor_uin` only where the uid resolved to a real number.
+/// Leaves the number out where a uid did not resolve.
 pub fn attach_system_msg_uins(msgs: &mut Value, uins: &HashMap<String, u64>) {
     for list in SYSTEM_MSG_LISTS {
         let Some(entries) = msgs.get_mut(list).and_then(Value::as_array_mut) else {
@@ -368,7 +449,6 @@ pub fn essence_page(raw: &Value) -> (&[Value], bool) {
     (items, is_end)
 }
 
-/// Normalizes one host essence entry into a NapCat / go-cqhttp `get_essence_msg_list` item.
 pub fn normalize_essence_item(it: &Value, message_id: i32) -> Value {
     let (seq, random) = essence_key(it);
     let content: Vec<Value> = it
@@ -421,7 +501,6 @@ pub fn msg_random(val: Option<&Value>) -> Option<u64> {
     u64::try_from(n & 0xffff_ffff).ok()
 }
 
-/// Normalizes `onGetGroupBulletinListResult` into OneBot `_get_group_notice`.
 pub fn normalize_group_bulletins(raw: &Value) -> Value {
     let feeds = raw
         .get("result")
@@ -448,7 +527,6 @@ pub fn normalize_group_bulletins(raw: &Value) -> Value {
     Value::Array(out)
 }
 
-/// Normalizes `getGroupSpace` + `batchGetGroupFileCount` into OneBot `get_group_file_system_info`.
 pub fn normalize_fs_info(raw: &Value) -> Value {
     let sp = raw
         .get("space")
@@ -465,7 +543,6 @@ pub fn normalize_fs_info(raw: &Value) -> Value {
     })
 }
 
-/// Returns the entries of one `getGroupFileList` page.
 pub fn group_file_items(raw: &Value) -> &[Value] {
     raw.get("item")
         .or_else(|| raw.get("items"))
@@ -483,7 +560,39 @@ pub fn next_file_page(raw: &Value, start: u64) -> Option<u64> {
     parse_u64(raw.get("nextIndex")).filter(|&next| next > start)
 }
 
-/// Normalizes `onGroupFileInfoUpdate` items into OneBot `{ files, folders }`.
+/// Keys each listed file by file id, skipping entries the host gave no download fields.
+pub fn listed_group_files(group_id: u64, items: &[Value]) -> Vec<(String, ListedGroupFile)> {
+    items
+        .iter()
+        .filter_map(|item| listed_entry(group_id, item.get("fileInfo")?))
+        .collect()
+}
+
+fn listed_entry(group_id: u64, f: &Value) -> Option<(String, ListedGroupFile)> {
+    let file_id = str_field(f, "fileId");
+    let model_id = str_field(f, "fileModelId");
+    if file_id.is_empty() || model_id.is_empty() {
+        return None;
+    }
+    let listed = ListedGroupFile {
+        group_id,
+        model_id,
+        file_name: str_field(f, "fileName"),
+        size: parse_u64(f.get("fileSize"))?,
+    };
+    Some((file_id, listed))
+}
+
+/// Hosts name the wrapper of `fileInfo` differently, so any top-level section may hold it.
+pub fn group_file_bus_id(raw: &Value, file_id: &str) -> Option<u64> {
+    let mut sections = raw.as_object()?.values();
+    let info = sections.find_map(|section| section.get("fileInfo"))?;
+    if str_field(info, "fileId") != file_id {
+        return None;
+    }
+    parse_u64(info.get("busId")).filter(|id| (1..=u64::from(u32::MAX)).contains(id))
+}
+
 pub fn normalize_group_files(group_id: u64, raw: &Value) -> Value {
     let items = group_file_items(raw);
     let mut files = Vec::new();
@@ -504,7 +613,7 @@ fn encode_group_file(group_id: u64, f: &Value) -> Value {
         "group_id": group_id,
         "file_id": str_field(f, "fileId"),
         "file_name": str_field(f, "fileName"),
-        "busid": f.get("busId").and_then(Value::as_i64).unwrap_or(102),
+        "busid": parse_u64(f.get("busId")),
         "file_size": parse_u64(f.get("fileSize")).unwrap_or(0),
         "upload_time": file_upload_time(f),
         "dead_time": parse_u64(f.get("deadTime")).unwrap_or(0),
@@ -535,7 +644,6 @@ fn encode_group_folder(group_id: u64, d: &Value) -> Value {
     })
 }
 
-/// Normalizes `getOnLineDev` into OneBot `get_online_clients`.
 pub fn normalize_online_clients(raw: &Value) -> Value {
     let devs = raw
         .get("onLineDev")
@@ -672,6 +780,51 @@ mod tests {
     }
 
     #[test]
+    fn join_requests_name_their_handler_as_actor() {
+        let raw = json!({ "notifies": [
+            { "type": 7, "seq": "1", "status": 2, "group": { "groupCode": "555" },
+              "user1": { "uid": "u_req" }, "user2": { "uid": "u_admin", "nickName": "管理员" } },
+            { "type": 7, "seq": "2", "status": 1, "group": { "groupCode": "555" } },
+        ]});
+        let mut out = normalize_system_msg(&raw);
+        let uins = HashMap::from([("u_req".to_string(), 111), ("u_admin".to_string(), 222)]);
+        attach_system_msg_uins(&mut out, &uins);
+        let handled = &out["join_requests"][0];
+        assert_eq!(handled["requester_uin"], 111);
+        assert_eq!(handled["actor"], 222);
+        assert_eq!(handled["invitor_nick"], "");
+        assert!(handled.get("invitor_uin").is_none());
+        assert_eq!(out["join_requests"][1]["actor"], 0);
+    }
+
+    #[test]
+    fn friend_categories_keep_the_order_counts_and_profile_the_host_sends() {
+        let raw = json!([
+            { "categoryId": 1, "categorySortId": 3, "categoryName": "c", "categoryMbCount": 9,
+              "onlineCount": 2, "buddyList": [
+                { "uin": "10001", "uid": "u_a", "nick": "a", "sex": 2, "age": 20, "qid": "q" },
+                { "uin": "10002", "uid": "u_b", "nick": "b" },
+            ] },
+            { "categoryId": 2, "buddyList": [{ "uin": "10003" }] },
+        ]);
+        let out = normalize_friends_with_category(&raw);
+        let first = &out[0];
+        assert_eq!(first["categorySortId"], 3);
+        assert_eq!(
+            (&first["categoryMbCount"], &first["onlineCount"]),
+            (&json!(9), &json!(2))
+        );
+        let friend = &first["buddyList"][0];
+        assert_eq!(
+            (&friend["sex"], &friend["age"], &friend["qid"]),
+            (&json!("female"), &json!(20), &json!("q"))
+        );
+        assert!(first["buddyList"][1].get("sex").is_none());
+        assert_eq!(out[1]["categoryMbCount"], 1);
+        assert!(out[1].get("onlineCount").is_none());
+    }
+
+    #[test]
     fn online_clients_fall_back_to_watch_device_fields() {
         let raw =
             json!({ "onLineDev": [{ "clientType": 65793, "devUid": "d1", "instanceId": 2 }] });
@@ -689,6 +842,22 @@ mod tests {
         assert_eq!(out["group_memo"], "memo");
         assert_eq!(out["group_create_time"], 1_700_000_000_u64);
         assert_eq!(out["member_count"], 3);
+        assert!(out.get("group_remark").is_none());
+    }
+
+    #[test]
+    fn group_info_carries_the_remark_and_the_whole_group_mute() {
+        let raw = json!({
+            "summary": { "groupName": "g", "remarkName": "r", "groupShutupExpireTime": "0" },
+            "detail": { "shutUpAllTimestamp": 4_294_967_295_u64 }
+        });
+        let muted = normalize_group_info(123, &raw);
+        assert_eq!(
+            (&muted["group_remark"], &muted["group_all_shut"]),
+            (&json!("r"), &json!(-1))
+        );
+        let open = normalize_group_info(123, &json!({ "summary": raw["summary"] }));
+        assert_eq!(open["group_all_shut"], 0);
     }
 
     #[test]
@@ -778,6 +947,41 @@ mod tests {
     }
 
     #[test]
+    fn vip_and_status_come_from_whichever_profile_layer_holds_them() {
+        let nested = json!({ "core": null, "detail": { "simpleInfo": {
+            "vasInfo": { "svipFlag": true, "yearVipFlag": false, "vipLevel": 6 },
+            "status": { "status": 10, "extStatus": 1028 } } } });
+        let info = normalize_stranger_info(1, "u", &nested, 2026);
+        assert_eq!(
+            (&info["is_vip"], &info["is_years_vip"], &info["vip_level"]),
+            (&json!(true), &json!(false), &json!(6))
+        );
+        assert_eq!(info["status"], 10);
+        assert_eq!(
+            normalize_user_status(&nested),
+            Some(json!({ "status": 10, "ext_status": 1028 }))
+        );
+
+        let flat = json!({ "core": { "vasInfo": null, "status": null },
+            "detail": { "vipLevel": 3, "status": 30, "extStatus": 0 } });
+        let info = normalize_stranger_info(1, "u", &flat, 2026);
+        assert_eq!(info["vip_level"], 3);
+        assert_eq!(
+            normalize_user_status(&flat),
+            Some(json!({ "status": 30, "ext_status": 0 }))
+        );
+    }
+
+    #[test]
+    fn missing_vip_and_status_are_left_out() {
+        let raw = json!({ "core": null, "detail": { "nick": "n", "status": 0 } });
+        let info = normalize_stranger_info(1, "u", &raw, 2026);
+        assert!(info.get("is_vip").is_none());
+        assert!(info.get("vip_level").is_none());
+        assert_eq!(normalize_user_status(&raw), None);
+    }
+
+    #[test]
     fn stranger_uid_falls_back_to_host_reply() {
         let raw = json!({ "uid": "u_z", "detail": {} });
         assert_eq!(normalize_stranger_info(10003, "", &raw, 2026)["uid"], "u_z");
@@ -847,5 +1051,28 @@ mod tests {
             listed_file(1_794_459_000, "59")["upload_time"],
             1_794_459_000_u64
         );
+    }
+
+    #[test]
+    fn listed_files_without_a_bus_id_report_null() {
+        assert_eq!(listed_file(0, "1")["busid"], Value::Null);
+    }
+
+    #[test]
+    fn only_files_with_download_fields_are_remembered() {
+        let items = [
+            json!({ "type": 1, "fileInfo": { "fileId": "/a", "fileModelId": "m", "fileName": "a.txt",
+                "fileSize": "59" } }),
+            json!({ "type": 1, "fileInfo": { "fileId": "/b", "fileName": "b.txt", "fileSize": "1" } }),
+            json!({ "type": 2, "fileInfo": null, "folderInfo": { "folderId": "/d" } }),
+        ];
+        let listed = listed_group_files(7, &items);
+        assert_eq!(listed.len(), 1);
+        let (file_id, file) = &listed[0];
+        assert_eq!(
+            (file_id.as_str(), file.group_id, file.model_id.as_str()),
+            ("/a", 7, "m")
+        );
+        assert_eq!((file.file_name.as_str(), file.size), ("a.txt", 59));
     }
 }

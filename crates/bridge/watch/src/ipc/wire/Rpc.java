@@ -6,13 +6,20 @@ import ipc.wire.core.Reflect;
 import ipc.wire.core.Trees;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Routes RpcCall bodies by method name; names and result shapes follow the desktop bridge. */
 final class Rpc {
+    // These return once the transfer is offered, and the host reads the file after that.
+    private static final Set<String> READS_UPLOADS_LATER = new HashSet<>(Arrays.asList(
+            "helper.sendOnlineFile", "flash.createFlashTransferUploadTask"));
+
     private final Bridge bridge;
     private final Services services;
     private final MediaRpc media;
@@ -26,7 +33,7 @@ final class Rpc {
         this.media = new MediaRpc(bridge, services);
         this.messages = new MessageRpc(bridge, services, media);
         this.contacts = new ContactRpc(bridge, services);
-        this.helpers = new HelperRpc(bridge, services, contacts);
+        this.helpers = new HelperRpc(bridge, services, contacts, media);
     }
 
     Object dispatch(Map<String, Object> call) throws Exception {
@@ -47,7 +54,7 @@ final class Rpc {
             case "uin_to_uid": return contacts.uinToUid(Trees.list(call, "uins"));
             case "get_self_info": return contacts.selfInfo();
             case "get_friends": return contacts.friends();
-            case "get_groups": return contacts.groups();
+            case "get_groups": return contacts.groups(Trees.flag(call, "force"));
             case "get_group_members": return contacts.groupMembers(call);
             case "group_admin": return contacts.groupAdmin(Trees.string(call, "action"), Trees.object(call, "params"));
             case "service_call": return serviceCall(call);
@@ -71,7 +78,7 @@ final class Rpc {
         return Collections.singletonMap("LocalLoginInfoList", accounts);
     }
 
-    // Same path as the app's own "log in as" button, which it offers only while signed out and only for a live saved session.
+    // Same path as the app's own "log in as" button, offered only while signed out with a live saved session.
     private Object quickLogin(String uin) throws Exception {
         Object runtime = bridge.host.runtime();
         if (runtime == null) {
@@ -107,18 +114,32 @@ final class Rpc {
     private Object serviceCall(Map<String, Object> call) throws Exception {
         String service = Trees.string(call, "service");
         String fn = Trees.string(call, "fn_name");
-        if ("helper".equals(service)) {
-            return helpers.helper(fn, Trees.list(call, "args"));
+        List<Object> args = Trees.list(call, "args");
+        Object result;
+        try {
+            result = invoke(service, fn, args);
+        } catch (Exception e) {
+            media.discardUploads(args);
+            throw e;
         }
-        Object substitute = helpers.substitute(service, fn, Trees.list(call, "args"));
+        if (!READS_UPLOADS_LATER.contains(service + "." + fn)) {
+            media.discardUploads(args);
+        }
+        return result;
+    }
+
+    private Object invoke(String service, String fn, List<Object> args) throws Exception {
+        if ("helper".equals(service)) {
+            return helpers.helper(fn, args);
+        }
+        Object substitute = helpers.substitute(service, fn, args);
         if (substitute != null) {
             return substitute;
         }
         Object target = services.get(service);
         if (target == null) {
-            throw new HostException("host method unavailable: " + service + "." + fn);
+            throw HostException.unavailable(service + "." + fn);
         }
-        return HostCall.start(target, service + "." + fn, fn, Trees.list(call, "args"))
-                .resultTree(HostCall.CALLBACK_TIMEOUT_MS);
+        return HostCall.start(target, service + "." + fn, fn, args).resultTree(HostCall.CALLBACK_TIMEOUT_MS);
     }
 }

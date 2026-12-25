@@ -64,6 +64,7 @@ docker compose logs -f cymothoa
 ## 配置与更新
 
 - 配置文件为 `data/config.toml`，首次启动时生成，字段说明见 [`config.example.toml`](deploy/kvm/config.example.toml)。修改后执行 `docker compose restart`。
+- 按本地路径发送图片、语音、视频或文件，需要先在 `[media]` 里设置 `upload_dir`，只有这个目录里的文件可以发送。Docker 部署填容器内的路径，例如 `/var/lib/cymothoa/upload` 对应主机的 `data/upload/`。
 - 反向 WebSocket 与 HTTP POST 上报在控制台「网络适配器」页添加，保存后立即生效。机器人框架与 Docker 在同一台主机上时，地址中的主机名写 `host.docker.internal`。
 - 端口只映射到 `127.0.0.1`。局域网访问时删除映射前的 `127.0.0.1:`，Docker 发布的端口不受 ufw / firewalld 限制。连接来源默认只放行本机与局域网，放宽时设置 `allowed_ips`。
 - 经同机反向代理访问时，连接来源均为代理本身，需在 `[webui]` 的 `trusted_proxies` 中登记代理。
@@ -100,7 +101,7 @@ redroid 镜像在本地构建，构建时按固定提交下载 libndk_translatio
 
 状态：扫码前的整条链路已实测；扫码确认后的登录、登录后的消息收发与群管理尚待真实账号验证。图片、语音、视频与文件的收发经桥连接分块中转（宿主侧暂存在应用缓存目录，超过一小时的暂存在下次上传时清理），同样待真实账号验证。
 
-手表宿主没有点赞、戳一戳接口，也不能写资料里的公司和学校，以下动作在手表版返回 `retcode 1501`，错误信息写明原因：`send_like`、`send_poke`（含 `group_poke`、`friend_poke`），以及带 `company` 或 `college` 的 `set_qq_profile`。桌面版对带 `company`、`college` 或 `email` 的 `set_qq_profile` 同样返回 1501，桌面内核的改资料接口 `modifyDesktopMiniProfile` 没有这三个字段。其余动作与桌面版一致，pskey、群公告、精华、OCR、改资料与快捷登录走手表宿主的原生接口，详见 [`docs/onebot-matrix.md`](docs/onebot-matrix.md) 4.6 节。两端通用的约定：宿主不支持的动作返回 `retcode 1501`，未知动作名返回 `retcode 1404`，两者的 HTTP 状态码都是 200（只有鉴权失败和请求体无法解析时返回 4xx）。
+手表版不支持点赞（`send_like`、`get_profile_like`）、戳一戳（`send_poke`、`group_poke`、`friend_poke`）、发送在线文件夹（`send_online_folder`），也不能用 `set_qq_profile` 修改公司和学校；桌面版的 `set_qq_profile` 不能修改公司、学校和邮箱。这些调用返回 `retcode 1501`，错误信息写明原因。两端的其他差异见[能力矩阵](docs/onebot-matrix.md) 4.6 节。
 
 ## 其他部署方式
 

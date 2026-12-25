@@ -1,17 +1,20 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
+use control::is_source_allowed;
 
+pub const SESSION_RECHECK: Duration = Duration::from_secs(1);
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 const MAX_SESSIONS: usize = 64;
 const MAX_LOGIN_FAILURES: usize = 10;
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 const MAX_TRACKED_IPS: usize = 1024;
+const IPV6_HOST_BITS: u32 = 64;
 
 /// Server-side store for opaque random console session tokens with TTL expiration.
 #[derive(Debug, Clone, Default)]
@@ -64,7 +67,7 @@ pub struct LoginRateLimiter {
 
 impl LoginRateLimiter {
     pub fn is_allowed(&self, ip: IpAddr) -> bool {
-        let key = ip.to_canonical();
+        let key = login_bucket(ip);
         let Ok(mut guard) = self.attempts.lock() else {
             return false;
         };
@@ -80,7 +83,7 @@ impl LoginRateLimiter {
     }
 
     pub fn record_failure(&self, ip: IpAddr) {
-        let key = ip.to_canonical();
+        let key = login_bucket(ip);
         let Ok(mut guard) = self.attempts.lock() else {
             return;
         };
@@ -109,7 +112,18 @@ impl LoginRateLimiter {
 
     pub fn clear(&self, ip: IpAddr) {
         if let Ok(mut guard) = self.attempts.lock() {
-            guard.remove(&ip.to_canonical());
+            guard.remove(&login_bucket(ip));
+        }
+    }
+}
+
+/// One IPv6 host can use any address in its /64, so the whole prefix shares a bucket.
+fn login_bucket(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let prefix = v6.to_bits() >> IPV6_HOST_BITS << IPV6_HOST_BITS;
+            IpAddr::V6(Ipv6Addr::from_bits(prefix))
         }
     }
 }
@@ -128,42 +142,56 @@ pub fn is_authenticated(
     sessions: &SessionStore,
     headers: &HeaderMap,
 ) -> bool {
-    if expected_password.is_empty() {
-        return true;
+    is_password_access(expected_password, headers)
+        || session_cookie(headers).is_some_and(|tok| sessions.contains(tok))
+}
+
+fn is_password_access(expected_password: &str, headers: &HeaderMap) -> bool {
+    expected_password.is_empty()
+        || bearer_password(headers)
+            .is_some_and(|pw| constant_time_eq(pw.as_bytes(), expected_password.as_bytes()))
+}
+
+/// Password presented as `Authorization: Bearer`; other schemes belong to proxies in front.
+pub fn bearer_password(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get("authorization")?.to_str().ok()?;
+    value.strip_prefix("Bearer ")
+}
+
+/// Session a long-lived connection must keep alive, or `None` when the password itself opened it.
+pub fn bound_session(expected_password: &str, headers: &HeaderMap) -> Option<String> {
+    if is_password_access(expected_password, headers) {
+        return None;
     }
-    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(tok) = auth.strip_prefix("Bearer ")
-        && constant_time_eq(tok.as_bytes(), expected_password.as_bytes())
-    {
-        return true;
+    Some(session_cookie(headers).unwrap_or_default().to_owned())
+}
+
+/// Resolves once a bound session is revoked or expired; password access never ends here.
+pub async fn session_ended(sessions: SessionStore, session: Option<String>) {
+    let Some(token) = session else {
+        return std::future::pending().await;
+    };
+    while sessions.contains(&token) {
+        tokio::time::sleep(SESSION_RECHECK).await;
     }
-    headers
-        .get("cookie")
-        .and_then(|v| v.to_str().ok())
-        .and_then(extract_session_cookie)
-        .is_some_and(|tok| sessions.contains(tok))
 }
 
 /// Resolves the real client through `X-Forwarded-For` when the peer is a trusted proxy.
 pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted_proxies: &[String]) -> IpAddr {
-    let is_trusted = |ip: IpAddr| {
-        let canonical = ip.to_canonical().to_string();
-        trusted_proxies.iter().any(|t| t == &canonical)
-    };
-    if !is_trusted(peer) {
+    if !is_source_allowed(peer, trusted_proxies) {
         return peer;
     }
+    // An undecodable value turns into an empty hop, which fails to parse and is refused.
     let forwarded = headers
         .get_all("x-forwarded-for")
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
+        .flat_map(|v| v.to_str().unwrap_or_default().split(','))
         .collect::<Vec<_>>();
     for hop in forwarded.iter().rev() {
         let Ok(ip) = hop.trim().parse::<IpAddr>() else {
             return IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
         };
-        if !is_trusted(ip) {
+        if !is_source_allowed(ip, trusted_proxies) {
             return ip;
         }
     }
@@ -189,9 +217,9 @@ pub fn is_foreign_fetch(headers: &HeaderMap) -> bool {
         .is_some_and(control::is_foreign_fetch_site)
 }
 
-/// Extracts the `cym_session` cookie token from a Cookie header value.
-pub fn extract_session_cookie(cookie_header: &str) -> Option<&str> {
-    cookie_header
+pub fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+    let cookies = headers.get("cookie")?.to_str().ok()?;
+    cookies
         .split(';')
         .find_map(|part| part.trim().strip_prefix("cym_session="))
 }
@@ -343,10 +371,49 @@ mod tests {
         assert_eq!(client_ip(proxy, &headers, &[]), proxy);
         let other: IpAddr = "10.0.0.2".parse().expect("ip");
         assert_eq!(client_ip(other, &headers, &trusted), other);
-        headers.insert("x-forwarded-for", HeaderValue::from_static("not-an-ip"));
-        assert_eq!(
-            client_ip(proxy, &headers, &trusted),
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-        );
+        assert_eq!(client_ip(other, &headers, &["10.0.0.0/8".into()]), real);
+        for garbled in [&b"not-an-ip"[..], b"\xff, 203.0.113.7"] {
+            let value = HeaderValue::from_bytes(garbled).expect("opaque header bytes");
+            headers.insert("x-forwarded-for", value);
+            assert_eq!(
+                client_ip(proxy, &headers, &trusted),
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            );
+        }
+    }
+
+    #[test]
+    fn rotating_inside_one_ipv6_prefix_shares_the_failure_budget() {
+        let limiter = LoginRateLimiter::default();
+        for host in 1..=10 {
+            let source = format!("2001:db8:0:1::{host:x}");
+            limiter.record_failure(source.parse().expect("ip"));
+        }
+        assert!(!limiter.is_allowed("2001:db8:0:1:ffff::1".parse().expect("ip")));
+        assert!(limiter.is_allowed("2001:db8:0:2::1".parse().expect("ip")));
+    }
+
+    #[tokio::test]
+    async fn long_lived_access_ends_with_its_session() {
+        let store = SessionStore::default();
+        let token = store.issue().expect("token");
+        let mut headers = HeaderMap::new();
+        assert_eq!(bound_session("", &headers), None);
+        assert_eq!(bound_session("secret", &headers), Some(String::new()));
+        let cookie = format!("theme=dark; cym_session={token}");
+        headers.insert("cookie", cookie.parse().expect("cookie"));
+        assert_eq!(bound_session("secret", &headers), Some(token.clone()));
+
+        let brief = Duration::from_millis(50);
+        let live = session_ended(store.clone(), Some(token.clone()));
+        assert!(tokio::time::timeout(brief, live).await.is_err());
+        store.revoke(&token);
+        let revoked = session_ended(store.clone(), Some(token));
+        assert!(tokio::time::timeout(brief, revoked).await.is_ok());
+        let by_password = session_ended(store, None);
+        assert!(tokio::time::timeout(brief, by_password).await.is_err());
+
+        headers.insert("authorization", HeaderValue::from_static("Bearer secret"));
+        assert_eq!(bound_session("secret", &headers), None);
     }
 }

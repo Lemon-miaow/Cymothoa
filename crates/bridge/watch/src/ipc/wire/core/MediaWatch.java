@@ -5,6 +5,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Predicate;
 
 /** Matches rich media download completions against pending download requests. */
 public final class MediaWatch {
@@ -12,9 +13,14 @@ public final class MediaWatch {
 
     public synchronized CompletableFuture<Map<String, Object>> expect(String msgId, String elementId, long downloadType)
             throws HostException {
-        Waiter w = new Waiter(id(msgId, "msgId"), id(elementId, "elementId"), downloadType);
-        waiters.add(w);
-        return w.future;
+        long message = id(msgId, "msgId");
+        long element = id(elementId, "elementId");
+        return add(info -> isElement(info, message, element, downloadType));
+    }
+
+    /** Waits for a group file, which no message carries, by the model id the kernel lists it under. */
+    public synchronized CompletableFuture<Map<String, Object>> expectModel(String fileModelId) {
+        return add(info -> fileModelId.equals(Trees.string(Trees.object(info, "commonFileInfo"), "fileModelId")));
     }
 
     public synchronized void forget(CompletableFuture<?> future) {
@@ -29,7 +35,7 @@ public final class MediaWatch {
         Iterator<Waiter> it = waiters.iterator();
         while (it.hasNext()) {
             Waiter w = it.next();
-            if (!w.matches(info)) {
+            if (!w.accept.test(info)) {
                 continue;
             }
             it.remove();
@@ -53,26 +59,28 @@ public final class MediaWatch {
         }
     }
 
+    private static boolean isElement(Map<String, Object> info, long msgId, long elementId, long downloadType) {
+        try {
+            return id(Trees.string(info, "msgId"), "msgId") == msgId
+                    && id(Trees.string(info, "msgElementId"), "msgElementId") == elementId
+                    && Trees.number(info, "fileDownType", -1) == downloadType;
+        } catch (HostException e) {
+            return false;
+        }
+    }
+
+    private CompletableFuture<Map<String, Object>> add(Predicate<Map<String, Object>> accept) {
+        Waiter w = new Waiter(accept);
+        waiters.add(w);
+        return w.future;
+    }
+
     private static final class Waiter {
-        final long msgId;
-        final long elementId;
-        final long downloadType;
+        final Predicate<Map<String, Object>> accept;
         final CompletableFuture<Map<String, Object>> future = new CompletableFuture<>();
 
-        Waiter(long msgId, long elementId, long downloadType) {
-            this.msgId = msgId;
-            this.elementId = elementId;
-            this.downloadType = downloadType;
-        }
-
-        boolean matches(Map<String, Object> info) {
-            try {
-                return id(Trees.string(info, "msgId"), "msgId") == msgId
-                        && id(Trees.string(info, "msgElementId"), "msgElementId") == elementId
-                        && Trees.number(info, "fileDownType", -1) == downloadType;
-            } catch (HostException e) {
-                return false;
-            }
+        Waiter(Predicate<Map<String, Object>> accept) {
+            this.accept = accept;
         }
     }
 }

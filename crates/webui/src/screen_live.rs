@@ -11,7 +11,7 @@ use control::CymothoaConfig;
 use futures_util::stream::{self, BoxStream};
 use futures_util::{Stream, StreamExt};
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{Interval, MissedTickBehavior};
 use tokio_util::io::ReaderStream;
 
@@ -22,12 +22,18 @@ pub const MAX_LIVE_VIEWERS: usize = 2;
 const MAX_LIVE_DURATION: Duration = Duration::from_secs(15 * 60);
 const FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(5);
 const STILL_FRAME_INTERVAL: Duration = Duration::from_millis(150);
+const CAPTURE_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_CAPTURE_FAILURES: u32 = 3;
+const QUEUED_CHUNKS: usize = 2;
 
 type Chunk = std::io::Result<Bytes>;
 
 /// Streams the host screen, falling back from ffmpeg to repeated still captures.
-pub async fn live_response(cfg: Arc<CymothoaConfig>, slots: &Arc<Semaphore>) -> Response {
+pub async fn live_response(
+    cfg: Arc<CymothoaConfig>,
+    slots: &Arc<Semaphore>,
+    access_ended: impl Future<Output = ()> + Send + 'static,
+) -> Response {
     let Ok(permit) = Arc::clone(slots).try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -35,8 +41,17 @@ pub async fn live_response(cfg: Arc<CymothoaConfig>, slots: &Arc<Semaphore>) -> 
         ScreenTarget::X11 { display } => ffmpeg_stream(display).await,
         ScreenTarget::Adb { .. } => None,
     };
-    let frames = encoded.unwrap_or_else(|| still_frames(cfg));
-    let capped = frames.take_until(Box::pin(tokio::time::sleep(MAX_LIVE_DURATION)));
+    let frames = match encoded {
+        Some(encoded) => encoded.chain(still_frames(cfg, LivePhase::Showing)).boxed(),
+        None => opening_boundary()
+            .chain(still_frames(cfg, LivePhase::Opening { failures: 0 }))
+            .boxed(),
+    };
+    let (tx, rx) = mpsc::channel(QUEUED_CHUNKS);
+    tokio::spawn(run_live_view(frames, permit, access_ended, tx));
+    let body = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|chunk| (chunk, rx))
+    });
     (
         [
             (
@@ -46,9 +61,31 @@ pub async fn live_response(cfg: Arc<CymothoaConfig>, slots: &Arc<Semaphore>) -> 
             ("cache-control", "no-store".into()),
             ("x-accel-buffering", "no".into()),
         ],
-        Body::from_stream(hold(capped, permit)),
+        Body::from_stream(body),
     )
         .into_response()
+}
+
+/// Owns the viewer slot outside the response body, which hyper stops polling while the peer stalls.
+async fn run_live_view(
+    frames: BoxStream<'static, Chunk>,
+    _permit: OwnedSemaphorePermit,
+    access_ended: impl Future<Output = ()>,
+    tx: mpsc::Sender<Chunk>,
+) {
+    tokio::select! {
+        () = tx.closed() => {}
+        _ = tokio::time::timeout(MAX_LIVE_DURATION, access_ended) => {}
+        () = forward_chunks(frames, &tx) => {}
+    }
+}
+
+async fn forward_chunks(mut frames: BoxStream<'static, Chunk>, tx: &mpsc::Sender<Chunk>) {
+    while let Some(chunk) = frames.next().await {
+        if tx.send(chunk).await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Wraps one image as a part closed by the next boundary, so browsers paint it without waiting.
@@ -118,43 +155,59 @@ async fn ffmpeg_stream(display: &str) -> Option<BoxStream<'static, Chunk>> {
     Some(stream::once(async move { Ok(first) }).chain(rest).boxed())
 }
 
-fn still_frames(cfg: Arc<CymothoaConfig>) -> BoxStream<'static, Chunk> {
+fn opening_boundary() -> BoxStream<'static, Chunk> {
+    let opening = Bytes::from(format!("--{LIVE_BOUNDARY}\r\n"));
+    stream::once(async move { Ok(opening) }).boxed()
+}
+
+fn still_frames(cfg: Arc<CymothoaConfig>, phase: LivePhase) -> BoxStream<'static, Chunk> {
     let mut ticker = tokio::time::interval(STILL_FRAME_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let opening = Bytes::from(format!("--{LIVE_BOUNDARY}\r\n"));
-    let state = StillFrames {
-        cfg,
-        ticker,
-        failures: 0,
-    };
-    let parts = stream::unfold(state, |mut s| async move {
+    let state = StillFrames { cfg, ticker, phase };
+    stream::unfold(state, |mut s| async move {
         let part = s.next_part().await?;
         Some((Ok(part), s))
-    });
-    stream::once(async move { Ok(opening) })
-        .chain(parts)
-        .boxed()
+    })
+    .boxed()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LivePhase {
+    /// Nothing painted yet: ending the stream makes the page switch to snapshots.
+    Opening { failures: u32 },
+    /// A browser keeps the last frame when the stream ends, so failures are retried.
+    Showing,
+}
+
+fn after_failed_capture(phase: LivePhase) -> Option<LivePhase> {
+    match phase {
+        LivePhase::Showing => Some(LivePhase::Showing),
+        LivePhase::Opening { failures } => {
+            let failures = failures + 1;
+            (failures < MAX_CAPTURE_FAILURES).then_some(LivePhase::Opening { failures })
+        }
+    }
 }
 
 struct StillFrames {
     cfg: Arc<CymothoaConfig>,
     ticker: Interval,
-    failures: u32,
+    phase: LivePhase,
 }
 
 impl StillFrames {
     async fn next_part(&mut self) -> Option<Bytes> {
-        while self.failures < MAX_CAPTURE_FAILURES {
+        loop {
             self.ticker.tick().await;
-            match capture_frame(screen_target(&self.cfg)).await {
-                Some(frame) => {
-                    self.failures = 0;
-                    return Some(encode_part(frame.mime, &frame.bytes));
-                }
-                None => self.failures += 1,
+            if let Some(frame) = capture_frame(screen_target(&self.cfg)).await {
+                self.phase = LivePhase::Showing;
+                return Some(encode_part(frame.mime, &frame.bytes));
+            }
+            self.phase = after_failed_capture(self.phase)?;
+            if self.phase == LivePhase::Showing {
+                tokio::time::sleep(CAPTURE_RETRY_DELAY).await;
             }
         }
-        None
     }
 }
 
@@ -200,8 +253,44 @@ mod tests {
     #[tokio::test]
     async fn refuses_viewers_beyond_the_slot_limit() {
         let slots = Arc::new(Semaphore::new(0));
-        let resp = live_response(Arc::new(CymothoaConfig::default()), &slots).await;
+        let cfg = Arc::new(CymothoaConfig::default());
+        let resp = live_response(cfg, &slots, std::future::pending()).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn stalled_viewer_frees_its_slot_when_access_ends() {
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&slots).try_acquire_owned().expect("permit");
+        let frames = stream::repeat_with(|| Ok(Bytes::from_static(b"frame"))).boxed();
+        let (tx, mut unread) = mpsc::channel(1);
+        let (revoke, revoked) = tokio::sync::oneshot::channel::<()>();
+        let access_ended = async move {
+            let _ = revoked.await;
+        };
+        let view = tokio::spawn(run_live_view(frames, permit, access_ended, tx));
+        assert!(unread.recv().await.is_some());
+        assert_eq!(slots.available_permits(), 0);
+
+        drop(revoke);
+        let ended = tokio::time::timeout(Duration::from_secs(5), view).await;
+        ended.expect("view ends").expect("view does not panic");
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[test]
+    fn capture_failures_end_the_stream_only_before_the_first_frame() {
+        let mut phase = Some(LivePhase::Opening { failures: 0 });
+        let mut attempts = 0;
+        while let Some(current) = phase {
+            phase = after_failed_capture(current);
+            attempts += 1;
+        }
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            after_failed_capture(LivePhase::Showing),
+            Some(LivePhase::Showing)
+        );
     }
 
     #[tokio::test]

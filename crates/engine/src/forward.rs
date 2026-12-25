@@ -3,19 +3,26 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use bridge::{BridgeHandle, Peer, RpcCall};
-use control::{ForwardNode, ForwardNodeView, MediaConfig, MessageSegment, OutSegment};
-use serde_json::Value;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use bridge::{BridgeHandle, ChatType, Peer, RpcCall};
+use control::{
+    ConversationId, ForwardNode, ForwardNodeView, MessageSegment, MessageView, OutSegment,
+};
+use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::decode::{decode_forward_record, encode_out_elements};
+use crate::decode::{decode_element, decode_forward_record, encode_out_elements, is_chat_record};
 use crate::error::EngineError;
+use crate::ext_commands::{ExtCtx, call_svc, persist_history_item};
+use crate::ext_social::resolve_contacts;
 use crate::host_result::host_rejection;
 use crate::identity::{resolve_uid_to_uin, resolve_uin_to_uid};
 use crate::media::{
-    BRIDGE_REPLY_MARGIN, PreparedOutbound, duration_ms, prepare_outbound_segments,
+    BRIDGE_REPLY_MARGIN, PreparedOutbound, StageBudget, duration_ms, fetch_media, prepare_within,
     relay_outbound_files,
 };
+use crate::peer::{message_peer, peer_json};
 use crate::store::EngineStore;
 
 /// Deepest nesting level expanded inline; deeper cards keep only their id.
@@ -24,8 +31,11 @@ pub const MAX_FORWARD_DEPTH: usize = 8;
 /// Most nodes pulled for one card across all nesting levels.
 pub const MAX_FORWARD_TREE_NODES: usize = 300;
 
-/// Hard cap on custom nodes per multi-forward request.
+/// Hard cap on nodes per multi-forward request, counting nested ones.
 pub const MAX_CUSTOM_FORWARD_NODES: usize = 100;
+
+/// Deepest nesting of cards inside an outgoing card.
+const MAX_OUTGOING_CARD_DEPTH: usize = 3;
 
 /// Time allowed to expand all cards of an inbound message before it is published.
 pub const INLINE_FORWARD_BUDGET: Duration = Duration::from_secs(15);
@@ -34,6 +44,9 @@ pub const INLINE_FORWARD_BUDGET: Duration = Duration::from_secs(15);
 pub const MAX_INLINE_FORWARD_BYTES: usize = 1024 * 1024;
 
 const FORWARD_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long both bridges wait for the host to confirm a forwarded card.
+const CARD_CONFIRM_WAIT: Duration = Duration::from_secs(15);
 
 /// Host coordinates of a forward card: `root_msg_id` is the stored message, `parent_msg_id` the record holding the card.
 #[derive(Debug, Clone)]
@@ -310,131 +323,405 @@ fn into_msg_list(raw: Value) -> Vec<Value> {
     }
 }
 
-enum PreparedNode {
-    Existing { message_id: i32 },
-    Custom(PreparedOutbound),
+enum PlannedNode<'a> {
+    Stored(i32),
+    Custom(&'a [OutSegment]),
+    /// Index of the level that becomes this card.
+    Card(usize),
 }
 
-/// Stages custom nodes into self-chat, forwards to dst, and cleans up staged messages.
-pub async fn send_custom_forward(
-    store: &EngineStore,
-    bridge: &BridgeHandle,
-    media_cfg: &MediaConfig,
-    self_peer: &Peer,
+struct StoredNode {
+    msg: MessageView,
+    peer: Peer,
+}
+
+impl StoredNode {
+    fn native_id(&self) -> String {
+        self.msg.native_msg_id.to_string()
+    }
+}
+
+/// Elements ready to send to the self chat, with the staged files they point at.
+struct Draft {
+    elements: Vec<Value>,
+    media: PreparedOutbound,
+}
+
+enum ReadyNode {
+    InSelfChat(String),
+    Draft(Box<Draft>),
+    Card(usize),
+}
+
+enum ReadyLevel {
+    Direct { src: Peer, msg_ids: Vec<String> },
+    Staged(Vec<ReadyNode>),
+}
+
+/// Sends `nodes` to `dst` as one card, drafting in the self chat what no single chat already holds.
+pub(crate) async fn send_custom_forward(
+    ctx: &ExtCtx<'_>,
     dst: &Peer,
     nodes: &[ForwardNode],
+    self_uid: &str,
 ) -> Result<Option<Value>, EngineError> {
+    let mut planned = Vec::new();
+    plan_level(nodes, 0, &mut planned)?;
+    let total: usize = planned.iter().map(Vec::len).sum();
+    if total > MAX_CUSTOM_FORWARD_NODES {
+        return Err(EngineError::ForwardNodesExceeded(total));
+    }
+    let self_peer = Peer {
+        chat_type: ChatType::C2c,
+        peer_uid: self_uid.into(),
+        guild_id: String::new(),
+    };
+    let stored = resolve_stored_nodes(ctx, &planned).await?;
+    let mut budget = StageBudget::per_request(ctx.media_cfg);
+    let mut levels = Vec::with_capacity(planned.len());
+    for level in &planned {
+        levels.push(prepare_level(ctx, &self_peer, level, &stored, &mut budget).await?);
+    }
+
+    let mut staging = Staging {
+        ctx,
+        self_peer,
+        drafts: Vec::new(),
+    };
+    let sent = staging.forward(&levels, dst).await;
+    staging.recall_drafts().await;
+    Ok(sent?.get("raw").cloned())
+}
+
+/// Pushes inner cards before the level holding them, so the outermost level comes last.
+fn plan_level<'a>(
+    nodes: &'a [ForwardNode],
+    depth: usize,
+    levels: &mut Vec<Vec<PlannedNode<'a>>>,
+) -> Result<usize, EngineError> {
     if nodes.is_empty() {
         return Err(EngineError::Decode("forward node list is empty".into()));
     }
-    if nodes.len() > MAX_CUSTOM_FORWARD_NODES {
-        return Err(EngineError::ForwardNodesExceeded(nodes.len()));
+    if depth > MAX_OUTGOING_CARD_DEPTH {
+        return Err(EngineError::Decode(format!(
+            "forward nodes nest deeper than {MAX_OUTGOING_CARD_DEPTH} levels"
+        )));
     }
-    let prepared_nodes = prepare_forward_nodes(nodes, media_cfg).await?;
-
-    let mut staged_self_ids = Vec::new();
-    let mut forward_ids = Vec::with_capacity(prepared_nodes.len());
-
-    for node in &prepared_nodes {
-        match stage_single_node(store, bridge, self_peer, node).await {
-            Ok((msg_id, is_staged)) => {
-                if is_staged {
-                    staged_self_ids.push(msg_id.clone());
-                }
-                forward_ids.push(msg_id);
-            }
-            Err(err) => {
-                rollback_staged(bridge, self_peer, &staged_self_ids).await;
-                return Err(err);
-            }
-        }
-    }
-
-    let send_res = bridge
-        .call(
-            RpcCall::MultiForward {
-                src: self_peer.clone(),
-                dst: dst.clone(),
-                msg_ids: forward_ids,
-            },
-            FORWARD_RPC_TIMEOUT,
-        )
-        .await;
-    rollback_staged(bridge, self_peer, &staged_self_ids).await;
-    let reply = send_res?;
-    Ok(reply.get("raw").cloned())
-}
-
-async fn prepare_forward_nodes(
-    nodes: &[ForwardNode],
-    media_cfg: &MediaConfig,
-) -> Result<Vec<PreparedNode>, EngineError> {
-    let mut out = Vec::with_capacity(nodes.len());
+    let mut level = Vec::with_capacity(nodes.len());
     for node in nodes {
-        match node {
-            ForwardNode::Existing { message_id } => out.push(PreparedNode::Existing {
-                message_id: *message_id,
-            }),
-            ForwardNode::Custom { content } => {
-                let prepared = prepare_outbound_segments(content, media_cfg).await?;
-                out.push(PreparedNode::Custom(prepared));
+        level.push(match node {
+            ForwardNode::Existing { message_id } => PlannedNode::Stored(*message_id),
+            ForwardNode::Custom { content } => PlannedNode::Custom(content),
+            ForwardNode::Nested { nodes } => {
+                PlannedNode::Card(plan_level(nodes, depth + 1, levels)?)
             }
-        }
+        });
     }
-    Ok(out)
+    levels.push(level);
+    Ok(levels.len() - 1)
 }
 
-async fn stage_single_node(
-    store: &EngineStore,
-    bridge: &BridgeHandle,
+async fn resolve_stored_nodes(
+    ctx: &ExtCtx<'_>,
+    levels: &[Vec<PlannedNode<'_>>],
+) -> Result<HashMap<i32, StoredNode>, EngineError> {
+    let mut stored = HashMap::new();
+    for node in levels.iter().flatten() {
+        let PlannedNode::Stored(id) = node else {
+            continue;
+        };
+        let msg = ctx
+            .store
+            .messages()
+            .get_by_onebot_id(*id)?
+            .ok_or_else(|| EngineError::NotFound(format!("message {id}")))?;
+        let peer = message_peer(ctx.store, ctx.bridge, &msg)
+            .await
+            .ok_or_else(|| EngineError::NotReady(format!("chat of message {id} unresolved")))?;
+        stored.insert(*id, StoredNode { msg, peer });
+    }
+    Ok(stored)
+}
+
+async fn prepare_level(
+    ctx: &ExtCtx<'_>,
     self_peer: &Peer,
-    node: &PreparedNode,
-) -> Result<(String, bool), EngineError> {
-    match node {
-        PreparedNode::Existing { message_id } => {
-            let msg = store
-                .messages()
-                .get_by_onebot_id(*message_id)?
-                .ok_or_else(|| EngineError::NotFound(format!("message {message_id}")))?;
-            if msg.sender_uid != self_peer.peer_uid {
-                return Err(EngineError::Decode(
-                    "existing node must belong to self-chat peer".into(),
-                ));
+    level: &[PlannedNode<'_>],
+    stored: &HashMap<i32, StoredNode>,
+    budget: &mut StageBudget,
+) -> Result<ReadyLevel, EngineError> {
+    if let Some(direct) = common_source(level, stored) {
+        return Ok(direct);
+    }
+    let mut nodes = Vec::with_capacity(level.len());
+    for node in level {
+        nodes.push(match node {
+            PlannedNode::Card(inner) => ReadyNode::Card(*inner),
+            PlannedNode::Stored(id) if stored[id].peer == *self_peer => {
+                ReadyNode::InSelfChat(stored[id].native_id())
             }
-            Ok((msg.native_msg_id.to_string(), false))
+            PlannedNode::Stored(id) => {
+                ReadyNode::Draft(Box::new(clone_draft(ctx, &stored[id], budget).await?))
+            }
+            PlannedNode::Custom(content) => {
+                ReadyNode::Draft(Box::new(custom_draft(ctx, content, budget).await?))
+            }
+        });
+    }
+    Ok(ReadyLevel::Staged(nodes))
+}
+
+fn common_source(
+    level: &[PlannedNode<'_>],
+    stored: &HashMap<i32, StoredNode>,
+) -> Option<ReadyLevel> {
+    let mut src = None;
+    let mut msg_ids = Vec::with_capacity(level.len());
+    for node in level {
+        let PlannedNode::Stored(id) = node else {
+            return None;
+        };
+        let source = stored.get(id)?;
+        if *src.get_or_insert(&source.peer) != &source.peer {
+            return None;
         }
-        PreparedNode::Custom(prepared) => {
-            let (reply_id, uid_map) = resolve_node_refs(store, bridge, &prepared.segments).await;
-            let mut elements = encode_out_elements(
-                &prepared.segments,
-                reply_id,
-                &uid_map,
-                &prepared.image_meta,
-                &prepared.video_meta,
-                &prepared.record_secs,
-            );
-            relay_outbound_files(bridge, &mut elements).await?;
-            let wait = prepared.send_wait(FORWARD_RPC_TIMEOUT);
-            let call = RpcCall::SendMsg {
-                peer: self_peer.clone(),
-                elements,
-                wait_ms: duration_ms(wait),
-            };
-            let data = bridge.call(call, wait + BRIDGE_REPLY_MARGIN).await?;
-            let status = data.get("sendStatus").and_then(Value::as_i64).unwrap_or(-1);
-            if status != 2 {
-                return Err(EngineError::Decode(format!(
-                    "staged send not confirmed (status={status})"
-                )));
-            }
-            let id = data
-                .get("msgId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| EngineError::Decode("staged send missing msgId".into()))?;
-            Ok((id.to_string(), true))
+        msg_ids.push(source.native_id());
+    }
+    let src = src?.clone();
+    Some(ReadyLevel::Direct { src, msg_ids })
+}
+
+async fn custom_draft(
+    ctx: &ExtCtx<'_>,
+    content: &[OutSegment],
+    budget: &mut StageBudget,
+) -> Result<Draft, EngineError> {
+    let content = resolve_contacts(ctx.bridge, content).await?;
+    let media = prepare_within(&content, ctx.media_cfg, budget).await?;
+    let (reply_id, uid_map) = resolve_node_refs(ctx.store, ctx.bridge, &media.segments).await;
+    let elements = encode_prepared(&media, reply_id, &uid_map)?;
+    Ok(Draft { elements, media })
+}
+
+/// Copies a stored message, staging its media again because both bridges only send local files.
+async fn clone_draft(
+    ctx: &ExtCtx<'_>,
+    source: &StoredNode,
+    budget: &mut StageBudget,
+) -> Result<Draft, EngineError> {
+    let mut elements = host_elements(ctx.bridge, source).await?;
+    let mut uploads = Vec::new();
+    let mut slots = Vec::new();
+    for (slot, element) in elements.iter().enumerate() {
+        if let Some(upload) = media_upload(ctx, &source.msg, element).await? {
+            uploads.push(upload);
+            slots.push(slot);
         }
     }
+    let media = prepare_within(&uploads, ctx.media_cfg, budget).await?;
+    let encoded = encode_prepared(&media, None, &HashMap::new())?;
+    for (slot, element) in slots.into_iter().zip(encoded) {
+        elements[slot] = element;
+    }
+    Ok(Draft { elements, media })
+}
+
+async fn host_elements(
+    bridge: &BridgeHandle,
+    source: &StoredNode,
+) -> Result<Vec<Value>, EngineError> {
+    let args = vec![peer_json(&source.peer), json!([source.native_id()])];
+    let reply = call_svc(bridge, "msg", "getMsgsByMsgId", args).await?;
+    if let Some(reason) = host_rejection(&reply) {
+        return Err(EngineError::HostRejected(reason));
+    }
+    let record = reply
+        .pointer("/msgList/0")
+        .filter(|record| is_chat_record(record));
+    let elements = record
+        .and_then(|record| record.get("elements")?.as_array())
+        .filter(|elements| !elements.is_empty());
+    elements.cloned().ok_or_else(|| {
+        EngineError::NotFound(format!("message {} on the host", source.msg.onebot_id))
+    })
+}
+
+async fn media_upload(
+    ctx: &ExtCtx<'_>,
+    msg: &MessageView,
+    element: &Value,
+) -> Result<Option<OutSegment>, EngineError> {
+    let upload = match decode_element(element, msg.native_msg_id) {
+        Some(MessageSegment::Image {
+            element_id,
+            summary,
+            sub_type,
+            ..
+        }) => OutSegment::Image {
+            path_or_url: inline_media(ctx, msg, &element_id).await?,
+            summary,
+            sub_type,
+        },
+        Some(MessageSegment::File {
+            element_id,
+            file_name,
+            ..
+        }) => OutSegment::File {
+            path: inline_media(ctx, msg, &element_id).await?,
+            name: Some(file_name),
+        },
+        Some(MessageSegment::Record { element_id, .. }) => OutSegment::Record {
+            path_or_url: inline_media(ctx, msg, &element_id).await?,
+        },
+        Some(MessageSegment::Video { element_id, .. }) => OutSegment::Video {
+            path_or_url: inline_media(ctx, msg, &element_id).await?,
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(upload))
+}
+
+async fn inline_media(
+    ctx: &ExtCtx<'_>,
+    msg: &MessageView,
+    element_id: &str,
+) -> Result<String, EngineError> {
+    let media = fetch_media(ctx.store, ctx.bridge, ctx.media_cfg, msg, element_id).await?;
+    let bytes = tokio::fs::read(&media.local_path).await?;
+    Ok(format!("base64://{}", B64.encode(bytes)))
+}
+
+fn encode_prepared(
+    media: &PreparedOutbound,
+    reply_id: Option<u64>,
+    uid_map: &HashMap<u64, String>,
+) -> Result<Vec<Value>, EngineError> {
+    encode_out_elements(
+        &media.segments,
+        reply_id,
+        uid_map,
+        &media.image_meta,
+        &media.video_meta,
+        &media.record_secs,
+    )
+}
+
+/// Tracks what one forward sent to the self chat, so that all of it is recalled.
+struct Staging<'a> {
+    ctx: &'a ExtCtx<'a>,
+    self_peer: Peer,
+    drafts: Vec<String>,
+}
+
+impl Staging<'_> {
+    async fn forward(&mut self, levels: &[ReadyLevel], dst: &Peer) -> Result<Value, EngineError> {
+        let Some((outermost, inner)) = levels.split_last() else {
+            return Err(EngineError::Decode("forward node list is empty".into()));
+        };
+        let self_peer = self.self_peer.clone();
+        let mut cards = Vec::with_capacity(inner.len());
+        for level in inner {
+            let reply = self.forward_level(level, &cards, &self_peer).await?;
+            cards.push(self.keep_draft(&reply).await?);
+        }
+        self.forward_level(outermost, &cards, dst).await
+    }
+
+    async fn forward_level(
+        &mut self,
+        level: &ReadyLevel,
+        cards: &[String],
+        dst: &Peer,
+    ) -> Result<Value, EngineError> {
+        let (src, msg_ids) = match level {
+            ReadyLevel::Direct { src, msg_ids } => (src.clone(), msg_ids.clone()),
+            ReadyLevel::Staged(nodes) => {
+                let staged = self.stage(nodes, cards).await?;
+                (self.self_peer.clone(), staged)
+            }
+        };
+        let call = RpcCall::MultiForward {
+            src,
+            dst: dst.clone(),
+            msg_ids,
+        };
+        let limit = CARD_CONFIRM_WAIT + BRIDGE_REPLY_MARGIN;
+        Ok(self.ctx.bridge.call(call, limit).await?)
+    }
+
+    async fn stage(
+        &mut self,
+        nodes: &[ReadyNode],
+        cards: &[String],
+    ) -> Result<Vec<String>, EngineError> {
+        let mut msg_ids = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            msg_ids.push(match node {
+                ReadyNode::InSelfChat(id) => id.clone(),
+                ReadyNode::Card(level) => cards[*level].clone(),
+                ReadyNode::Draft(draft) => {
+                    let reply = self.send_draft(draft).await?;
+                    self.keep_draft(&reply).await?
+                }
+            });
+        }
+        Ok(msg_ids)
+    }
+
+    async fn send_draft(&self, draft: &Draft) -> Result<Value, EngineError> {
+        let mut elements = draft.elements.clone();
+        relay_outbound_files(self.ctx.bridge, &mut elements).await?;
+        let wait = draft.media.send_wait(FORWARD_RPC_TIMEOUT);
+        let call = RpcCall::SendMsg {
+            peer: self.self_peer.clone(),
+            elements,
+            wait_ms: duration_ms(wait),
+        };
+        let limit = wait + BRIDGE_REPLY_MARGIN;
+        Ok(self.ctx.bridge.call(call, limit).await?)
+    }
+
+    /// Stores the draft, because only a stored message can be marked recalled in advance.
+    async fn keep_draft(&mut self, reply: &Value) -> Result<String, EngineError> {
+        let id = confirmed_msg_id(reply)?;
+        self.drafts.push(id.clone());
+        if let (Some(uin), Some(raw)) = (self.ctx.self_uin, reply.get("raw")) {
+            let self_chat = ConversationId::Private { uin };
+            persist_history_item(self.ctx.store, self.ctx.bridge, self_chat, raw).await;
+        }
+        Ok(id)
+    }
+
+    /// Marks the drafts recalled first, so the host's recall push finds nothing left to report.
+    async fn recall_drafts(self) {
+        if self.drafts.is_empty() {
+            return;
+        }
+        for native_id in self.drafts.iter().filter_map(|id| id.parse().ok()) {
+            let _ = self.ctx.store.messages().mark_recalled(native_id);
+        }
+        let call = RpcCall::RecallMsg {
+            peer: self.self_peer,
+            msg_ids: self.drafts,
+        };
+        let _ = self.ctx.bridge.call(call, FORWARD_RPC_TIMEOUT).await;
+    }
+}
+
+fn confirmed_msg_id(reply: &Value) -> Result<String, EngineError> {
+    let status = reply.get("sendStatus").and_then(Value::as_i64);
+    if status != Some(2) {
+        return Err(EngineError::Decode(format!(
+            "staged send not confirmed (status={})",
+            status.unwrap_or(-1)
+        )));
+    }
+    reply
+        .get("msgId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| EngineError::Decode("staged send missing msgId".into()))
 }
 
 async fn resolve_node_refs(
@@ -465,32 +752,19 @@ async fn resolve_node_refs(
     (reply_id, uid_map)
 }
 
-async fn rollback_staged(bridge: &BridgeHandle, self_peer: &Peer, staged_ids: &[String]) {
-    if staged_ids.is_empty() {
-        return;
-    }
-    let _ = bridge
-        .call(
-            RpcCall::RecallMsg {
-                peer: self_peer.clone(),
-                msg_ids: staged_ids.to_vec(),
-            },
-            FORWARD_RPC_TIMEOUT,
-        )
-        .await;
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use bridge::{BridgeEvent, BridgeFrame, BridgeServer, ChatType, RpcReply};
-    use serde_json::json;
+    use bridge::{BridgeEvent, BridgeFrame, BridgeServer, RpcReply};
+    use control::{MediaConfig, MediaView};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
+    use tokio::task::JoinHandle;
 
     use super::*;
+    use crate::media::tests::{RpcLog, rpc_bridge, split_dirs};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -719,29 +993,283 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    fn group_peer(group_id: &str) -> Peer {
+        Peer {
+            chat_type: ChatType::Group,
+            peer_uid: group_id.into(),
+            guild_id: String::new(),
+        }
+    }
+
+    fn self_ctx<'a>(
+        store: &'a EngineStore,
+        bridge: &'a BridgeHandle,
+        media_cfg: &'a MediaConfig,
+    ) -> ExtCtx<'a> {
+        ExtCtx {
+            store,
+            bridge,
+            media_cfg,
+            self_uid: Some("u_self"),
+            self_uin: Some(10001),
+            self_nick: "Bot",
+        }
+    }
+
+    struct SendFixture {
+        base: PathBuf,
+        media_cfg: MediaConfig,
+        store: EngineStore,
+        bridge: BridgeHandle,
+        log: RpcLog,
+        tasks: Vec<JoinHandle<()>>,
+    }
+
+    impl Drop for SendFixture {
+        fn drop(&mut self) {
+            self.tasks.iter().for_each(JoinHandle::abort);
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    impl SendFixture {
+        async fn new(label: &str) -> Self {
+            let (base, media_cfg) = split_dirs(label);
+            let store = EngineStore::open(&base.join("engine.redb")).expect("open");
+            let (bridge, log, tasks) = rpc_bridge(label, drafting_host).await;
+            Self {
+                base,
+                media_cfg,
+                store,
+                bridge,
+                log,
+                tasks,
+            }
+        }
+
+        fn stored_in_group(&self, group_id: u64, native_msg_id: u64) -> ForwardNode {
+            let mut msg = owner_of(native_msg_id, vec![]);
+            msg.conversation = ConversationId::Group { group_id };
+            let view = self.store.messages().save(&msg).expect("save");
+            ForwardNode::Existing {
+                message_id: view.onebot_id,
+            }
+        }
+
+        async fn send(&self, nodes: &[ForwardNode]) -> Result<Option<Value>, EngineError> {
+            let ctx = self_ctx(&self.store, &self.bridge, &self.media_cfg);
+            send_custom_forward(&ctx, &group_peer("2"), nodes, "u_self").await
+        }
+
+        fn calls(&self) -> Vec<RpcCall> {
+            self.log.lock().expect("log").clone()
+        }
+
+        fn cards(&self) -> Vec<RpcCall> {
+            let mut calls = self.calls();
+            calls.retain(|call| matches!(call, RpcCall::MultiForward { .. }));
+            calls
+        }
+    }
+
+    fn self_chat() -> Peer {
+        Peer {
+            chat_type: ChatType::C2c,
+            peer_uid: "u_self".into(),
+            guild_id: String::new(),
+        }
+    }
+
+    fn sent_card(src: Peer, dst: Peer, msg_ids: &[&str]) -> RpcCall {
+        RpcCall::MultiForward {
+            src,
+            dst,
+            msg_ids: msg_ids.iter().map(|id| (*id).into()).collect(),
+        }
+    }
+
+    fn text_node(text: &str) -> ForwardNode {
+        ForwardNode::Custom {
+            content: vec![OutSegment::Text { text: text.into() }],
+        }
+    }
+
+    fn self_chat_reply(msg_id: &str) -> Value {
+        let raw = json!({
+            "msgId": msg_id, "chatType": 1, "peerUid": "u_self", "senderUid": "u_self",
+            "senderUin": "10001", "msgTime": "1700000000", "sendStatus": 2,
+            "elements": [{ "elementType": 1, "textElement": { "content": "x", "atType": 0 } }],
+        });
+        json!({ "msgId": msg_id, "sendStatus": 2, "raw": raw })
+    }
+
+    /// Host that names each draft after its text; the text of group message N is `70N`.
+    fn drafting_host(call: &RpcCall) -> Value {
+        match call {
+            RpcCall::SendMsg { elements, .. } => {
+                let mut texts = elements
+                    .iter()
+                    .filter_map(|el| el["textElement"]["content"].as_str());
+                self_chat_reply(texts.next().expect("draft text"))
+            }
+            RpcCall::MultiForward { dst, .. } => match dst.peer_uid.as_str() {
+                "u_self" => self_chat_reply("7100"),
+                _ => self_chat_reply("7200"),
+            },
+            RpcCall::WriteFile { .. } => json!({ "path": "/host/copy.bin" }),
+            RpcCall::ServiceCall { fn_name, args, .. } if fn_name == "getMsgsByMsgId" => {
+                let asked = args[1][0].as_str().expect("message id");
+                let mut record = text_record(asked, format!("70{asked}"));
+                if asked == "12" {
+                    let picture = json!({ "elementType": 2, "elementId": "p1",
+                        "picElement": { "sourcePath": "/gone.png", "fileUuid": "group-only" } });
+                    record["elements"]
+                        .as_array_mut()
+                        .expect("elements")
+                        .insert(0, picture);
+                }
+                json!({ "result": 0, "msgList": [record] })
+            }
+            _ => json!({}),
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_nodes_of_one_chat_are_forwarded_from_there() {
+        let fx = SendFixture::new("fwd_direct").await;
+        let nodes = [fx.stored_in_group(1, 11), fx.stored_in_group(1, 12)];
+        fx.send(&nodes).await.expect("forward");
+        let expected = sent_card(group_peer("1"), group_peer("2"), &["11", "12"]);
+        assert_eq!(fx.calls(), [expected]);
+    }
+
+    #[tokio::test]
+    async fn stored_nodes_of_two_chats_are_cloned_into_the_self_chat() {
+        let fx = SendFixture::new("fwd_two_chats").await;
+        let nodes = [fx.stored_in_group(1, 11), fx.stored_in_group(3, 13)];
+        fx.send(&nodes).await.expect("forward");
+        let expected = sent_card(self_chat(), group_peer("2"), &["7011", "7013"]);
+        assert_eq!(fx.cards(), [expected]);
+    }
+
+    #[tokio::test]
+    async fn mixed_nodes_are_drafted_in_order_and_recalled_without_a_notice() {
+        let fx = SendFixture::new("fwd_mixed").await;
+        let nodes = [
+            fx.stored_in_group(1, 11),
+            text_node("7001"),
+            ForwardNode::Nested {
+                nodes: vec![text_node("7002")],
+            },
+        ];
+        fx.send(&nodes).await.expect("forward");
+
+        let inner = sent_card(self_chat(), self_chat(), &["7002"]);
+        let outer = sent_card(self_chat(), group_peer("2"), &["7011", "7001", "7100"]);
+        assert_eq!(fx.cards(), [inner, outer]);
+
+        let Some(RpcCall::RecallMsg { msg_ids, .. }) = fx.calls().pop() else {
+            panic!("drafts must be recalled last");
+        };
+        assert_eq!(msg_ids, ["7002", "7100", "7011", "7001"]);
+        for draft in [7001, 7002, 7011, 7100] {
+            let messages = fx.store.messages();
+            let known = messages.onebot_id_for_native(draft).expect("lookup");
+            assert!(known.is_some(), "draft {draft} is stored");
+            let transition = messages.mark_recalled(draft).expect("mark");
+            assert!(transition.is_none(), "draft {draft} is already recalled");
+        }
+    }
+
+    #[tokio::test]
+    async fn cloned_media_is_sent_from_a_fresh_copy() {
+        let fx = SendFixture::new("fwd_clone_media").await;
+        let picture = MessageSegment::Image {
+            element_id: "p1".into(),
+            file_name: "a.png".into(),
+            path: None,
+            md5: None,
+            size: 6,
+            is_gif: false,
+            summary: None,
+            sub_type: None,
+        };
+        let msg = owner_of(12, vec![picture]);
+        let view = fx.store.messages().save(&msg).expect("save");
+        let cache_dir = fx.media_cfg.cache_dir.as_deref().expect("cache dir");
+        let cached = std::fs::canonicalize(cache_dir)
+            .expect("canonical cache")
+            .join("12_p1.bin");
+        std::fs::write(&cached, b"pixels").expect("cache file");
+        let media = MediaView {
+            native_msg_id: 12,
+            element_id: "p1".into(),
+            file_name: "a.png".into(),
+            local_path: cached.to_string_lossy().into_owned(),
+            size: 6,
+            sha256: None,
+            md5: None,
+        };
+        fx.store.media().save(&media).expect("cache row");
+
+        let stored = ForwardNode::Existing {
+            message_id: view.onebot_id,
+        };
+        fx.send(&[stored, text_node("7001")])
+            .await
+            .expect("forward");
+
+        let calls = fx.calls();
+        let clone = calls.iter().find_map(|call| match call {
+            RpcCall::SendMsg { elements, .. } => Some(elements),
+            _ => None,
+        });
+        let clone = clone.expect("clone sent");
+        assert_eq!(clone[0]["picElement"]["sourcePath"], "/host/copy.bin");
+        assert!(clone[0]["picElement"].get("fileUuid").is_none());
+        assert_eq!(clone[1]["textElement"]["content"], "7012");
+        let relayed = calls.iter().find_map(|call| match call {
+            RpcCall::WriteFile { data, .. } => Some(data.as_str()),
+            _ => None,
+        });
+        assert_eq!(relayed, Some("cGl4ZWxz"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_stored_node_fails_before_any_rpc() {
+        let fx = SendFixture::new("fwd_unknown").await;
+        let unknown = ForwardNode::Existing { message_id: 404 };
+        let err = fx.send(&[text_node("7001"), unknown]).await;
+        assert!(matches!(err, Err(EngineError::NotFound(_))));
+        assert!(fx.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cards_nest_three_levels_deep_at_most() {
+        let fx = SendFixture::new("fwd_depth").await;
+        let nest = |nodes: Vec<ForwardNode>| vec![ForwardNode::Nested { nodes }];
+        let three_deep = nest(nest(nest(vec![text_node("7001")])));
+        fx.send(&three_deep).await.expect("three levels");
+        let sent = fx.calls().len();
+        assert!(fx.send(&nest(three_deep)).await.is_err());
+        assert_eq!(fx.calls().len(), sent);
+    }
+
     #[tokio::test]
     async fn custom_forward_rejects_over_100_nodes_before_rpc() {
         let sock = sock_path("cap100");
         let db = std::env::temp_dir().join(format!("cym_fwd_cap_{}.redb", std::process::id()));
         let store = EngineStore::open(&db).expect("open");
         let (_server, handle, _events) = BridgeServer::bind(&sock).expect("bind");
-        let peer = Peer {
-            chat_type: ChatType::C2c,
-            peer_uid: "u_self".into(),
-            guild_id: String::new(),
-        };
-        let nodes = vec![ForwardNode::Custom { content: vec![] }; MAX_CUSTOM_FORWARD_NODES + 1];
+        let media_cfg = MediaConfig::default();
+        let nodes = [ForwardNode::Nested {
+            nodes: vec![ForwardNode::Custom { content: vec![] }; 100],
+        }];
 
-        let err = send_custom_forward(
-            &store,
-            &handle,
-            &MediaConfig::default(),
-            &peer,
-            &peer,
-            &nodes,
-        )
-        .await
-        .expect_err("over 100 nodes must fail closed");
+        let ctx = self_ctx(&store, &handle, &media_cfg);
+        let err = send_custom_forward(&ctx, &group_peer("2"), &nodes, "u_self")
+            .await
+            .expect_err("over 100 nodes must fail closed");
         assert!(matches!(err, EngineError::ForwardNodesExceeded(101)));
         let _ = std::fs::remove_file(&db);
     }
@@ -767,24 +1295,13 @@ mod tests {
         let rec_clone = std::sync::Arc::clone(&recalled);
         let mock = tokio::spawn(serve_mock_rollback(r, w, rec_clone));
 
-        let peer = Peer {
-            chat_type: ChatType::C2c,
-            peer_uid: "u_self".into(),
-            guild_id: String::new(),
-        };
         let nodes = vec![
             ForwardNode::Custom { content: vec![] },
             ForwardNode::Custom { content: vec![] },
         ];
-        let err = send_custom_forward(
-            &store,
-            &handle,
-            &MediaConfig::default(),
-            &peer,
-            &peer,
-            &nodes,
-        )
-        .await;
+        let media_cfg = MediaConfig::default();
+        let ctx = self_ctx(&store, &handle, &media_cfg);
+        let err = send_custom_forward(&ctx, &group_peer("2"), &nodes, "u_self").await;
         assert!(err.is_err());
         assert_eq!(
             *recalled.lock().expect("lock"),

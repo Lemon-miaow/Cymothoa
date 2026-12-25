@@ -5,16 +5,18 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
+use crate::actions::{AccountAction, GroupExtAction, MessageAction};
+use crate::extra_actions::{ChatToolAction, GroupSettingAction, StreamAction, TransferAction};
 use crate::protocol::{
     ControlCommand, ControlData, ControlError, ControlEvent, ControlFrame, ControlReply,
     ControlRequest,
 };
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(45);
-const SEND_REPLY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const FILE_REPLY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Maximum allowed bytes for a single control NDJSON line.
-pub const MAX_CONTROL_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum bytes of one control NDJSON line; leaves room for a 50 MiB file as base64.
+pub const MAX_CONTROL_LINE_BYTES: usize = 72 * 1024 * 1024;
 
 /// Streaming subscription handle yielding live and replayed control events.
 pub struct ControlEventStream {
@@ -59,18 +61,8 @@ impl ControlClient {
     }
 
     pub async fn request(&self, command: ControlCommand) -> Result<ControlData, ControlError> {
-        let mut stream = timeout(self.timeout, UnixStream::connect(&self.sock_path))
-            .await
-            .map_err(|_| ControlError::Timeout)??;
-
         let reply_wait = reply_timeout(self.timeout, &command);
-        let req = ControlRequest { id: 1, command };
-        let mut line = serde_json::to_string(&req)?;
-        line.push('\n');
-        stream.write_all(line.as_bytes()).await?;
-        stream.flush().await?;
-
-        let mut reader = BufReader::new(stream);
+        let mut reader = BufReader::new(self.send(command).await?);
         let resp_line = timeout(
             reply_wait,
             read_bounded_line(&mut reader, MAX_CONTROL_LINE_BYTES),
@@ -97,29 +89,56 @@ impl ControlClient {
         &self,
         after_onebot_id: Option<i32>,
     ) -> Result<ControlEventStream, ControlError> {
-        let mut stream = timeout(self.timeout, UnixStream::connect(&self.sock_path))
+        let command = ControlCommand::SubscribeEvents { after_onebot_id };
+        Ok(ControlEventStream {
+            reader: BufReader::new(self.send(command).await?),
+        })
+    }
+
+    async fn send(&self, command: ControlCommand) -> Result<UnixStream, ControlError> {
+        let line = encode_request(command)?;
+        let stream = timeout(self.timeout, deliver(&self.sock_path, &line))
             .await
             .map_err(|_| ControlError::Timeout)??;
-        let req = ControlRequest {
-            id: 1,
-            command: ControlCommand::SubscribeEvents { after_onebot_id },
-        };
-        let mut line = serde_json::to_string(&req)?;
-        line.push('\n');
-        stream.write_all(line.as_bytes()).await?;
-        stream.flush().await?;
-        Ok(ControlEventStream {
-            reader: BufReader::new(stream),
-        })
+        Ok(stream)
     }
 }
 
-// The engine bounds send waits by queue position and upload size.
+fn encode_request(command: ControlCommand) -> Result<String, ControlError> {
+    let mut line = serde_json::to_string(&ControlRequest { id: 1, command })?;
+    if line.len() > MAX_CONTROL_LINE_BYTES {
+        return Err(ControlError::LineTooLong(line.len()));
+    }
+    line.push('\n');
+    Ok(line)
+}
+
+async fn deliver(sock_path: &Path, line: &str) -> std::io::Result<UnixStream> {
+    let mut stream = UnixStream::connect(sock_path).await?;
+    stream.write_all(line.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(stream)
+}
+
+// Commands that move whole files wait on queue position and transfer size, which the engine bounds.
 fn reply_timeout(default: Duration, command: &ControlCommand) -> Duration {
     match command {
         ControlCommand::SendMessage { .. }
         | ControlCommand::SendForwardMessage { .. }
-        | ControlCommand::UploadFile { .. } => SEND_REPLY_TIMEOUT.max(default),
+        | ControlCommand::UploadFile { .. }
+        | ControlCommand::GetMedia { .. }
+        | ControlCommand::GetMediaByFile { .. }
+        | ControlCommand::MessageExt(MessageAction::OcrImage { .. })
+        | ControlCommand::Account(AccountAction::SetSelfAvatar { .. })
+        | ControlCommand::GroupExt(GroupExtAction::SendNotice { image: Some(_), .. })
+        | ControlCommand::GroupSetting(GroupSettingAction::SetPortrait { .. })
+        | ControlCommand::ChatTool(ChatToolAction::AddCustomFace { .. })
+        | ControlCommand::Stream(StreamAction::Complete { .. })
+        | ControlCommand::Transfer(
+            TransferAction::CreateFlashTask { .. }
+            | TransferAction::SendOnlineFile { .. }
+            | TransferAction::SendOnlineFolder { .. },
+        ) => FILE_REPLY_TIMEOUT.max(default),
         _ => default,
     }
 }
@@ -168,4 +187,69 @@ fn finish_bounded_line(mut buf: Vec<u8>, end: LineEnd) -> Result<Option<String>,
     let text = String::from_utf8(buf)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok(Some(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ConversationId, OutSegment};
+
+    fn base64_image(file_bytes: usize) -> ControlCommand {
+        let encoded = "A".repeat(file_bytes.div_ceil(3) * 4);
+        ControlCommand::SendMessage {
+            conversation: ConversationId::Group { group_id: 1 },
+            segments: vec![OutSegment::Image {
+                path_or_url: format!("base64://{encoded}"),
+                summary: None,
+                sub_type: None,
+            }],
+            temp_group_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_requests_fail_before_the_socket_is_touched() {
+        let client = ControlClient::new("/tmp/nonexistent_cym_client.sock");
+        let fits = client.request(base64_image(50 * 1024 * 1024)).await;
+        assert!(matches!(fits, Err(ControlError::Io(_))));
+        let oversized = client.request(base64_image(55 * 1024 * 1024)).await;
+        assert!(matches!(oversized, Err(ControlError::LineTooLong(_))));
+    }
+
+    #[test]
+    fn commands_that_stage_files_outwait_a_plain_rpc() {
+        let plain = Duration::from_secs(45);
+        let source = || "https://example.com/a.png".to_owned();
+        let notice = |image| {
+            ControlCommand::GroupExt(GroupExtAction::SendNotice {
+                group_id: 1,
+                content: "hi".into(),
+                image,
+                pinned: false,
+                confirm_required: true,
+            })
+        };
+        for command in [
+            notice(Some(source())),
+            ControlCommand::Account(AccountAction::SetSelfAvatar {
+                path_or_url: source(),
+            }),
+            ControlCommand::GroupSetting(GroupSettingAction::SetPortrait {
+                group_id: 1,
+                file: source(),
+            }),
+            ControlCommand::Transfer(TransferAction::CreateFlashTask {
+                files: vec![source()],
+                name: String::new(),
+                thumb: None,
+                validity_secs: 60,
+            }),
+            ControlCommand::Stream(StreamAction::Complete {
+                stream_id: "s1".into(),
+            }),
+        ] {
+            assert!(reply_timeout(plain, &command) > plain, "{command:?}");
+        }
+        assert_eq!(reply_timeout(plain, &notice(None)), plain);
+    }
 }

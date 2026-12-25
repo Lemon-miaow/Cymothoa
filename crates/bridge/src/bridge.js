@@ -9,7 +9,9 @@
   const INITIAL_BACKOFF_MS = 500;
   const MAX_BACKOFF_MS = 5000;
   const SEND_WAIT_MS = 15000;
+  const FORWARD_LANE_WAIT_MS = 5000;
   const MEDIA_WAIT_MS = 30000;
+  const GROUP_FILE_WAIT_MS = 120000;
   const GROUP_LIST_WAIT_MS = 5000;
   const MAX_RECV_BUF_BYTES = 4 * 1024 * 1024;
   const PUSH_WAIT_MS = 8000;
@@ -17,6 +19,9 @@
   const PTLOGIN_JUMP = 'https://ssl.ptlogin2.qq.com/jump';
   const MAX_JUMP_HOPS = 5;
   const JUMP_BUDGET_MS = 12000;
+  const MAX_TRACKED_PUSHES = 512;
+  const RENAME_NEEDS_MEMBER_MODE = 1287;
+  const GroupListUpdate = { REFRESH_ALL: 0, GET_ALL: 1, MODIFIED: 2, REMOVE: 3 };
 
   let session = null;
   let loginService = null;
@@ -56,7 +61,11 @@
   const userDetailWaiters = [];
   const ocrWaiters = [];
   const onlineDevWaiters = [];
+  const doubtBuddyWaiters = [];
   const mediaWaiters = new Map();
+  const firstPushes = new Map();
+  const lanes = new Map();
+  let lastWaitId = 0;
 
   function safeStringify(value) {
     return JSON.stringify(value, function (key, v) {
@@ -72,7 +81,7 @@
     if (!socket || socket.destroyed) return;
     try {
       let line = safeStringify(frame);
-      // The engine drops the whole session on an oversized line, so only the one reply fails instead.
+      // The engine skips an oversized line, so the waiting call gets a short error reply instead.
       if (Buffer.byteLength(line, 'utf8') > MAX_RECV_BUF_BYTES) {
         if (frame.kind !== 'reply') return;
         line = safeStringify({
@@ -164,32 +173,40 @@
     return false;
   }
 
-  function notifySendWaiters(msg) {
-    const peerUid = String(msg?.peerUid ?? '');
-    const guildId = String(msg?.guildId ?? '');
-    const status = Number(msg?.sendStatus ?? -1);
-    const fromSelf = !loginState.uid || String(msg?.senderUid ?? '') === loginState.uid;
-    if (status === 2 && fromSelf && isMultiForwardArk(msg)) {
-      for (let i = 0; i < forwardWaiters.length; i++) {
-        const fw = forwardWaiters[i];
-        if (fw.peerUid !== peerUid) continue;
-        removeWaiter(forwardWaiters, fw);
-        fw.resolve({ msgId: String(msg.msgId ?? ''), sendStatus: status, raw: msg });
-        break;
-      }
+  function waiterForPeer(msg) {
+    const peerUid = String(msg.peerUid ?? '');
+    const forward = isMultiForwardArk(msg) ? forwardWaiters.find((w) => w.peerUid === peerUid) : undefined;
+    return forward ?? sendWaiters.find((w) => !w.uniqueId && w.peerUid === peerUid);
+  }
+
+  function newestWaitAtFirstPush(msgId) {
+    if (!firstPushes.has(msgId)) {
+      firstPushes.set(msgId, lastWaitId);
+      if (firstPushes.size > MAX_TRACKED_PUSHES) firstPushes.delete(firstPushes.keys().next().value);
     }
-    if (status !== 2 && status !== 0) return;
-    for (let i = 0; i < sendWaiters.length; i++) {
-      const w = sendWaiters[i];
-      const matched = w.uniqueId ? guildId === w.uniqueId : fromSelf && w.peerUid === peerUid;
-      if (!matched) continue;
-      removeWaiter(sendWaiters, w);
-      if (status === 2) {
-        w.resolve({ msgId: String(msg.msgId ?? ''), sendStatus: status, raw: msg });
-      } else {
-        w.reject(new Error(`send failed with sendStatus=${status}`));
-      }
-      return;
+    return firstPushes.get(msgId);
+  }
+
+  function notifySendWaiters(msg) {
+    const msgId = String(msg.msgId ?? '');
+    const uniqueId = String(msg.guildId ?? '');
+    const status = Number(msg.sendStatus ?? -1);
+    const byId = sendWaiters.find((w) => w.uniqueId && w.uniqueId === uniqueId);
+    const fromSelf = !loginState.uid || String(msg.senderUid ?? '') === loginState.uid;
+    if (!byId && !fromSelf) return;
+
+    const firstPush = newestWaitAtFirstPush(msgId);
+    const waiter = byId ?? waiterForPeer(msg);
+    if (!waiter) return;
+    // The host pushes old messages again when they change, and those must not confirm a newer send.
+    if (!byId && firstPush < waiter.id) return;
+    const list = sendWaiters.includes(waiter) ? sendWaiters : forwardWaiters;
+    if (status === 2) {
+      removeWaiter(list, waiter);
+      waiter.resolve({ msgId, sendStatus: status, raw: msg });
+    } else if (status === 0 && list === sendWaiters) {
+      removeWaiter(list, waiter);
+      waiter.reject(new Error(`send failed with sendStatus=${status}`));
     }
   }
 
@@ -202,15 +219,19 @@
     if (entry.timer) clearTimeout(entry.timer);
   }
 
-  function notifyMediaWaiter(info) {
-    const key = `${info?.msgId ?? ''}:${info?.msgElementId ?? info?.elementId ?? ''}`;
+  function resolveMediaWaiters(key, info) {
     const list = mediaWaiters.get(key);
-    if (!list || list.length === 0) return;
+    if (!list) return;
     mediaWaiters.delete(key);
     for (const waiter of list) {
       if (waiter.timer) clearTimeout(waiter.timer);
       waiter.resolve(info);
     }
+  }
+
+  function notifyMediaWaiters(info) {
+    resolveMediaWaiters(`${info.msgId ?? ''}:${info.msgElementId ?? info.elementId ?? ''}`, info);
+    resolveMediaWaiters(`model:${info.commonFileInfo?.fileModelId ?? ''}`, info);
   }
 
   function wrapMsgListener(listener) {
@@ -235,7 +256,7 @@
       },
       onRichMediaDownloadComplete: (info) => {
         if (!info) return;
-        notifyMediaWaiter(info);
+        notifyMediaWaiters(info);
         sendEvent({ event: 'rich_media_complete', raw: info });
       },
       onRecvSysMsg: (buf) => {
@@ -267,23 +288,45 @@
         sessionReady = false;
         loginState.uin = null;
         loginState.uid = null;
+        loginState.nick = '';
         const tips = String(info?.tipsDesc || info?.tipsTitle || 'kicked offline');
         sendEvent({ event: 'kicked_offline', tips });
       },
     });
   }
 
+  function replaceGroupList(groups) {
+    cachedGroups = groups;
+    groupListSeen = true;
+    while (groupListWaiters.length > 0) {
+      const w = groupListWaiters.shift();
+      if (w.timer) clearTimeout(w.timer);
+      w.resolve(groups);
+    }
+  }
+
+  function groupsExcept(changed) {
+    const codes = new Set(changed.map((g) => String(g?.groupCode ?? '')));
+    return cachedGroups.filter((g) => !codes.has(String(g?.groupCode ?? '')));
+  }
+
+  function applyGroupListUpdate(updateType, groups) {
+    switch (updateType) {
+      case GroupListUpdate.REFRESH_ALL:
+      case GroupListUpdate.GET_ALL:
+        return replaceGroupList(groups);
+      case GroupListUpdate.MODIFIED:
+        if (groupListSeen) cachedGroups = [...groupsExcept(groups), ...groups];
+        return;
+      case GroupListUpdate.REMOVE:
+        cachedGroups = groupsExcept(groups);
+    }
+  }
+
   function wrapGroupListener(listener) {
     return wrapListenerObject(listener, {
-      onGroupListUpdate: (_updateType, groupList) => {
-        if (!Array.isArray(groupList)) return;
-        cachedGroups = groupList;
-        groupListSeen = true;
-        while (groupListWaiters.length > 0) {
-          const w = groupListWaiters.shift();
-          if (w.timer) clearTimeout(w.timer);
-          w.resolve(groupList);
-        }
+      onGroupListUpdate: (updateType, groupList) => {
+        if (Array.isArray(groupList)) applyGroupListUpdate(Number(updateType), groupList);
       },
       onGroupNotifiesUpdated: (doubt, notifies) => {
         sendEvent({ event: 'group_notify', raw: { doubt: Boolean(doubt), notifies: notifies || [] } });
@@ -294,12 +337,12 @@
       },
       onGroupSingleScreenNotifies: (doubt, seq, notifies) => {
         const payload = { doubt: Boolean(doubt), seq: String(seq ?? ''), notifies: notifies || [] };
-        resolveMatchingWaiter(sysNotifyWaiters, () => true, payload);
+        resolveMatchingWaiter(sysNotifyWaiters, (w) => w.doubt === payload.doubt, payload);
         sendEvent({ event: 'group_notify', raw: payload });
       },
       onGroupSingleScreenNotifiesV2: (doubt, seq, ...rest) => {
         const payload = { doubt: Boolean(doubt), seq: String(seq ?? ''), notifies: rest.find(Array.isArray) || [] };
-        resolveMatchingWaiter(sysNotifyWaiters, () => true, payload);
+        resolveMatchingWaiter(sysNotifyWaiters, (w) => w.doubt === payload.doubt, payload);
         sendEvent({ event: 'group_notify', raw: payload });
       },
       onMemberInfoChange: (groupCode, changeType, members) => {
@@ -347,7 +390,7 @@
   function addTimedWaiter(list, meta, timeoutMs, onTimeout) {
     let entry;
     const promise = new Promise((resolve, reject) => {
-      entry = { ...meta, resolve, reject, timer: null };
+      entry = { ...meta, id: ++lastWaitId, resolve, reject, timer: null };
       entry.timer = setTimeout(() => {
         removeWaiter(list, entry);
         onTimeout(resolve, reject);
@@ -356,6 +399,16 @@
     });
     promise.catch(() => {});
     return { entry, promise };
+  }
+
+  // Some pushes name no request, so calls that could take each other's push share a lane and run in turn.
+  function runInLane(lane, work) {
+    const run = (lanes.get(lane) ?? Promise.resolve()).then(work);
+    const settled = run.then(() => {}, () => {}).then(() => {
+      if (lanes.get(lane) === settled) lanes.delete(lane);
+    });
+    lanes.set(lane, settled);
+    return run;
   }
 
   function wrapProfileListener(listener) {
@@ -397,6 +450,9 @@
     return wrapListenerObject(listener, {
       onBuddyReqChange: (data) => {
         if (data) sendEvent({ event: 'buddy_req', raw: data });
+      },
+      onDoubtBuddyReqChange: (data) => {
+        resolveMatchingWaiter(doubtBuddyWaiters, (w) => w.reqId === String(data?.reqId ?? ''), data);
       },
     });
   }
@@ -518,6 +574,8 @@
     loginState.uid = uid || loginState.uid;
     loginState.lastError = null;
     if (loginState.uin && loginState.uid) {
+      loginState.qrUrl = null;
+      loginState.scanned = false;
       sendEvent({ event: 'login_ready', uin: loginState.uin, uid: loginState.uid });
     }
   }
@@ -602,6 +660,43 @@
   function getGroupService() {
     if (groupService) return groupService;
     return requireSession().getGroupService();
+  }
+
+  const services = {
+    __proto__: null,
+    helper: () => helperService,
+    msg: () => getMsgService(),
+    group: () => getGroupService(),
+    buddy: (sess) => sess.getBuddyService?.(),
+    profile: (sess) => profileService || sess.getProfileService?.(),
+    profile_like: (sess) => sess.getProfileLikeService?.(),
+    rich_media: (sess) => sess.getRichMediaService?.(),
+    ticket: (sess) => sess.getTicketService?.(),
+    tip_off: (sess) => sess.getTipOffService?.(),
+    online_status: (sess) => sess.getOnlineStatusService?.(),
+    file_bridge: (sess) => sess.getFileBridgeHostService?.(),
+    recent_contact: (sess) => sess.getRecentContactService?.(),
+    robot: (sess) => sess.getRobotService?.(),
+    collection: (sess) => sess.getCollectionService?.(),
+    album: (sess) => sess.getAlbumService?.(),
+    flash: (sess) => sess.getFlashTransferService?.(),
+  };
+
+  function unsupported(what, reason) {
+    const e = new Error(`${what} is not supported by the desktop host: ${reason}`);
+    e.unsupported = true;
+    return e;
+  }
+
+  function callService(service, name, ...args) {
+    const svc = services[service]?.(requireSession());
+    if (typeof svc?.[name] !== 'function') throw unsupported(`${service}.${name}`, 'this kernel build has no such method');
+    return svc[name](...args);
+  }
+
+  function failIfRejected(ret, call) {
+    const code = [ret?.result, ret?.errCode].find((c) => typeof c === 'number' && c !== 0);
+    if (code !== undefined) throw new Error(`${call} failed: ${code} ${ret.errMsg || ''}`);
   }
 
   function fileMd5AndSize(filePath) {
@@ -777,17 +872,13 @@
       elements.push(await prepareElement(el, ntPeer));
     }
 
-    let entry;
     const waitMs = Number(call.wait_ms) > 0 ? Number(call.wait_ms) : SEND_WAIT_MS;
-    const waitPromise = new Promise((resolve, reject) => {
-      entry = { peerUid: ntPeer.peerUid, uniqueId, resolve, reject, timer: null };
-      entry.timer = setTimeout(() => {
-        removeWaiter(sendWaiters, entry);
-        reject(new Error('sendMsg confirmation timed out'));
-      }, waitMs);
-      sendWaiters.push(entry);
-    });
-    waitPromise.catch(() => {});
+    const { entry, promise: waitPromise } = addTimedWaiter(
+      sendWaiters,
+      { peerUid: ntPeer.peerUid, uniqueId },
+      waitMs,
+      (_res, reject) => reject(new Error('sendMsg confirmation timed out')),
+    );
 
     try {
       // The host may confirm a file send long before sendMsg itself resolves.
@@ -805,75 +896,81 @@
   }
 
   async function rpcMultiForward(call) {
-    const svc = getMsgService();
     const srcPeer = toNtPeer(call.src);
     const dstPeer = toNtPeer(call.dst);
-    const infos = (call.msg_ids || []).map((id) => ({
-      msgId: String(id),
-      senderShowName: loginState.nick || '',
-    }));
-
-    let entry;
-    const waitPromise = new Promise((resolve, reject) => {
-      entry = { peerUid: dstPeer.peerUid, resolve, reject, timer: null };
-      entry.timer = setTimeout(() => {
-        removeWaiter(forwardWaiters, entry);
-        reject(new Error('multiForward confirmation timed out'));
-      }, SEND_WAIT_MS);
-      forwardWaiters.push(entry);
+    const queuedAt = Date.now();
+    return await runInLane(`forward:${dstPeer.peerUid}`, () => {
+      const queuedMs = Date.now() - queuedAt;
+      // The caller recalls the staged messages when it gives up, so a late start would send a broken card.
+      if (queuedMs > FORWARD_LANE_WAIT_MS) throw new Error('an earlier forward to this chat is still pending');
+      return multiForward(srcPeer, dstPeer, call.msg_ids || [], SEND_WAIT_MS - queuedMs);
     });
-    waitPromise.catch(() => {});
+  }
 
+  async function multiForward(srcPeer, dstPeer, msgIds, waitMs) {
+    const infos = msgIds.map((id) => ({ msgId: String(id), senderShowName: loginState.nick || '' }));
+    const { entry, promise } = addTimedWaiter(forwardWaiters, { peerUid: dstPeer.peerUid }, waitMs, (_res, reject) =>
+      reject(new Error('multiForward confirmation timed out')),
+    );
     try {
-      const ret = await svc.multiForwardMsgWithComment(infos, srcPeer, dstPeer, [], new Map());
-      if (ret && typeof ret.result === 'number' && ret.result !== 0) {
-        throw new Error(`multiForward failed: ${ret.errMsg || ret.result}`);
-      }
-      return await waitPromise;
+      const ret = await getMsgService().multiForwardMsgWithComment(infos, srcPeer, dstPeer, [], new Map());
+      failIfRejected(ret, 'multiForward');
+      return await promise;
     } finally {
       removeWaiter(forwardWaiters, entry);
     }
   }
 
-  async function rpcDownloadMedia(call) {
-    const params = call.params || {};
-    const key = `${params.msgId ?? ''}:${params.elementId ?? ''}`;
+  async function awaitMediaPush(key, waitMs, startDownload) {
     let entry;
     const waitPromise = new Promise((resolve, reject) => {
       entry = { resolve, reject, timer: null };
       entry.timer = setTimeout(() => {
         removeMediaWaiter(key, entry);
         reject(new Error('rich media download timed out'));
-      }, MEDIA_WAIT_MS);
+      }, waitMs);
       const list = mediaWaiters.get(key) || [];
       list.push(entry);
       mediaWaiters.set(key, list);
     });
     waitPromise.catch(() => {});
     try {
-      await getMsgService().downloadRichMedia(params);
+      await startDownload();
       return await waitPromise;
     } finally {
       removeMediaWaiter(key, entry);
     }
   }
 
+  async function rpcDownloadMedia(call) {
+    const params = call.params || {};
+    const key = `${params.msgId ?? ''}:${params.elementId ?? ''}`;
+    return await awaitMediaPush(key, MEDIA_WAIT_MS, () => getMsgService().downloadRichMedia(params));
+  }
+
+  async function friendCategories() {
+    let listed;
+    try {
+      listed = await callService('buddy', 'getBuddyListV2', '0', true, 0);
+    } catch {
+      listed = await callService('buddy', 'getBuddyListV2', '0', 0);
+    }
+    failIfRejected(listed, 'getBuddyListV2');
+    if (!Array.isArray(listed?.data)) throw new Error('getBuddyListV2 returned no friend list');
+    return listed.data;
+  }
+
   async function rpcGetFriends() {
     const sess = requireSession();
     const buddy = sess.getBuddyService();
-    let listRes;
     if (typeof buddy.getBuddyListV2 === 'function') {
-      try {
-        listRes = await buddy.getBuddyListV2('0', true, 0);
-      } catch {
-        listRes = await buddy.getBuddyListV2('0', 0);
-      }
-      const cats = Array.isArray(listRes?.data) ? listRes.data : [];
+      const cats = await friendCategories();
       const uids = cats.flatMap((c) => (Array.isArray(c?.buddyUids) ? c.buddyUids : []));
       if (uids.length === 0) return [];
       const prof = sess.getProfileService();
       const infoMap = await prof.getCoreAndBaseInfo('nodeStore', uids);
       const items = infoMap instanceof Map ? Array.from(infoMap.values()) : Object.values(infoMap || {});
+      if (items.length === 0) throw new Error('the host returned no profiles for its friend list');
       return items.map((v) => ({
         uin: String(v?.uin ?? ''),
         uid: String(v?.uid ?? ''),
@@ -884,7 +981,7 @@
     return await buddy.getBuddyList(false);
   }
 
-  async function rpcGetGroups() {
+  async function rpcGetGroups(force = false) {
     const grp = getGroupService();
     let entry;
     const waitPromise = new Promise((resolve) => {
@@ -896,7 +993,7 @@
       groupListWaiters.push(entry);
     });
     try {
-      const ret = await grp.getGroupList(false);
+      const ret = await grp.getGroupList(force);
       if (Array.isArray(ret) && ret.length > 0) {
         removeWaiter(groupListWaiters, entry);
         cachedGroups = ret;
@@ -911,15 +1008,17 @@
     }
   }
 
+  async function ownProfile() {
+    const uid = String(loginState.uid || '');
+    if (!uid) return null;
+    const raw = await callService('profile', 'getCoreAndBaseInfo', 'nodeStore', [uid]);
+    return (raw instanceof Map ? raw.get(uid) : raw?.[uid]) ?? null;
+  }
+
   async function rpcGetSelfInfo() {
-    if (!loginState.nick && loginState.uid && session) {
-      try {
-        const infoMap = await session.getProfileService().getCoreAndBaseInfo('nodeStore', [loginState.uid]);
-        const item = infoMap instanceof Map ? infoMap.get(loginState.uid) : infoMap?.[loginState.uid];
-        const nick = item?.coreInfo?.nick ?? item?.nick ?? '';
-        if (nick) loginState.nick = String(nick);
-      } catch {}
-    }
+    const own = await ownProfile().catch(() => null);
+    const nick = String(own?.coreInfo?.nick ?? own?.nick ?? '');
+    if (nick) loginState.nick = nick;
     if (!loginState.nick && loginState.uin) {
       try {
         const list = await getLoginService().getLoginList();
@@ -939,12 +1038,8 @@
 
   async function helperGetPskey(domains) {
     const list = Array.isArray(domains) && domains.length > 0 ? domains.map(String) : ['qun.qq.com'];
-    const tipOff = requireSession().getTipOffService?.();
-    if (!tipOff || typeof tipOff.getPskey !== 'function') throw new Error('tip_off.getPskey unavailable');
-    const res = await tipOff.getPskey(list, true);
-    if (typeof res?.result === 'number' && res.result !== 0) {
-      throw new Error(`getPskey failed: ${res.result} ${res.errMsg || ''}`);
-    }
+    const res = await callService('tip_off', 'getPskey', list, true);
+    failIfRejected(res, 'getPskey');
     const mapObj = Object.fromEntries(mapToEntries(res?.domainPskeyMap));
     const missing = list.filter((d) => !mapObj[d]);
     if (missing.length > 0) throw new Error(`host returned no pskey for ${missing.join(', ')}`);
@@ -995,7 +1090,7 @@
   async function helperGetSkey() {
     const uin = String(loginState.uin || '');
     if (!uin) throw new Error('not logged in');
-    const key = await requireSession().getTicketService().forceFetchClientKey('');
+    const key = await callService('ticket', 'forceFetchClientKey', '');
     if (!key?.clientKey || Number(key.result ?? 0) !== 0) {
       throw new Error(`forceFetchClientKey failed: ${key?.result ?? 'no reply'} ${key?.errMsg || ''}`);
     }
@@ -1008,20 +1103,19 @@
   }
 
   async function helperGetFriendsWithCategory() {
-    const sess = requireSession();
-    const buddy = sess.getBuddyService();
-    const listRes = await buddy.getBuddyListV2('0', true, 0);
-    const cats = Array.isArray(listRes?.data) ? listRes.data : [];
+    const cats = await friendCategories();
     const allUids = cats.flatMap((c) => (Array.isArray(c?.buddyUids) ? c.buddyUids : []));
     const infoMap = new Map();
     if (allUids.length > 0) {
-      const raw = await sess.getProfileService().getCoreAndBaseInfo('nodeStore', allUids);
+      const raw = await callService('profile', 'getCoreAndBaseInfo', 'nodeStore', allUids);
       for (const [k, v] of mapToEntries(raw)) infoMap.set(String(k), v);
     }
     return cats.map((c) => ({
       categoryId: Number(c?.categoryId ?? 0),
       categoryName: String(c?.categroyName ?? c?.categoryName ?? ''),
       categoryMbCount: Number(c?.categroyMbCount ?? c?.categoryMbCount ?? (c?.buddyUids?.length || 0)),
+      categorySortId: c?.categorySortId,
+      onlineCount: c?.onlineCount,
       buddyList: (Array.isArray(c?.buddyUids) ? c.buddyUids : []).map((uid) => {
         const info = infoMap.get(String(uid)) || {};
         return {
@@ -1029,6 +1123,9 @@
           uid: String(uid),
           nick: String(info?.coreInfo?.nick ?? info?.nick ?? ''),
           remark: String(info?.coreInfo?.remark ?? info?.remark ?? ''),
+          sex: info?.baseInfo?.sex,
+          age: info?.baseInfo?.age,
+          qid: info?.baseInfo?.qid,
         };
       }),
     }));
@@ -1061,7 +1158,7 @@
     } catch {}
     const { entry, promise } = addTimedWaiter(userDetailWaiters, { uid: String(uid) }, 2500, (res) => res(null));
     try {
-      const ret = await prof.getUserDetailInfo(String(uid));
+      const ret = await callService('profile', 'getUserDetailInfo', String(uid));
       const detail = ret && ret.uid ? ret : await promise;
       if (!detail && uin) {
         const byUin = await profileByUin(uin);
@@ -1075,14 +1172,13 @@
 
   async function helperGetGroupDetail(groupCode) {
     const code = String(groupCode);
-    const grp = getGroupService();
     if (cachedGroups.length === 0) {
       try { await rpcGetGroups(); } catch {}
     }
     const summary = cachedGroups.find((g) => String(g?.groupCode ?? '') === code) || null;
     const { entry, promise } = addTimedWaiter(groupDetailWaiters, { groupCode: code }, 2500, (res) => res(null));
     try {
-      const ret = await grp.getGroupDetailInfo(code, 0);
+      const ret = await callService('group', 'getGroupDetailInfo', code, 0);
       const detail = ret && ret.groupCode ? ret : await promise;
       return { summary, detail };
     } finally {
@@ -1091,10 +1187,10 @@
   }
 
   async function helperGetGroupShutList(groupCode) {
-    const code = String(groupCode);
-    const grp = getGroupService();
-    const all = await grp.getAllMemberList(code, false);
+    const all = await callService('group', 'getAllMemberList', String(groupCode), false);
+    failIfRejected(all, 'getAllMemberList');
     const infos = all?.result?.infos;
+    if (!infos) throw new Error('getAllMemberList returned no member list');
     const nowSec = Math.floor(Date.now() / 1000);
     return mapToEntries(infos)
       .map(([, m]) => m)
@@ -1105,50 +1201,80 @@
     return (_res, reject) => reject(new Error(`${what} did not arrive from the host within ${waitMs} ms`));
   }
 
-  async function helperGetSystemMsg() {
-    const grp = getGroupService();
-    const { entry, promise } = addTimedWaiter(sysNotifyWaiters, {}, PUSH_WAIT_MS, pushTimeout('group system messages', PUSH_WAIT_MS));
+  async function helperGetSystemMsg(doubtArg) {
+    const doubt = doubtArg === true;
+    const { entry, promise } = addTimedWaiter(sysNotifyWaiters, { doubt }, PUSH_WAIT_MS, pushTimeout('group system messages', PUSH_WAIT_MS));
     try {
-      const ret = await grp.getSingleScreenNotifies(false, '0', 20);
-      if (Array.isArray(ret?.notifies)) return ret;
-      if (typeof ret?.result === 'number' && ret.result !== 0) {
-        throw new Error(`getSingleScreenNotifies failed: ${ret.result} ${ret.errMsg || ''}`);
-      }
+      const ret = await callService('group', 'getSingleScreenNotifies', doubt, '0', 20);
+      if (Array.isArray(ret?.notifies)) return { ...ret, doubt };
+      failIfRejected(ret, 'getSingleScreenNotifies');
       return await promise;
     } finally {
       removeWaiter(sysNotifyWaiters, entry);
     }
   }
 
+  async function helperGetDoubtBuddyReq(count) {
+    const reqId = String(Date.now());
+    const what = 'doubtful friend requests';
+    const { entry, promise } = addTimedWaiter(doubtBuddyWaiters, { reqId }, PUSH_WAIT_MS, pushTimeout(what, PUSH_WAIT_MS));
+    try {
+      const ret = await callService('buddy', 'getDoubtBuddyReq', reqId, Number(count) || 50, '');
+      failIfRejected(ret, 'getDoubtBuddyReq');
+      return await promise;
+    } finally {
+      removeWaiter(doubtBuddyWaiters, entry);
+    }
+  }
+
+  async function helperAddFavEmoji(req) {
+    const emojiPath = String(req?.emojiPath || '');
+    if (!emojiPath) throw new Error('addFavEmoji needs a staged file');
+    const { md5, size } = fileMd5AndSize(emojiPath);
+    return await callService('msg', 'addFavEmoji', {
+      emojiId: String(req.emojiId ?? ''),
+      packageId: Number(req.packageId) || 0,
+      emojiPath,
+      fileSize: size,
+      fileName: String(req.fileName || '') || path.basename(emojiPath),
+      md5,
+      isMarkFace: Boolean(req.isMarkFace),
+      isOrigin: req.isOrigin !== false,
+    });
+  }
+
   async function helperGetGroupBulletins(groupCode) {
     const code = String(groupCode);
-    const grp = getGroupService();
     const pskey = await fetchPskeyValue('qun.qq.com');
     const { entry, promise } = addTimedWaiter(bulletinWaiters, { groupCode: code }, PUSH_WAIT_MS, pushTimeout('group notices', PUSH_WAIT_MS));
     try {
-      await grp.getGroupBulletinList(code, pskey, '', {
+      const ret = await callService('group', 'getGroupBulletinList', code, pskey, '', {
         startIndex: -1,
         num: 20,
         needInstructionsForJoinGroup: 0,
         needPublisherInfo: 1,
       });
+      failIfRejected(ret, 'getGroupBulletinList');
       return await promise;
     } finally {
       removeWaiter(bulletinWaiters, entry);
     }
   }
 
+  async function uploadNoticeImage(groupCode, pskey, imagePath) {
+    const uploaded = await callService('group', 'uploadGroupBulletinPic', groupCode, pskey, imagePath);
+    failIfRejected(uploaded, 'uploadGroupBulletinPic');
+    if (!uploaded?.picInfo) throw new Error('uploadGroupBulletinPic returned no picture');
+    return uploaded.picInfo;
+  }
+
   async function helperPublishGroupBulletin(groupCode, content, imagePath, pinned, confirmRequired) {
     const code = String(groupCode);
-    const grp = getGroupService();
     const pskey = await fetchPskeyValue('qun.qq.com');
-    let picInfo = undefined;
-    if (imagePath) {
-      const up = await grp.uploadGroupBulletinPic(code, pskey, String(imagePath));
-      if (up?.picInfo) picInfo = up.picInfo;
-    }
-    return await grp.publishGroupBulletin(code, pskey, {
-      text: String(content ?? ''),
+    const picInfo = imagePath ? await uploadNoticeImage(code, pskey, String(imagePath)) : undefined;
+    return await callService('group', 'publishGroupBulletin', code, pskey, {
+      // The kernel expects the notice text percent-encoded.
+      text: encodeURIComponent(String(content ?? '')),
       picInfo,
       oldFeedsId: '',
       pinned: Number(pinned ?? 0),
@@ -1157,24 +1283,44 @@
   }
 
   async function helperDeleteGroupBulletin(groupCode, noticeId) {
-    const code = String(groupCode);
-    const grp = getGroupService();
     const pskey = await fetchPskeyValue('qun.qq.com');
-    return await grp.deleteGroupBulletin(code, pskey, String(noticeId ?? ''));
+    return await callService('group', 'deleteGroupBulletin', String(groupCode), pskey, String(noticeId ?? ''));
   }
 
   async function helperGetGroupFsInfo(groupCode) {
     const code = String(groupCode);
-    const rm = requireSession().getRichMediaService();
-    const space = await rm.getGroupSpace(code);
-    const cnt = await rm.batchGetGroupFileCount([code]);
-    const fileCount = Number(cnt?.groupFileCounts?.[0] ?? 0);
-    return { space, fileCount };
+    const space = await callService('rich_media', 'getGroupSpace', code);
+    failIfRejected(space, 'getGroupSpace');
+    const usage = space?.groupSpaceResult;
+    if (!usage || Number(usage.retCode ?? 0) !== 0) {
+      throw new Error(`getGroupSpace failed: ${usage?.retCode ?? 'no usage in the reply'} ${usage?.retMsg || ''}`);
+    }
+    const counts = await callService('rich_media', 'batchGetGroupFileCount', [code]);
+    failIfRejected(counts, 'batchGetGroupFileCount');
+    const fileCount = counts?.groupFileCounts?.[0];
+    if (fileCount == null) throw new Error('batchGetGroupFileCount returned no count');
+    return { space, fileCount: Number(fileCount) };
+  }
+
+  async function helperDownloadGroupFile(groupCode, fileModelId) {
+    const modelId = String(fileModelId ?? '');
+    // The host writes model id 0 for files outside any listing, so it would match an unrelated download.
+    if (!modelId || modelId === '0') throw new Error('downloadGroupFile needs the model id of a listed file');
+    const peer = { chatType: 2, peerUid: String(groupCode), guildId: '' };
+    const info = await awaitMediaPush(`model:${modelId}`, GROUP_FILE_WAIT_MS, async () => {
+      const ret = await callService('rich_media', 'downloadFileForModelId', peer, [modelId], '');
+      failIfRejected(ret, 'downloadFileForModelId');
+    });
+    const code = String(info.fileErrCode ?? '0');
+    const filePath = String(info.filePath || '');
+    if (code !== '0' || !filePath) {
+      throw new Error(`group file download failed: ${code} ${info.fileErrMsg || info.clientMsg || 'no file path'}`);
+    }
+    return { filePath };
   }
 
   async function helperGetGroupFileList(groupCode, req) {
     const code = String(groupCode);
-    const rm = requireSession().getRichMediaService();
     const form = {
       sortType: Number(req?.sortType ?? 1),
       fileCount: Number(req?.fileCount ?? 50),
@@ -1186,7 +1332,8 @@
     const waiter = { reqId: '' };
     const { entry, promise } = addTimedWaiter(groupFileWaiters, waiter, PUSH_WAIT_MS, pushTimeout('group file list', PUSH_WAIT_MS));
     try {
-      const reqId = await rm.getGroupFileList(code, form);
+      const reqId = await callService('rich_media', 'getGroupFileList', code, form);
+      failIfRejected(reqId, 'getGroupFileList');
       if (typeof reqId === 'string' && reqId.length > 0) entry.reqId = reqId;
       else if (typeof reqId === 'number' && reqId > 0) entry.reqId = String(reqId);
       else if (reqId && typeof reqId === 'object' && Array.isArray(reqId.item || reqId.items)) return reqId;
@@ -1201,10 +1348,13 @@
   }
 
   async function helperOcrImage(imagePath) {
-    const rm = requireSession().getRichMediaService();
+    return await runInLane('ocr', () => recognizeText(String(imagePath)));
+  }
+
+  async function recognizeText(imagePath) {
     const { entry, promise } = addTimedWaiter(ocrWaiters, {}, OCR_WAIT_MS, pushTimeout('OCR result', OCR_WAIT_MS));
     try {
-      const ret = await rm.getScreenOCR(String(imagePath));
+      const ret = await callService('rich_media', 'getScreenOCR', imagePath);
       const rejected = typeof ret?.result === 'number' && ret.result !== 0;
       const lines = [ret?.ocrResult, ret?.texts, ret?.result].some(Array.isArray);
       if (rejected || lines) return ret;
@@ -1217,31 +1367,23 @@
   async function helperOnlineDevices() {
     const { entry, promise } = addTimedWaiter(onlineDevWaiters, {}, PUSH_WAIT_MS, pushTimeout('online device list', PUSH_WAIT_MS));
     try {
-      const ret = await getMsgService().getOnLineDev();
-      if (typeof ret?.result === 'number' && ret.result !== 0) {
-        throw new Error(`getOnLineDev failed: ${ret.result} ${ret.errMsg || ''}`);
-      }
+      const ret = await callService('msg', 'getOnLineDev');
+      failIfRejected(ret, 'getOnLineDev');
       return { result: 0, onLineDev: await promise };
     } finally {
       removeWaiter(onlineDevWaiters, entry);
     }
   }
 
-  function unsupported(what, reason) {
-    const e = new Error(`${what} is not supported by the desktop host: ${reason}`);
-    e.unsupported = true;
-    return e;
-  }
-
-  async function ownMiniProfile(prof, nick, longNick) {
-    const uid = String(loginState.uid || '');
-    const raw = uid ? await prof.getCoreAndBaseInfo('nodeStore', [uid]) : null;
-    const base = (raw instanceof Map ? raw.get(uid) : raw?.[uid])?.baseInfo;
-    if (!base) throw new Error('own profile not available from the host');
+  async function ownMiniProfile(nick, longNick, sex) {
+    const own = await ownProfile();
+    const base = own?.baseInfo;
+    const shownNick = nick || String(own?.coreInfo?.nick ?? '');
+    if (!base || !shownNick) throw new Error('own profile not available from the host');
     return {
-      nick,
+      nick: shownNick,
       longNick: longNick || String(base.longNick ?? ''),
-      sex: Number(base.sex ?? 0),
+      sex: sex ?? Number(base.sex ?? 0),
       birthday: {
         birthday_year: String(base.birthday_year ?? 0),
         birthday_month: String(base.birthday_month ?? 0),
@@ -1259,22 +1401,79 @@
     }
     const nick = String(p.nick || '');
     const longNick = String(p.longNick || '');
-    const prof = profileService || requireSession().getProfileService();
-    if (nick) return await prof.modifyDesktopMiniProfile(await ownMiniProfile(prof, nick, longNick));
-    if (longNick) return await prof.setLongNick(longNick);
-    return { result: 0 };
+    const sex = p.sex ?? undefined;
+    if (sex !== undefined && ![0, 1, 2].includes(sex)) throw new Error('sex must be 0, 1 or 2');
+    if (!nick && sex === undefined) {
+      return longNick ? await callService('profile', 'setLongNick', longNick) : { result: 0 };
+    }
+    const edited = await ownMiniProfile(nick, longNick, sex);
+    const ret = await callService('profile', 'modifyDesktopMiniProfile', edited);
+    if (ret?.result === 0) loginState.nick = edited.nick;
+    return ret;
   }
 
   async function helperForwardSingle(msgId, srcPeer, dstPeer) {
-    return await getMsgService().forwardMsg([String(msgId)], srcPeer, [dstPeer], new Map());
+    return await callService('msg', 'forwardMsg', [String(msgId)], srcPeer, [dstPeer], new Map());
   }
 
-  async function helperSendPoke(groupId, targetUin, targetUid) {
-    const svc = getMsgService();
-    const peer = groupId
-      ? { chatType: 2, peerUid: String(groupId), guildId: '' }
-      : { chatType: 1, peerUid: String(targetUid || targetUin), guildId: '' };
-    return await svc.sendNudge(peer, String(targetUin), String(groupId || targetUin));
+  const ONLINE_FILE_ELEMENT = 23;
+  const ONLINE_FOLDER_ELEMENT = 30;
+  const ONLINE_FILE_POLLS = 10;
+  const ONLINE_FILE_POLL_MS = 1000;
+
+  async function onlineFileMsgs(peer) {
+    const ret = await callService('msg', 'getOnlineFileMsgs', peer);
+    return Array.isArray(ret?.msgList) ? ret.msgList : [];
+  }
+
+  // Every send is staged under its own path, which tells it apart from transfers with the same file name.
+  function onlineFileElement(msg, type, src) {
+    return (msg?.elements || []).find(
+      (el) => el?.elementType === type && path.normalize(String(el.fileElement?.filePath || '')) === path.normalize(src),
+    );
+  }
+
+  async function helperSendOnlineFile(peer, filePath, fileName) {
+    const src = String(filePath || '');
+    if (!src) throw new Error('sendOnlineFile needs a staged file');
+    const name = String(fileName || '') || path.basename(src);
+    return await sendOnlineElement(peer, ONLINE_FILE_ELEMENT, src, name, String(fs.statSync(src).size));
+  }
+
+  async function helperSendOnlineFolder(peer, folderPath, folderName) {
+    const src = String(folderPath || '');
+    if (!src || !fs.statSync(src).isDirectory()) throw new Error('sendOnlineFolder needs a staged folder');
+    const name = String(folderName || '') || path.basename(src);
+    return await sendOnlineElement(peer, ONLINE_FOLDER_ELEMENT, src, name, '');
+  }
+
+  // The kernel never settles this send, so the new message is found by polling the online file list.
+  async function sendOnlineElement(peer, type, src, name, size) {
+    const before = new Set((await onlineFileMsgs(peer)).map((m) => String(m.msgId)));
+    const element = {
+      elementType: type,
+      elementId: '',
+      fileElement: { fileName: name, filePath: src, fileSize: size },
+    };
+    let failure = null;
+    Promise.resolve(getMsgService().sendMsg('0', peer, [element], new Map()))
+      .then((ret) => failIfRejected(ret, 'sendMsg'))
+      .catch((e) => {
+        failure = e instanceof Error ? e : new Error(String(e));
+      });
+    for (let i = 0; i < ONLINE_FILE_POLLS; i++) {
+      await new Promise((resolve) => setTimeout(resolve, ONLINE_FILE_POLL_MS));
+      if (failure) throw failure;
+      const sent = (await onlineFileMsgs(peer)).find(
+        (m) => !before.has(String(m.msgId)) && onlineFileElement(m, type, src),
+      );
+      if (sent) return { msgId: String(sent.msgId), elementId: String(onlineFileElement(sent, type, src).elementId || '') };
+    }
+    throw new Error('the online transfer never showed up in the chat');
+  }
+
+  async function helperSendPoke(peer, targetUin, chatId) {
+    return await callService('msg', 'sendNudge', peer, String(targetUin), String(chatId));
   }
 
   const helperService = {
@@ -1290,9 +1489,15 @@
     deleteGroupBulletin: helperDeleteGroupBulletin,
     getGroupFsInfo: helperGetGroupFsInfo,
     getGroupFileList: helperGetGroupFileList,
+    downloadGroupFile: helperDownloadGroupFile,
+    editProfile: helperEditProfile,
     ocrImage: helperOcrImage,
     forwardSingle: helperForwardSingle,
     sendPoke: helperSendPoke,
+    getDoubtBuddyReq: helperGetDoubtBuddyReq,
+    addFavEmoji: helperAddFavEmoji,
+    sendOnlineFile: helperSendOnlineFile,
+    sendOnlineFolder: helperSendOnlineFolder,
   };
 
   // Desktop counterparts for host calls whose kernel API differs from what the engine sends.
@@ -1316,46 +1521,62 @@
     };
   }
 
-  async function rpcUidToUin(uids) {
-    const sess = requireSession();
+  // Each source knows only some accounts, so the next one is asked for the rest.
+  async function convertIds(ids, sources, isKnown) {
     const out = {};
-    const prof = sess.getProfileService?.();
-    if (prof?.getUinByUid) {
-      const map = await prof.getUinByUid('FriendsServiceImpl', uids);
-      if (map instanceof Map) {
-        for (const [k, v] of map.entries()) if (v) out[String(k)] = String(v);
-      } else if (map && typeof map === 'object') {
-        for (const [k, v] of Object.entries(map)) if (v) out[String(k)] = String(v);
+    let failure = null;
+    for (const source of sources) {
+      const missing = ids.filter((id) => !out[id]);
+      if (missing.length === 0) return out;
+      try {
+        const found = mapToEntries(await source(missing)).filter(([, v]) => isKnown(v));
+        for (const [k, v] of found) out[String(k)] = String(v);
+      } catch (e) {
+        failure = e;
       }
     }
-    const missing = uids.filter((u) => !out[u]);
-    const grp = getGroupService();
-    if (missing.length > 0 && grp?.getUinByUids) {
-      const ret = await grp.getUinByUids(missing);
-      for (const [k, v] of mapToEntries(ret instanceof Map ? ret : ret?.uins)) if (v) out[String(k)] = String(v);
-    }
+    if (failure && Object.keys(out).length === 0) throw failure;
     return out;
+  }
+
+  async function rpcUidToUin(uids) {
+    const sess = requireSession();
+    const sources = [
+      (missing) => sess.getProfileService?.()?.getUinByUid?.('FriendsServiceImpl', missing),
+      async (missing) => {
+        const ret = await getGroupService()?.getUinByUids?.(missing);
+        return ret instanceof Map ? ret : ret?.uins;
+      },
+      async (missing) => (await sess.getUixConvertService?.()?.getUin?.(missing))?.uinInfo,
+    ];
+    return await convertIds(uids, sources, (uin) => Boolean(uin) && String(uin) !== '0');
+  }
+
+  async function uidsFromProfiles(uins) {
+    const found = {};
+    for (const uin of uins) found[uin] = (await profileByUin(uin))?.uid;
+    return found;
   }
 
   async function rpcUinToUid(uins) {
     const sess = requireSession();
-    const out = {};
-    const prof = sess.getProfileService?.();
-    if (prof?.getUidByUin) {
-      const map = await prof.getUidByUin('FriendsServiceImpl', uins);
-      if (map instanceof Map) {
-        for (const [k, v] of map.entries()) if (v) out[String(k)] = String(v);
-      } else if (map && typeof map === 'object') {
-        for (const [k, v] of Object.entries(map)) if (v) out[String(k)] = String(v);
-      }
-    }
-    const missing = uins.filter((u) => !out[u]);
-    const grp = getGroupService();
-    if (missing.length > 0 && grp?.getUidByUins) {
-      const ret = await grp.getUidByUins(missing);
-      for (const [k, v] of mapToEntries(ret instanceof Map ? ret : ret?.uids)) if (v) out[String(k)] = String(v);
-    }
-    return out;
+    const sources = [
+      (missing) => sess.getProfileService?.()?.getUidByUin?.('FriendsServiceImpl', missing),
+      async (missing) => {
+        const ret = await getGroupService()?.getUidByUins?.(missing);
+        return ret instanceof Map ? ret : ret?.uids;
+      },
+      async (missing) => (await sess.getUixConvertService?.()?.getUid?.(missing))?.uidInfo,
+      uidsFromProfiles,
+    ];
+    // The host masks some uids with asterisks.
+    return await convertIds(uins, sources, (uid) => Boolean(uid) && !String(uid).includes('*'));
+  }
+
+  async function renameGroup(groupCode, name) {
+    const ret = await callService('group', 'modifyGroupName', groupCode, name, false);
+    if (Number(ret?.result) !== RENAME_NEEDS_MEMBER_MODE) return ret;
+    return await callService('group', 'modifyGroupName', groupCode, name, true);
   }
 
   async function dispatchRpc(call) {
@@ -1400,7 +1621,7 @@
       case 'get_friends':
         return await rpcGetFriends();
       case 'get_groups':
-        return await rpcGetGroups();
+        return await rpcGetGroups(Boolean(call.force));
       case 'get_group_members':
         return await getGroupService().getAllMemberList(String(call.group_code ?? ''), Boolean(call.force));
       case 'group_admin': {
@@ -1415,7 +1636,7 @@
           case 'set_card':
             return await grp.modifyMemberCardName(String(p.group_id), String(p.uid), String(p.card || ''));
           case 'set_name':
-            return await grp.modifyGroupName(String(p.group_id), String(p.group_name || ''), false);
+            return await renameGroup(String(p.group_id), String(p.group_name || ''));
           case 'approve_group_add':
             return await grp.operateSysNotify(Boolean(p.doubt), groupNotifyOperation(p));
           case 'approve_friend_add':
@@ -1428,33 +1649,14 @@
         const args = Array.isArray(call.args) ? call.args : [];
         const substitute = serviceSubstitutes[`${call.service}.${call.fn_name}`];
         if (substitute) return await substitute(...args);
-        const sess = requireSession();
-        const svcMap = {
-          helper: () => helperService,
-          msg: () => getMsgService(),
-          group: () => getGroupService(),
-          buddy: () => sess.getBuddyService?.(),
-          profile: () => profileService || sess.getProfileService?.(),
-          profile_like: () => sess.getProfileLikeService?.(),
-          rich_media: () => sess.getRichMediaService?.(),
-          ticket: () => sess.getTicketService?.(),
-          tip_off: () => sess.getTipOffService?.(),
-          online_status: () => sess.getOnlineStatusService?.(),
-          file_bridge: () => sess.getFileBridgeHostService?.(),
-        };
-        const getter = svcMap[call.service];
-        const svc = getter ? getter() : null;
-        if (!svc || typeof svc[call.fn_name] !== 'function') {
-          throw new Error(`host method unavailable: ${call.service}.${call.fn_name}`);
-        }
-        return await svc[call.fn_name](...args);
+        return await callService(call.service, call.fn_name, ...args);
       }
       default:
         throw new Error('unimplemented: ' + String(method));
     }
   }
 
-  function handleLine(line) {
+  function handleLine(line, conn) {
     if (!line) return;
     let frame;
     try {
@@ -1463,25 +1665,15 @@
       return;
     }
     if (frame.kind !== 'call') return;
+    // A restarted engine reuses call ids, so a reply only goes back over the connection that asked.
+    const answer = (reply) => {
+      if (socket === conn) sendFrame({ kind: 'reply', id: frame.id, reply });
+    };
     Promise.resolve()
       .then(() => dispatchRpc(frame.call))
       .then(
-        (data) => {
-          sendFrame({
-            kind: 'reply',
-            id: frame.id,
-            reply: { status: 'ok', data: data === undefined ? null : data },
-          });
-        },
-        (err) => {
-          sendFrame({
-            kind: 'reply',
-            id: frame.id,
-            reply: err?.unsupported
-              ? { status: 'unsupported', message: String(err.message) }
-              : { status: 'err', message: String(err?.message || err) },
-          });
-        },
+        (data) => answer({ status: 'ok', data: data === undefined ? null : data }),
+        (err) => answer({ status: err?.unsupported ? 'unsupported' : 'err', message: String(err?.message || err) }),
       );
   }
 
@@ -1506,17 +1698,12 @@
       replayCachedState();
     });
     conn.on('data', (chunk) => {
-      recvBuf += chunk;
+      const lines = (recvBuf + chunk).split('\n');
+      recvBuf = lines.pop();
+      for (const line of lines) handleLine(line, conn);
       if (Buffer.byteLength(recvBuf, 'utf8') > MAX_RECV_BUF_BYTES) {
         recvBuf = '';
         conn.destroy();
-        return;
-      }
-      let idx;
-      while ((idx = recvBuf.indexOf('\n')) >= 0) {
-        const line = recvBuf.slice(0, idx);
-        recvBuf = recvBuf.slice(idx + 1);
-        handleLine(line);
       }
     });
     conn.on('error', () => {});

@@ -110,6 +110,18 @@ pub fn card_with_action(title: &str, header_right: Markup, body: Markup) -> Mark
     }
 }
 
+pub fn action_error(reason: &str) -> Markup {
+    html! {
+        p class="alert-error" { "操作失败：" code { (reason) } }
+    }
+}
+
+pub fn load_error(reason: &str) -> Markup {
+    html! {
+        p class="alert-error" { "数据读取失败：" code { (reason) } }
+    }
+}
+
 /// Renders the outer sidebar shell keeping modal dialogs outside periodic SSE swap targets.
 pub fn page_shell(
     title: &str,
@@ -127,7 +139,7 @@ pub fn page_shell(
     )
 }
 
-const ASSET_VER: &str = "3";
+const ASSET_VER: &str = "4";
 const FAVICON_URI: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318181b'/%3E%3Cpolygon points='16,6 25,11 25,21 16,26 7,21 7,11' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linejoin='round'/%3E%3C/svg%3E";
 const THEME_INIT_JS: &str = "(function(){try{var t=localStorage.getItem('cym-theme');if(t!=='light'&&t!=='dark'){t=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';}document.documentElement.setAttribute('data-theme',t);}catch(e){}})();";
 

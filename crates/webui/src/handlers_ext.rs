@@ -14,8 +14,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::io::ReaderStream;
 
-use crate::access::{extract_session_cookie, is_foreign_fetch, is_valid_origin};
+use crate::access::{bound_session, is_foreign_fetch, is_valid_origin, session_ended};
 use crate::screen::{ScreenInput, input_args, screen_target, send_input};
+use crate::view::{SwitchTo, parse_at_least};
 use crate::{WebUiState, pages_network, pages_ops, screen_live, screen_ws};
 
 #[derive(Deserialize, Default)]
@@ -40,7 +41,7 @@ pub struct AddAdapterForm {
     #[serde(default)]
     pub host: String,
     #[serde(default)]
-    pub port: u16,
+    pub port: String,
     #[serde(default)]
     pub url: String,
     #[serde(default)]
@@ -48,13 +49,13 @@ pub struct AddAdapterForm {
     #[serde(default)]
     pub post_secret: String,
     #[serde(default)]
-    pub format: String,
+    pub format: MessageFormat,
     #[serde(default)]
-    pub role: String,
+    pub role: WsRole,
     #[serde(default)]
-    pub heartbeat_ms: u64,
+    pub heartbeat_ms: String,
     #[serde(default)]
-    pub reconnect_ms: u64,
+    pub reconnect_ms: String,
     #[serde(default)]
     pub report_self: Option<String>,
 }
@@ -69,7 +70,10 @@ pub async fn add_adapter_handler(
     };
     let mut adapters = state.network.adapters().await;
     if let Some(slot) = adapters.iter_mut().find(|a| a.name == entry.name) {
-        *slot = entry;
+        *slot = AdapterConfig {
+            enabled: slot.enabled,
+            ..entry
+        };
     } else {
         adapters.push(entry);
     }
@@ -81,12 +85,16 @@ pub async fn add_adapter_handler(
 
 fn build_adapter_from_form(form: AddAdapterForm) -> Result<AdapterConfig, &'static str> {
     let kind = AdapterKind::parse_str(form.kind.trim()).ok_or("适配器类型无效")?;
-    let format = if form.format.trim().eq_ignore_ascii_case("string") {
-        MessageFormat::String
-    } else {
-        MessageFormat::Array
+    let port = match kind {
+        AdapterKind::HttpServer | AdapterKind::WsServer => {
+            parse_at_least(&form.port, 1).ok_or("监听端口须为 1 至 65535 的整数")?
+        }
+        AdapterKind::WsClient | AdapterKind::HttpPost => 0,
     };
-    let role = WsRole::parse_str(form.role.trim()).unwrap_or(WsRole::Universal);
+    let heartbeat_ms =
+        parse_at_least(&form.heartbeat_ms, 1000).ok_or("心跳间隔须为不小于 1000 的整数")?;
+    let reconnect_ms =
+        parse_at_least(&form.reconnect_ms, 500).ok_or("重连间隔须为不小于 500 的整数")?;
     let host = if form.host.trim().is_empty() {
         "127.0.0.1".into()
     } else {
@@ -101,44 +109,42 @@ fn build_adapter_from_form(form: AddAdapterForm) -> Result<AdapterConfig, &'stat
         kind,
         enabled: true,
         host,
-        port: form.port,
+        port,
         url: form.url.trim().to_string(),
         token: form.token,
         post_secret: form.post_secret,
-        format,
+        format: form.format,
         report_self,
-        heartbeat_ms: if form.heartbeat_ms == 0 {
-            15_000
-        } else {
-            form.heartbeat_ms
-        },
-        reconnect_ms: if form.reconnect_ms == 0 {
-            2_000
-        } else {
-            form.reconnect_ms
-        },
-        role,
+        heartbeat_ms,
+        reconnect_ms,
+        role: form.role,
     })
 }
 
 #[derive(Deserialize)]
-pub struct AdapterNameForm {
+pub struct AdapterSwitchForm {
     pub name: String,
+    pub switch: SwitchTo,
 }
 
 pub async fn toggle_adapter_handler(
     State(state): State<WebUiState>,
-    Form(form): Form<AdapterNameForm>,
+    Form(form): Form<AdapterSwitchForm>,
 ) -> Response {
     let mut adapters = state.network.adapters().await;
     let Some(item) = adapters.iter_mut().find(|a| a.name == form.name) else {
         return redirect_network_err("适配器不存在");
     };
-    item.enabled = !item.enabled;
+    item.enabled = form.switch == SwitchTo::On;
     match state.network.apply_adapters(adapters).await {
         Ok(()) => Redirect::to("/network?ok=toggled").into_response(),
         Err(err) => redirect_network_err(&err),
     }
+}
+
+#[derive(Deserialize)]
+pub struct AdapterNameForm {
+    pub name: String,
 }
 
 pub async fn delete_adapter_handler(
@@ -307,12 +313,24 @@ pub async fn screen_page_handler(
     Query(q): Query<ScreenQuery>,
 ) -> impl IntoResponse {
     let enabled = state.takeover.load(Ordering::Relaxed);
-    pages_ops::render_screen(enabled, q.msg.as_deref())
+    let target = screen_target(&state.full_config);
+    pages_ops::render_screen(target, enabled, q.msg.as_deref())
 }
 
-pub async fn screen_takeover_handler(State(state): State<WebUiState>) -> impl IntoResponse {
-    let prev = state.takeover.fetch_xor(true, Ordering::SeqCst);
-    let label = if prev { "readonly" } else { "takeover" };
+#[derive(Deserialize)]
+pub struct TakeoverForm {
+    pub switch: SwitchTo,
+}
+
+pub async fn screen_takeover_handler(
+    State(state): State<WebUiState>,
+    Form(form): Form<TakeoverForm>,
+) -> impl IntoResponse {
+    let (enabled, label) = match form.switch {
+        SwitchTo::On => (true, "takeover"),
+        SwitchTo::Off => (false, "readonly"),
+    };
+    state.takeover.store(enabled, Ordering::SeqCst);
     Redirect::to(&format!("/screen?msg={label}"))
 }
 
@@ -364,7 +382,9 @@ pub async fn screen_live_handler(State(state): State<WebUiState>, headers: Heade
     if is_foreign_fetch(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    screen_live::live_response(state.full_config.clone(), &state.live_slots).await
+    let session = bound_session(&state.config.password, &headers);
+    let access = session_ended(state.sessions.clone(), session);
+    screen_live::live_response(state.full_config.clone(), &state.live_slots, access).await
 }
 
 /// Browsers send cookies on cross-site WebSocket handshakes, so Origin and takeover are checked here.
@@ -376,12 +396,7 @@ pub async fn screen_ws_handler(
     if !is_valid_origin(&headers) || !state.takeover.load(Ordering::SeqCst) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let session = headers
-        .get("cookie")
-        .and_then(|v| v.to_str().ok())
-        .and_then(extract_session_cookie)
-        .filter(|tok| state.sessions.contains(tok))
-        .map(str::to_owned);
+    let session = bound_session(&state.config.password, &headers);
     match upgrade {
         Ok(ws) => ws
             .max_message_size(screen_ws::MAX_WS_MESSAGE)

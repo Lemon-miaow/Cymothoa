@@ -1,16 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::Permissions;
+use std::ops::{Bound, ControlFlow};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use control::{
-    AlertSeverity, AlertView, ConversationId, ConversationRecord, ForwardNodeView, MediaView,
-    MessageOrder, MessageSegment, MessageView, OutSegment, OutboxStatus, OutboxView,
+    AlertSeverity, AlertView, ConversationId, ConversationRecord, MediaView, MessageOrder,
+    MessageSegment, MessageView, OutSegment, OutboxStatus, OutboxView,
 };
-use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{AccessGuard, Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::EngineError;
 use crate::forward::forward_cards;
@@ -20,6 +22,8 @@ const MESSAGES: TableDefinition<(&str, i64, u64), &[u8]> = TableDefinition::new(
 const MSG_BY_NATIVE: TableDefinition<u64, &[u8]> = TableDefinition::new("msg_by_native");
 const ONEBOT_IDS: TableDefinition<i32, u64> = TableDefinition::new("onebot_ids");
 const NATIVE_BY_ONEBOT: TableDefinition<u64, i32> = TableDefinition::new("native_by_onebot");
+/// Native ids stored without an event; a message missing here counts as announced.
+const QUIET: TableDefinition<u64, ()> = TableDefinition::new("quiet_messages");
 const FORWARD_INDEX: TableDefinition<&str, u64> = TableDefinition::new("forward_index");
 const FORWARD_NODES: TableDefinition<u64, u64> = TableDefinition::new("forward_nodes");
 const CONVERSATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("conversations");
@@ -28,6 +32,8 @@ const UIN_TO_UID: TableDefinition<u64, &str> = TableDefinition::new("uin_to_uid"
 const OUTBOX: TableDefinition<u64, &[u8]> = TableDefinition::new("outbox");
 const MEDIA: TableDefinition<&str, &[u8]> = TableDefinition::new("media");
 const MEDIA_BY_NAME: TableDefinition<&str, &[u8]> = TableDefinition::new("media_by_name");
+/// File keys are sender-controlled, so they live apart from the image names in `MEDIA_BY_NAME`.
+const MEDIA_BY_FILE: TableDefinition<&str, &[u8]> = TableDefinition::new("media_by_file");
 const ALERTS: TableDefinition<u64, &[u8]> = TableDefinition::new("alerts");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const MEMBER_CARDS: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("member_cards");
@@ -36,6 +42,10 @@ const META_NEXT_ONEBOT_ID: &str = "next_onebot_id";
 const META_NEXT_JOB_ID: &str = "next_job_id";
 const META_NEXT_ALERT_ID: &str = "next_alert_id";
 const SEQ_SCAN_LIMIT: usize = 500;
+/// Keeps a page of expanded forward cards far below the control line cap.
+const LIST_BYTE_BUDGET: usize = 4 * 1024 * 1024;
+const LISTED_FILES_CAP: usize = 10_000;
+const EARLY_RECALLS_CAP: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct NewMessage {
@@ -65,6 +75,8 @@ struct NativeIndex {
 struct MediaPointer {
     native_msg_id: u64,
     element_id: String,
+    #[serde(default)]
+    owner_time_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +99,15 @@ struct MemberCard {
 /// A group card that differs from the last observed one: `(uin, card_old, card_new)`.
 pub type CardChange = (u64, String, String);
 
+/// A group file known only from a host listing, addressed by the model id its download needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedGroupFile {
+    pub group_id: u64,
+    pub model_id: String,
+    pub file_name: String,
+    pub size: u64,
+}
+
 /// Persistent single-file redb store owned by the engine process.
 pub struct EngineStore {
     db: Database,
@@ -94,6 +115,8 @@ pub struct EngineStore {
     member_pulls: Mutex<HashMap<u64, Instant>>,
     forced_member_pulls: Mutex<HashMap<u64, Instant>>,
     member_pull_gates: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+    listed_files: Mutex<HashMap<String, ListedGroupFile>>,
+    early_recalls: Mutex<BTreeMap<u64, Value>>,
 }
 
 impl EngineStore {
@@ -111,11 +134,17 @@ impl EngineStore {
             member_pulls: Mutex::new(HashMap::new()),
             forced_member_pulls: Mutex::new(HashMap::new()),
             member_pull_gates: Mutex::new(HashMap::new()),
+            listed_files: Mutex::new(HashMap::new()),
+            early_recalls: Mutex::new(BTreeMap::new()),
         })
     }
 
     pub fn messages(&self) -> MessageRepo<'_> {
         MessageRepo { db: &self.db }
+    }
+
+    pub fn announced(&self) -> AnnouncedRepo<'_> {
+        AnnouncedRepo { db: &self.db }
     }
 
     pub fn identities(&self) -> IdentityRepo<'_> {
@@ -161,6 +190,36 @@ impl EngineStore {
         gates.retain(|_, gate| Arc::strong_count(gate) > 1);
         Arc::clone(gates.entry(group_id).or_default())
     }
+
+    /// Remembers listed files by file id; a listing that no longer fits replaces all earlier ones.
+    pub fn remember_listed_files(&self, files: Vec<(String, ListedGroupFile)>) {
+        let Ok(mut known) = self.listed_files.lock() else {
+            return;
+        };
+        if known.len() + files.len() > LISTED_FILES_CAP {
+            known.clear();
+        }
+        known.extend(files.into_iter().take(LISTED_FILES_CAP));
+    }
+
+    pub fn listed_file(&self, file_id: &str) -> Option<ListedGroupFile> {
+        self.listed_files.lock().ok()?.get(file_id).cloned()
+    }
+
+    /// Keeps the recall push of a message not stored yet; the lowest (oldest) ids drop out first.
+    pub fn park_early_recall(&self, native_msg_id: u64, raw: Value) {
+        let Ok(mut parked) = self.early_recalls.lock() else {
+            return;
+        };
+        parked.insert(native_msg_id, raw);
+        if parked.len() > EARLY_RECALLS_CAP {
+            parked.pop_first();
+        }
+    }
+
+    pub fn take_early_recall(&self, native_msg_id: u64) -> Option<Value> {
+        self.early_recalls.lock().ok()?.remove(&native_msg_id)
+    }
 }
 
 fn claim_slot(
@@ -186,17 +245,20 @@ pub struct MessageRepo<'a> {
 }
 
 impl MessageRepo<'_> {
+    /// Stores a message that no event reports; an existing row is returned unchanged.
     pub fn save(&self, msg: &NewMessage) -> Result<MessageView, EngineError> {
-        let (view, _) = self.save_if_new(msg)?;
+        let tx = self.db.begin_write()?;
+        let view = save_quiet_tx(&tx, msg)?;
+        tx.commit()?;
         Ok(view)
     }
 
-    /// Saves a message idempotently and reports whether a new row was inserted.
-    pub fn save_if_new(&self, msg: &NewMessage) -> Result<(MessageView, bool), EngineError> {
+    /// Stores a live message; the flag is true once, when the caller must announce it.
+    pub fn save_live(&self, msg: &NewMessage) -> Result<(MessageView, bool), EngineError> {
         let tx = self.db.begin_write()?;
-        let res = insert_message_tx(&tx, msg)?;
+        let announced = save_live_tx(&tx, msg)?;
         tx.commit()?;
-        Ok(res)
+        Ok(announced)
     }
 
     /// Returns the view only on the first transition to recalled, so each recall reports once.
@@ -263,14 +325,17 @@ impl MessageRepo<'_> {
 
     pub fn lookup_media_by_name(&self, name: &str) -> Result<Option<(u64, String)>, EngineError> {
         let rx = self.db.begin_read()?;
-        let tbl = rx.open_table(MEDIA_BY_NAME)?;
-        let Some(raw) = tbl.get(name)? else {
-            return Ok(None);
-        };
-        let ptr: MediaPointer = serde_json::from_slice(raw.value())?;
-        Ok(Some((ptr.native_msg_id, ptr.element_id)))
+        for table in [MEDIA_BY_NAME, MEDIA_BY_FILE] {
+            let Some(raw) = rx.open_table(table)?.get(name)? else {
+                continue;
+            };
+            let ptr: MediaPointer = serde_json::from_slice(raw.value())?;
+            return Ok(Some((ptr.native_msg_id, ptr.element_id)));
+        }
+        Ok(None)
     }
 
+    /// Lists one conversation by message time, or all of them by id, within a byte budget per page.
     pub fn list(
         &self,
         conversation: Option<ConversationId>,
@@ -280,14 +345,10 @@ impl MessageRepo<'_> {
         limit: usize,
     ) -> Result<Vec<MessageView>, EngineError> {
         let rx = self.db.begin_read()?;
-        let ob_ids = rx.open_table(ONEBOT_IDS)?;
-        match order {
-            MessageOrder::Forward => {
-                list_forward(&rx, &ob_ids, conversation, after_onebot_id, limit)
-            }
-            MessageOrder::Recent => {
-                list_recent(&rx, &ob_ids, conversation, before_onebot_id, limit)
-            }
+        let anchors = (after_onebot_id, before_onebot_id);
+        match conversation {
+            Some(conversation) => list_conversation(&rx, conversation, anchors, order, limit),
+            None => list_all(&rx, anchors, order, limit),
         }
     }
 
@@ -320,6 +381,90 @@ impl MessageRepo<'_> {
 pub struct PruneReport {
     pub messages: usize,
     pub media_paths: Vec<String>,
+}
+
+/// Read side of event replay: messages whose event has been, or is about to be, broadcast.
+pub struct AnnouncedRepo<'a> {
+    db: &'a Database,
+}
+
+impl AnnouncedRepo<'_> {
+    pub fn contains(&self, native_msg_id: u64) -> Result<bool, EngineError> {
+        let rx = self.db.begin_read()?;
+        let stored = rx.open_table(MSG_BY_NATIVE)?.get(native_msg_id)?.is_some();
+        Ok(stored && rx.open_table(QUIET)?.get(native_msg_id)?.is_none())
+    }
+
+    /// Highest id assigned so far, 0 for an empty store.
+    pub fn last_id(&self) -> Result<i32, EngineError> {
+        let rx = self.db.begin_read()?;
+        let ids = rx.open_table(ONEBOT_IDS)?;
+        Ok(ids.last()?.map_or(0, |(id, _)| id.value()))
+    }
+
+    /// Scans up to `limit` rows after `after_id`; `None` means the store holds no later row.
+    pub fn page_after(
+        &self,
+        after_id: i32,
+        limit: usize,
+    ) -> Result<Option<ReplayPage>, EngineError> {
+        let rx = self.db.begin_read()?;
+        let ids = rx.open_table(ONEBOT_IDS)?;
+        let quiet = rx.open_table(QUIET)?;
+        let mut page = MessagePage::new(limit);
+        let mut scanned_to = None;
+        let later = (Bound::Excluded(after_id), Bound::Unbounded);
+        for entry in ids.range(later)?.take(limit) {
+            let (id, native) = entry?;
+            if quiet.get(native.value())?.is_none()
+                && let Some(row) = message_row(&rx, native.value())?
+                && page.offer(row.value())?.is_break()
+            {
+                break;
+            }
+            scanned_to = Some(id.value());
+        }
+        page.messages.retain(|msg| !msg.recalled);
+        Ok(scanned_to.map(|scanned_to| ReplayPage {
+            messages: page.messages,
+            scanned_to,
+        }))
+    }
+}
+
+/// Replayable messages of one scan; `scanned_to` also covers the quiet and recalled rows.
+#[derive(Debug)]
+pub struct ReplayPage {
+    pub messages: Vec<MessageView>,
+    pub scanned_to: i32,
+}
+
+/// Rows of one list reply, bounded by count and by serialized size.
+struct MessagePage {
+    messages: Vec<MessageView>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl MessagePage {
+    fn new(limit: usize) -> Self {
+        Self {
+            messages: Vec::new(),
+            bytes: 0,
+            limit,
+        }
+    }
+
+    /// Adds a row unless the page is full; the first row fits whatever its size.
+    fn offer(&mut self, row: &[u8]) -> Result<ControlFlow<()>, EngineError> {
+        let over_budget = !self.messages.is_empty() && self.bytes + row.len() > LIST_BYTE_BUDGET;
+        if over_budget || self.messages.len() >= self.limit {
+            return Ok(ControlFlow::Break(()));
+        }
+        self.messages.push(serde_json::from_slice(row)?);
+        self.bytes += row.len();
+        Ok(ControlFlow::Continue(()))
+    }
 }
 
 pub struct IdentityRepo<'a> {
@@ -405,6 +550,14 @@ impl OutboxRepo<'_> {
         let result = recover_outbox_tx(&tx, now_ms)?;
         tx.commit()?;
         Ok(result)
+    }
+
+    /// Deletes all finished jobs except the newest `keep`.
+    pub fn prune_finished(&self, keep: usize) -> Result<usize, EngineError> {
+        let tx = self.db.begin_write()?;
+        let removed = prune_outbox_tx(&tx, keep)?;
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn list(&self, limit: usize) -> Result<Vec<OutboxView>, EngineError> {
@@ -506,6 +659,7 @@ fn init_tables(db: &Database) -> Result<(), EngineError> {
         let _ = tx.open_table(MSG_BY_NATIVE)?;
         let _ = tx.open_table(ONEBOT_IDS)?;
         let _ = tx.open_table(NATIVE_BY_ONEBOT)?;
+        let _ = tx.open_table(QUIET)?;
         let _ = tx.open_table(FORWARD_INDEX)?;
         let _ = tx.open_table(FORWARD_NODES)?;
         let _ = tx.open_table(CONVERSATIONS)?;
@@ -514,6 +668,7 @@ fn init_tables(db: &Database) -> Result<(), EngineError> {
         let _ = tx.open_table(OUTBOX)?;
         let _ = tx.open_table(MEDIA)?;
         let _ = tx.open_table(MEDIA_BY_NAME)?;
+        let _ = tx.open_table(MEDIA_BY_FILE)?;
         let _ = tx.open_table(ALERTS)?;
         let _ = tx.open_table(META)?;
         let _ = tx.open_table(MEMBER_CARDS)?;
@@ -522,94 +677,188 @@ fn init_tables(db: &Database) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn list_forward(
+/// `(after, before)` message ids, both exclusive.
+type Anchors = (Option<i32>, Option<i32>);
+
+fn list_all(
     rx: &redb::ReadTransaction,
-    ob_ids: &redb::ReadOnlyTable<i32, u64>,
-    conversation: Option<ConversationId>,
-    after_onebot_id: Option<i32>,
+    (after, before): Anchors,
+    order: MessageOrder,
     limit: usize,
 ) -> Result<Vec<MessageView>, EngineError> {
-    let start = after_onebot_id.map_or(1, |id| id.saturating_add(1));
-    let mut out = Vec::new();
-    for entry in ob_ids.range(start..)? {
-        let (_, native_guard) = entry?;
-        if let Some(msg) = read_message_by_native(rx, native_guard.value())?
-            && conversation.is_none_or(|c| c == msg.conversation)
+    let start = after.map_or(Bound::Unbounded, Bound::Excluded);
+    let end = before.map_or(Bound::Unbounded, Bound::Excluded);
+    let mut rows = rx.open_table(ONEBOT_IDS)?.range((start, end))?;
+    let mut page = MessagePage::new(limit);
+    while let Some(entry) = next_row(&mut rows, order) {
+        let (_, native) = entry?;
+        if let Some(row) = message_row(rx, native.value())?
+            && page.offer(row.value())?.is_break()
         {
-            out.push(msg);
-            if out.len() >= limit {
-                break;
-            }
+            break;
         }
     }
-    Ok(out)
+    Ok(page.messages)
 }
 
-fn list_recent(
+fn list_conversation(
     rx: &redb::ReadTransaction,
-    ob_ids: &redb::ReadOnlyTable<i32, u64>,
-    conversation: Option<ConversationId>,
-    before_onebot_id: Option<i32>,
+    conversation: ConversationId,
+    (after, before): Anchors,
+    order: MessageOrder,
     limit: usize,
 ) -> Result<Vec<MessageView>, EngineError> {
-    let mut out = Vec::new();
-    let iter = match before_onebot_id {
-        Some(before) => ob_ids.range(..before)?,
-        None => ob_ids.iter()?,
+    let start = match after {
+        Some(id) => Bound::Excluded(time_position(rx, id)?),
+        None => Bound::Included((i64::MIN, u64::MIN)),
     };
-    for entry in iter.rev() {
-        let (_, native_guard) = entry?;
-        if let Some(msg) = read_message_by_native(rx, native_guard.value())?
-            && conversation.is_none_or(|c| c == msg.conversation)
-        {
-            out.push(msg);
-            if out.len() >= limit {
-                break;
-            }
+    let end = match before {
+        Some(id) => Bound::Excluded(time_position(rx, id)?),
+        None => Bound::Included((i64::MAX, u64::MAX)),
+    };
+    let key = conversation.key();
+    let row_key = |(time, native): (i64, u64)| (key.as_str(), time, native);
+    let mut rows = rx
+        .open_table(MESSAGES)?
+        .range((start.map(row_key), end.map(row_key)))?;
+    let mut page = MessagePage::new(limit);
+    while let Some(entry) = next_row(&mut rows, order) {
+        let (_, row) = entry?;
+        if page.offer(row.value())?.is_break() {
+            break;
         }
     }
-    Ok(out)
+    Ok(page.messages)
+}
+
+fn next_row<I: DoubleEndedIterator>(rows: &mut I, order: MessageOrder) -> Option<I::Item> {
+    match order {
+        MessageOrder::Forward => rows.next(),
+        MessageOrder::Recent => rows.next_back(),
+    }
+}
+
+/// Backfilled history gets new ids for old messages, so an id alone gives no place in time order.
+fn time_position(rx: &redb::ReadTransaction, onebot_id: i32) -> Result<(i64, u64), EngineError> {
+    let unknown = || EngineError::NotFound(format!("message {onebot_id}"));
+    let ids = rx.open_table(ONEBOT_IDS)?;
+    let native = ids.get(onebot_id)?.ok_or_else(unknown)?.value();
+    let by_native = rx.open_table(MSG_BY_NATIVE)?;
+    let raw = by_native.get(native)?.ok_or_else(unknown)?;
+    let index: NativeIndex = serde_json::from_slice(raw.value())?;
+    Ok((index.msg_time_ms, native))
+}
+
+fn save_quiet_tx(
+    tx: &redb::WriteTransaction,
+    msg: &NewMessage,
+) -> Result<MessageView, EngineError> {
+    if let Some(stored) = stored_message_tx(tx, msg.native_msg_id)? {
+        return Ok(stored);
+    }
+    tx.open_table(QUIET)?.insert(msg.native_msg_id, ())?;
+    insert_message_tx(tx, msg)
+}
+
+fn save_live_tx(
+    tx: &redb::WriteTransaction,
+    msg: &NewMessage,
+) -> Result<(MessageView, bool), EngineError> {
+    let Some(mut view) = stored_message_tx(tx, msg.native_msg_id)? else {
+        return Ok((insert_message_tx(tx, msg)?, true));
+    };
+    let was_quiet = tx.open_table(QUIET)?.remove(msg.native_msg_id)?.is_some();
+    let changed = if was_quiet {
+        promote_quiet_view(&mut view, msg);
+        true
+    } else {
+        adopt_forward_nodes(&mut view.segments, &msg.segments)
+    };
+    if changed {
+        put_message_row_tx(tx, &view)?;
+        index_message_tx(tx, &view)?;
+    }
+    let announce = was_quiet && !view.recalled;
+    Ok((view, announce))
+}
+
+/// Quiet rows may hold unresolved mentions and senders, so the live copy replaces those parts.
+fn promote_quiet_view(view: &mut MessageView, msg: &NewMessage) {
+    let mut segments = msg.segments.clone();
+    adopt_forward_nodes(&mut segments, &view.segments);
+    view.segments = segments;
+    view.sender_uin = msg.sender_uin.or(view.sender_uin);
+}
+
+/// Fills unexpanded cards of `target` from the same cards in `source` and reports any change.
+fn adopt_forward_nodes(target: &mut [MessageSegment], source: &[MessageSegment]) -> bool {
+    let mut changed = false;
+    for (bare, expanded) in target.iter_mut().zip(source) {
+        if let (
+            MessageSegment::Forward {
+                res_id,
+                nodes: missing @ None,
+                ..
+            },
+            MessageSegment::Forward {
+                res_id: source_id,
+                nodes: Some(nodes),
+                ..
+            },
+        ) = (bare, expanded)
+            && res_id == source_id
+        {
+            *missing = Some(nodes.clone());
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn insert_message_tx(
     tx: &redb::WriteTransaction,
     msg: &NewMessage,
-) -> Result<(MessageView, bool), EngineError> {
-    let mut msgs = tx.open_table(MESSAGES)?;
-    let mut by_native = tx.open_table(MSG_BY_NATIVE)?;
-    if let Some(existing) = lookup_existing_message(&by_native, &msgs, msg.native_msg_id)? {
-        return Ok((existing, false));
-    }
-
-    let mut meta = tx.open_table(META)?;
-    let raw_id = next_counter(&mut meta, META_NEXT_ONEBOT_ID)?;
+) -> Result<MessageView, EngineError> {
+    let raw_id = next_counter(&mut tx.open_table(META)?, META_NEXT_ONEBOT_ID)?;
     let onebot_id = i32::try_from(raw_id)
         .map_err(|_| EngineError::Storage("onebot_id counter overflowed i32".into()))?;
     let conv_key = msg.conversation.key();
     let view = build_message_view(msg, onebot_id);
-    let encoded = serde_json::to_vec(&view)?;
     let index = serde_json::to_vec(&NativeIndex {
         conv_key: conv_key.clone(),
         msg_time_ms: msg.msg_time_ms,
         onebot_id,
     })?;
 
-    msgs.insert(
-        (conv_key.as_str(), msg.msg_time_ms, msg.native_msg_id),
-        encoded.as_slice(),
-    )?;
-    by_native.insert(msg.native_msg_id, index.as_slice())?;
+    put_message_row_tx(tx, &view)?;
+    tx.open_table(MSG_BY_NATIVE)?
+        .insert(msg.native_msg_id, index.as_slice())?;
     tx.open_table(ONEBOT_IDS)?
         .insert(onebot_id, msg.native_msg_id)?;
     tx.open_table(NATIVE_BY_ONEBOT)?
         .insert(msg.native_msg_id, onebot_id)?;
     upsert_conversation_tx(tx, &conv_key, msg)?;
-    index_forward_segments_tx(tx, msg)?;
-    index_media_segments_tx(tx, msg)?;
-    if let Some(uin) = msg.sender_uin {
-        put_identities_tx(tx, &[(msg.sender_uid.clone(), uin)])?;
+    index_message_tx(tx, &view)?;
+    Ok(view)
+}
+
+fn put_message_row_tx(tx: &redb::WriteTransaction, view: &MessageView) -> Result<(), EngineError> {
+    let conv_key = view.conversation.key();
+    let row = serde_json::to_vec(view)?;
+    tx.open_table(MESSAGES)?.insert(
+        (conv_key.as_str(), view.msg_time_ms, view.native_msg_id),
+        row.as_slice(),
+    )?;
+    Ok(())
+}
+
+fn index_message_tx(tx: &redb::WriteTransaction, view: &MessageView) -> Result<(), EngineError> {
+    index_forward_segments_tx(tx, view)?;
+    index_media_tx(tx, view.native_msg_id, view.msg_time_ms, &view.segments)?;
+    if let Some(uin) = view.sender_uin {
+        put_identities_tx(tx, &[(view.sender_uid.clone(), uin)])?;
     }
-    Ok((view, true))
+    Ok(())
 }
 
 fn upsert_conversation_tx(
@@ -641,25 +890,24 @@ fn upsert_conversation_tx(
 
 fn index_forward_segments_tx(
     tx: &redb::WriteTransaction,
-    msg: &NewMessage,
+    view: &MessageView,
 ) -> Result<(), EngineError> {
     let mut by_res = tx.open_table(FORWARD_INDEX)?;
     let mut by_node = tx.open_table(FORWARD_NODES)?;
-    let mut by_name = tx.open_table(MEDIA_BY_NAME)?;
-    for card in forward_cards(&msg.segments) {
+    for card in forward_cards(&view.segments) {
         let res_taken = card.res_id.is_empty() || by_res.get(card.res_id)?.is_some();
         if !res_taken {
-            by_res.insert(card.res_id, msg.native_msg_id)?;
+            by_res.insert(card.res_id, view.native_msg_id)?;
         }
         for node in card.nodes.unwrap_or_default() {
-            if node.native_msg_id == 0 || node.native_msg_id == msg.native_msg_id {
+            if node.native_msg_id == 0 || node.native_msg_id == view.native_msg_id {
                 continue;
             }
             let node_taken = by_node.get(node.native_msg_id)?.is_some();
             if !node_taken {
-                by_node.insert(node.native_msg_id, msg.native_msg_id)?;
+                by_node.insert(node.native_msg_id, view.native_msg_id)?;
             }
-            index_node_media_tx(&mut by_name, node)?;
+            index_media_tx(tx, node.native_msg_id, view.msg_time_ms, &node.segments)?;
         }
     }
     Ok(())
@@ -701,12 +949,13 @@ fn take_old_messages_tx(
     Ok((removed, views))
 }
 
-/// Drops a message's id and forward index rows, returning itself and the forward nodes it owned as media holders.
+/// Drops a message's id and forward index rows, returning it and its owned nodes as media holders.
 fn unindex_message_tx<'v>(
     tx: &redb::WriteTransaction,
     view: &'v MessageView,
 ) -> Result<Vec<(u64, &'v [MessageSegment])>, EngineError> {
     let native = view.native_msg_id;
+    tx.open_table(QUIET)?.remove(native)?;
     tx.open_table(MSG_BY_NATIVE)?.remove(native)?;
     tx.open_table(ONEBOT_IDS)?.remove(view.onebot_id)?;
     tx.open_table(NATIVE_BY_ONEBOT)?.remove(native)?;
@@ -738,18 +987,7 @@ fn drop_media_rows_tx(
     holder: u64,
     segments: &[MessageSegment],
 ) -> Result<Vec<String>, EngineError> {
-    let mut by_name = tx.open_table(MEDIA_BY_NAME)?;
-    for (_, keys) in segments.iter().filter_map(media_lookup_keys) {
-        for key in keys.into_iter().flatten() {
-            let points_here = by_name
-                .get(key)?
-                .and_then(|raw| serde_json::from_slice::<MediaPointer>(raw.value()).ok())
-                .is_some_and(|ptr| ptr.native_msg_id == holder);
-            if points_here {
-                by_name.remove(key)?;
-            }
-        }
-    }
+    drop_media_keys_tx(tx, holder, segments)?;
     let mut media = tx.open_table(MEDIA)?;
     let (start, end) = (format!("{holder}:"), format!("{holder};"));
     let rows = media
@@ -764,64 +1002,124 @@ fn drop_media_rows_tx(
     Ok(paths)
 }
 
-fn index_node_media_tx(
-    by_name: &mut redb::Table<&str, &[u8]>,
-    node: &ForwardNodeView,
+fn drop_media_keys_tx(
+    tx: &redb::WriteTransaction,
+    holder: u64,
+    segments: &[MessageSegment],
 ) -> Result<(), EngineError> {
-    for seg in &node.segments {
-        let Some((el_id, keys)) = media_lookup_keys(seg) else {
-            continue;
-        };
-        let ptr = serde_json::to_vec(&MediaPointer {
-            native_msg_id: node.native_msg_id,
-            element_id: el_id.to_string(),
-        })?;
-        for key in keys.into_iter().flatten() {
-            let taken = by_name.get(key)?.is_some();
-            if !taken {
-                by_name.insert(key, ptr.as_slice())?;
+    let lookups = segments.iter().filter_map(media_lookup);
+    let keys: Vec<&str> = lookups.flat_map(|m| m.keys.into_iter().flatten()).collect();
+    for table in [MEDIA_BY_NAME, MEDIA_BY_FILE] {
+        let mut pointers = tx.open_table(table)?;
+        for key in &keys {
+            if media_pointer(&pointers, key)?.is_some_and(|ptr| ptr.native_msg_id == holder) {
+                pointers.remove(*key)?;
             }
         }
     }
     Ok(())
 }
 
-fn index_media_segments_tx(
+/// `holder` is a message or forward node; `owner_time_ms` is the time of the stored message.
+fn index_media_tx(
     tx: &redb::WriteTransaction,
-    msg: &NewMessage,
+    holder: u64,
+    owner_time_ms: i64,
+    segments: &[MessageSegment],
 ) -> Result<(), EngineError> {
     let mut by_name = tx.open_table(MEDIA_BY_NAME)?;
-    for seg in &msg.segments {
-        let Some((el_id, keys)) = media_lookup_keys(seg) else {
-            continue;
+    let mut by_file = tx.open_table(MEDIA_BY_FILE)?;
+    for lookup in segments.iter().filter_map(media_lookup) {
+        let ptr = MediaPointer {
+            native_msg_id: holder,
+            element_id: lookup.element_id.to_string(),
+            owner_time_ms,
         };
-        let ptr = serde_json::to_vec(&MediaPointer {
-            native_msg_id: msg.native_msg_id,
-            element_id: el_id.to_string(),
-        })?;
-        for key in keys.into_iter().flatten() {
-            by_name.insert(key, ptr.as_slice())?;
+        for key in lookup.keys.into_iter().flatten() {
+            match lookup.kind {
+                MediaKind::Image => claim_image_key(&mut by_name, key, &ptr)?,
+                MediaKind::File => claim_file_key(&mut by_file, key, &ptr)?,
+            }
         }
     }
     Ok(())
 }
 
+/// The newest message holds an image key, so pruning an older copy keeps the key alive.
+fn claim_image_key(
+    by_name: &mut redb::Table<&str, &[u8]>,
+    key: &str,
+    ptr: &MediaPointer,
+) -> Result<(), EngineError> {
+    let held = media_pointer(by_name, key)?;
+    if held.is_none_or(|held| held.owner_time_ms <= ptr.owner_time_ms) {
+        by_name.insert(key, serde_json::to_vec(ptr)?.as_slice())?;
+    }
+    Ok(())
+}
+
+/// The first message holds a file key, so a later sender cannot take it over.
+fn claim_file_key(
+    by_file: &mut redb::Table<&str, &[u8]>,
+    key: &str,
+    ptr: &MediaPointer,
+) -> Result<(), EngineError> {
+    if media_pointer(by_file, key)?.is_none() {
+        by_file.insert(key, serde_json::to_vec(ptr)?.as_slice())?;
+    }
+    Ok(())
+}
+
+fn media_pointer(
+    pointers: &redb::Table<&str, &[u8]>,
+    key: &str,
+) -> Result<Option<MediaPointer>, EngineError> {
+    let Some(raw) = pointers.get(key)? else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_slice(raw.value())?))
+}
+
+#[derive(Clone, Copy)]
+enum MediaKind {
+    Image,
+    File,
+}
+
+struct MediaLookup<'s> {
+    kind: MediaKind,
+    element_id: &'s str,
+    keys: [Option<&'s str>; 2],
+}
+
 /// Sender-chosen file names are never keys, so one sender cannot shadow another's media.
-fn media_lookup_keys(seg: &MessageSegment) -> Option<(&str, [Option<&str>; 3])> {
-    let (el_id, keys) = match seg {
+fn media_lookup(seg: &MessageSegment) -> Option<MediaLookup<'_>> {
+    let (kind, element_id, keys) = match seg {
         MessageSegment::Image {
             element_id, md5, ..
-        } => (element_id, [seg.md5_image_name(), md5.as_deref(), None]),
+        } => (
+            MediaKind::Image,
+            element_id,
+            [seg.md5_image_name(), md5.as_deref()],
+        ),
         MessageSegment::File {
             element_id,
             md5,
             file_id,
             ..
-        } => (element_id, [None, md5.as_deref(), file_id.as_deref()]),
+        } => (
+            MediaKind::File,
+            element_id,
+            [md5.as_deref(), file_id.as_deref()],
+        ),
         _ => return None,
     };
-    let keys = keys.map(|k| k.filter(|s| !s.is_empty()));
-    (!el_id.is_empty()).then_some((el_id.as_str(), keys))
+    let keys = keys.map(|key| key.filter(|k| !k.is_empty()));
+    (!element_id.is_empty()).then_some(MediaLookup {
+        kind,
+        element_id,
+        keys,
+    })
 }
 
 fn build_message_view(msg: &NewMessage, onebot_id: i32) -> MessageView {
@@ -843,15 +1141,16 @@ fn build_message_view(msg: &NewMessage, onebot_id: i32) -> MessageView {
     }
 }
 
-fn lookup_existing_message(
-    by_native: &redb::Table<u64, &[u8]>,
-    msgs: &redb::Table<(&str, i64, u64), &[u8]>,
+fn stored_message_tx(
+    tx: &redb::WriteTransaction,
     native_msg_id: u64,
 ) -> Result<Option<MessageView>, EngineError> {
+    let by_native = tx.open_table(MSG_BY_NATIVE)?;
     let Some(existing) = by_native.get(native_msg_id)? else {
         return Ok(None);
     };
     let idx: NativeIndex = serde_json::from_slice(existing.value())?;
+    let msgs = tx.open_table(MESSAGES)?;
     let Some(raw) = msgs.get((idx.conv_key.as_str(), idx.msg_time_ms, native_msg_id))? else {
         return Ok(None);
     };
@@ -862,28 +1161,12 @@ fn mark_recalled_tx(
     tx: &redb::WriteTransaction,
     native_msg_id: u64,
 ) -> Result<Option<MessageView>, EngineError> {
-    let by_native = tx.open_table(MSG_BY_NATIVE)?;
-    let Some(idx_raw) = by_native.get(native_msg_id)? else {
+    let stored = stored_message_tx(tx, native_msg_id)?;
+    let Some(mut view) = stored.filter(|view| !view.recalled) else {
         return Ok(None);
     };
-    let idx: NativeIndex = serde_json::from_slice(idx_raw.value())?;
-    let mut msgs = tx.open_table(MESSAGES)?;
-    let mut view: MessageView = {
-        let Some(msg_raw) = msgs.get((idx.conv_key.as_str(), idx.msg_time_ms, native_msg_id))?
-        else {
-            return Ok(None);
-        };
-        serde_json::from_slice(msg_raw.value())?
-    };
-    if view.recalled {
-        return Ok(None);
-    }
     view.recalled = true;
-    let bytes = serde_json::to_vec(&view)?;
-    msgs.insert(
-        (idx.conv_key.as_str(), idx.msg_time_ms, native_msg_id),
-        bytes.as_slice(),
-    )?;
+    put_message_row_tx(tx, &view)?;
     Ok(Some(view))
 }
 
@@ -985,6 +1268,9 @@ fn update_outbox_tx(
         stored.view.onebot_id = onebot_id;
     }
     stored.view.error = error;
+    if status.is_terminal() {
+        stored.segments.clear();
+    }
     let bytes = serde_json::to_vec(&stored)?;
     outbox.insert(job_id, bytes.as_slice())?;
     Ok(())
@@ -994,14 +1280,13 @@ fn recover_outbox_tx(
     tx: &redb::WriteTransaction,
     now_ms: i64,
 ) -> Result<(usize, Vec<QueuedSend>), EngineError> {
-    let mut recovered = Vec::new();
-    let mut queued = Vec::new();
-    {
-        let outbox = tx.open_table(OUTBOX)?;
-        for entry in outbox.iter()? {
-            let (k, v) = entry?;
-            let mut stored: StoredOutbox = serde_json::from_slice(v.value())?;
-            if stored.view.status == OutboxStatus::Queued {
+    let mut outbox = tx.open_table(OUTBOX)?;
+    let (mut interrupted, mut queued, mut finished) = (0, Vec::new(), Vec::new());
+    for entry in outbox.iter()? {
+        let (_, raw) = entry?;
+        let mut stored: StoredOutbox = serde_json::from_slice(raw.value())?;
+        match stored.view.status {
+            OutboxStatus::Queued => {
                 queued.push(QueuedSend {
                     job_id: stored.view.job_id,
                     conversation: stored.view.conversation,
@@ -1010,20 +1295,44 @@ fn recover_outbox_tx(
                 });
                 continue;
             }
-            if stored.view.status == OutboxStatus::Sending {
+            OutboxStatus::Sending => {
                 stored.view.status = OutboxStatus::Unknown;
                 stored.view.updated_ms = now_ms;
                 stored.view.error = Some("engine restarted during send".into());
-                recovered.push((k.value(), serde_json::to_vec(&stored)?));
+                interrupted += 1;
             }
+            OutboxStatus::Sent | OutboxStatus::Failed | OutboxStatus::Unknown
+                if stored.segments.is_empty() =>
+            {
+                continue;
+            }
+            OutboxStatus::Sent | OutboxStatus::Failed | OutboxStatus::Unknown => {}
+        }
+        stored.segments.clear();
+        finished.push(stored);
+    }
+    for stored in finished {
+        let bytes = serde_json::to_vec(&stored)?;
+        outbox.insert(stored.view.job_id, bytes.as_slice())?;
+    }
+    Ok((interrupted, queued))
+}
+
+fn prune_outbox_tx(tx: &redb::WriteTransaction, keep: usize) -> Result<usize, EngineError> {
+    let mut outbox = tx.open_table(OUTBOX)?;
+    let mut newest_first = Vec::new();
+    for entry in outbox.iter()?.rev() {
+        let (job_id, raw) = entry?;
+        let stored: StoredOutbox = serde_json::from_slice(raw.value())?;
+        if stored.view.status.is_terminal() {
+            newest_first.push(job_id.value());
         }
     }
-    let count = recovered.len();
-    let mut outbox = tx.open_table(OUTBOX)?;
-    for (k, bytes) in recovered {
-        outbox.insert(k, bytes.as_slice())?;
+    let expired = newest_first.get(keep..).unwrap_or_default();
+    for job_id in expired {
+        outbox.remove(*job_id)?;
     }
-    Ok((count, queued))
+    Ok(expired.len())
 }
 
 fn raise_alert_tx(
@@ -1084,16 +1393,23 @@ fn read_message_by_native(
     rx: &redb::ReadTransaction,
     native_id: u64,
 ) -> Result<Option<MessageView>, EngineError> {
+    let Some(raw) = message_row(rx, native_id)? else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_slice(raw.value())?))
+}
+
+fn message_row(
+    rx: &redb::ReadTransaction,
+    native_id: u64,
+) -> Result<Option<AccessGuard<'static, &'static [u8]>>, EngineError> {
     let by_native = rx.open_table(MSG_BY_NATIVE)?;
     let Some(idx_raw) = by_native.get(native_id)? else {
         return Ok(None);
     };
     let idx: NativeIndex = serde_json::from_slice(idx_raw.value())?;
     let msgs = rx.open_table(MESSAGES)?;
-    match msgs.get((idx.conv_key.as_str(), idx.msg_time_ms, native_id))? {
-        Some(raw) => Ok(Some(serde_json::from_slice(raw.value())?)),
-        None => Ok(None),
-    }
+    Ok(msgs.get((idx.conv_key.as_str(), idx.msg_time_ms, native_id))?)
 }
 
 fn next_counter(meta: &mut redb::Table<&str, u64>, key: &str) -> Result<u64, EngineError> {
@@ -1103,9 +1419,11 @@ fn next_counter(meta: &mut redb::Table<&str, u64>, key: &str) -> Result<u64, Eng
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    use control::ForwardNodeView;
 
     use super::*;
 
@@ -1177,7 +1495,7 @@ mod tests {
         }
     }
 
-    fn group_message(native_msg_id: u64, segments: Vec<MessageSegment>) -> NewMessage {
+    pub(crate) fn group_message(native_msg_id: u64, segments: Vec<MessageSegment>) -> NewMessage {
         NewMessage {
             native_msg_id,
             conversation: ConversationId::Group { group_id: 999 },
@@ -1321,6 +1639,241 @@ mod tests {
         );
         assert!(store.media().get(7001, "e_img").expect("media").is_none());
         assert!(store.media().get(5003, "e_c").expect("media").is_some());
+        let rx = store.db.begin_read().expect("read");
+        let quiet = rx.open_table(QUIET).expect("quiet");
+        assert_eq!(quiet.len().expect("len"), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn image_key_follows_its_newest_holder_through_pruning() {
+        let path = temp_db("image_owner");
+        let store = EngineStore::open(&path).expect("open");
+        let old = group_message(5001, vec![image("e_old", "sticker")]);
+        let node = forward_node(7001, vec![image("e_node", "sticker")]);
+        let mut newer = group_message(5002, vec![card("res_new", 5002, vec![node])]);
+        newer.msg_time_ms += 10_000;
+        let mut backfilled = group_message(5000, vec![image("e_back", "sticker")]);
+        backfilled.msg_time_ms -= 1000;
+        for msg in [old, newer, backfilled] {
+            store.messages().save(&msg).expect("save");
+        }
+        let cutoff = 1_700_000_005_000;
+        let pruned = store.messages().prune_before(cutoff, 10).expect("prune");
+        let holder = store.messages().lookup_media_by_name("sticker");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(pruned.messages, 2);
+        assert_eq!(holder.expect("lookup"), Some((7001, "e_node".to_string())));
+    }
+
+    #[test]
+    fn quiet_row_is_announced_once_with_the_details_of_the_live_copy() {
+        let path = temp_db("quiet_live");
+        let store = EngineStore::open(&path).expect("open");
+        let messages = store.messages();
+        let mention = |uin| MessageSegment::At {
+            uin,
+            uid: Some("u_bot".into()),
+            all: false,
+        };
+        let bare = MessageSegment::Forward {
+            res_id: "res_top".into(),
+            root_msg_id: 5001,
+            summary: vec![],
+            nodes: None,
+        };
+        let expanded = card("res_top", 5001, vec![forward_node(7001, vec![])]);
+        let mut quiet = group_message(5001, vec![mention(None), bare]);
+        quiet.sender_uin = None;
+        let live = group_message(5001, vec![mention(Some(77)), expanded]);
+
+        let stored = messages.save(&quiet).expect("quiet");
+        assert!(!store.announced().contains(5001).expect("quiet"));
+        let (view, first) = messages.save_live(&live).expect("live");
+        assert!(first);
+        assert_eq!(view.onebot_id, stored.onebot_id);
+        assert_eq!(view.sender_uin, Some(12345));
+        assert_eq!(view.segments, live.segments);
+        let owner = messages.forward_node_owner(7001).expect("owner");
+        assert_eq!(owner, Some(view));
+        assert!(store.announced().contains(5001).expect("live"));
+        assert!(!messages.save_live(&live).expect("again").1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn quiet_row_recalled_before_its_live_copy_is_not_announced() {
+        let path = temp_db("quiet_recalled");
+        let store = EngineStore::open(&path).expect("open");
+        let messages = store.messages();
+        let msg = group_message(5001, vec![]);
+        messages.save(&msg).expect("quiet");
+        messages.mark_recalled(5001).expect("recall");
+        let (view, first) = messages.save_live(&msg).expect("live");
+        assert!(view.recalled);
+        assert!(!first);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn replay_scans_past_quiet_and_recalled_rows() {
+        let path = temp_db("replay");
+        let store = EngineStore::open(&path).expect("open");
+        let messages = store.messages();
+        let live = |native| messages.save_live(&group_message(native, vec![]));
+        live(1).expect("first");
+        messages.save(&group_message(2, vec![])).expect("quiet");
+        live(3).expect("third");
+        messages.mark_recalled(3).expect("recall");
+        live(4).expect("fourth");
+        let scan = |after| {
+            let page = store.announced().page_after(after, 3).expect("page")?;
+            let ids: Vec<u64> = page.messages.iter().map(|m| m.native_msg_id).collect();
+            Some((ids, page.scanned_to))
+        };
+        assert_eq!(scan(0), Some((vec![1], 3)));
+        assert_eq!(scan(3), Some((vec![4], 4)));
+        assert_eq!(scan(4), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pages_stop_at_the_byte_budget_but_never_come_back_empty() {
+        let path = temp_db("budget");
+        let store = EngineStore::open(&path).expect("open");
+        let text = |len: usize| MessageSegment::Text {
+            text: "x".repeat(len),
+        };
+        for (native, len) in [(1, 5 * 1024 * 1024), (2, 10)] {
+            let msg = group_message(native, vec![text(len)]);
+            store.messages().save_live(&msg).expect("save");
+        }
+        let page = |before| {
+            let listed = store
+                .messages()
+                .list(None, None, before, MessageOrder::Recent, 10)
+                .expect("page");
+            listed.iter().map(|m| m.onebot_id).collect::<Vec<_>>()
+        };
+        assert_eq!(page(None), [2]);
+        assert_eq!(page(Some(2)), [1]);
+        let replayed = store.announced().page_after(0, 10).expect("replay");
+        assert_eq!(replayed.map(|p| p.scanned_to), Some(1));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn conversation_pages_follow_message_time_within_one_chat() {
+        let path = temp_db("conv_pages");
+        let store = EngineStore::open(&path).expect("open");
+        let at = |native, group_id, offset: i64| NewMessage {
+            conversation: ConversationId::Group { group_id },
+            msg_time_ms: 1_700_000_000_000 + offset,
+            ..group_message(native, vec![])
+        };
+        for msg in [
+            at(11, 999, 1000),
+            at(12, 999, 2000),
+            at(10, 999, 0),
+            at(20, 1000, 1500),
+        ] {
+            store.messages().save(&msg).expect("save");
+        }
+        let page = |after, before, order| {
+            let conversation = Some(ConversationId::Group { group_id: 999 });
+            let listed = store.messages().list(conversation, after, before, order, 2);
+            listed.map(|rows| rows.iter().map(|m| m.native_msg_id).collect::<Vec<_>>())
+        };
+        let recent = |before| page(None, before, MessageOrder::Recent).expect("recent");
+        assert_eq!(recent(None), [12, 11]);
+        assert_eq!(recent(Some(1)), [10]);
+        assert!(recent(Some(3)).is_empty());
+        let forward = page(Some(3), None, MessageOrder::Forward).expect("forward");
+        assert_eq!(forward, [11, 12]);
+        assert!(matches!(
+            page(None, Some(99), MessageOrder::Recent),
+            Err(EngineError::NotFound(_))
+        ));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    pub(crate) fn garble_outbox_row(store: &EngineStore, job_id: u64) {
+        let tx = store.db.begin_write().expect("begin");
+        tx.open_table(OUTBOX)
+            .expect("outbox")
+            .insert(job_id, b"{".as_slice())
+            .expect("insert");
+        tx.commit().expect("commit");
+    }
+
+    fn payload_len(store: &EngineStore, job_id: u64) -> usize {
+        let rx = store.db.begin_read().expect("read");
+        let outbox = rx.open_table(OUTBOX).expect("outbox");
+        let raw = outbox.get(job_id).expect("get").expect("row");
+        let stored: StoredOutbox = serde_json::from_slice(raw.value()).expect("decode");
+        stored.segments.len()
+    }
+
+    #[test]
+    fn finished_jobs_lose_their_payload_and_only_the_newest_are_kept() {
+        let path = temp_db("finished_jobs");
+        let store = EngineStore::open(&path).expect("open");
+        let outbox = store.outbox();
+        let conversation = ConversationId::Group { group_id: 1 };
+        let payload = [OutSegment::Text { text: "hi".into() }];
+        for _ in 0..4 {
+            outbox
+                .create(conversation, &payload, None, 10)
+                .expect("create");
+        }
+        let advance = |job_id, status| {
+            outbox
+                .update_status(job_id, status, 20, None, None, None)
+                .expect("update");
+        };
+        advance(1, OutboxStatus::Sent);
+        advance(2, OutboxStatus::Failed);
+        advance(3, OutboxStatus::Sending);
+        assert_eq!([1, 2, 3, 4].map(|id| payload_len(&store, id)), [0, 0, 1, 1]);
+
+        let (interrupted, queued) = outbox.recover_on_start(30).expect("recover");
+        assert_eq!(interrupted, 1);
+        assert_eq!(queued.iter().map(|j| j.job_id).collect::<Vec<_>>(), [4]);
+        assert_eq!(payload_len(&store, 3), 0);
+
+        assert_eq!(outbox.prune_finished(1).expect("prune"), 2);
+        let kept = outbox.list(10).expect("list");
+        assert_eq!(kept.iter().map(|j| j.job_id).collect::<Vec<_>>(), [4, 3]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn restart_clears_payloads_that_finished_jobs_still_hold() {
+        let path = temp_db("legacy_payload");
+        let store = EngineStore::open(&path).expect("open");
+        let conversation = ConversationId::Group { group_id: 1 };
+        let payload = vec![OutSegment::Text { text: "hi".into() }];
+        let mut view = store
+            .outbox()
+            .create(conversation, &payload, None, 10)
+            .expect("create");
+        view.status = OutboxStatus::Sent;
+        let job_id = view.job_id;
+        let row = serde_json::to_vec(&StoredOutbox {
+            view,
+            segments: payload,
+            temp_group_id: None,
+        });
+        let tx = store.db.begin_write().expect("begin");
+        tx.open_table(OUTBOX)
+            .expect("outbox")
+            .insert(job_id, row.expect("encode").as_slice())
+            .expect("insert");
+        tx.commit().expect("commit");
+
+        let (interrupted, queued) = store.outbox().recover_on_start(30).expect("recover");
+        assert_eq!((interrupted, queued.len()), (0, 0));
+        assert_eq!(payload_len(&store, job_id), 0);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1380,16 +1933,16 @@ mod tests {
         let path = temp_db("name_takeover");
         let store = EngineStore::open(&path).expect("open");
         store.messages().save(&sample_image_msg(1)).expect("save");
-        let image_name = format!("{:032x}.png", 1);
+        let (image_md5, image_name) = (format!("{:032x}", 1), format!("{:032x}.png", 1));
         let mut forged = sample_image_msg(2);
         forged.segments = vec![
             MessageSegment::File {
                 element_id: "el_f".into(),
                 file_name: image_name.clone(),
                 path: None,
-                md5: None,
+                md5: Some(image_md5.clone()),
                 size: 10,
-                file_id: None,
+                file_id: Some(image_name.clone()),
             },
             MessageSegment::Image {
                 element_id: "el_p".into(),
@@ -1405,6 +1958,7 @@ mod tests {
         store.messages().save(&forged).expect("save forged");
         let lookup = |key: &str| store.messages().lookup_media_by_name(key).expect("key");
         assert_eq!(lookup(&image_name), Some((7001, "el_1".into())));
+        assert_eq!(lookup(&image_md5), Some((7001, "el_1".into())));
         assert_eq!(lookup("plain.png"), None);
         let _ = std::fs::remove_file(&path);
     }

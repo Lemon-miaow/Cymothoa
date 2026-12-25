@@ -14,6 +14,14 @@ pub struct QueuedSend {
     pub temp_group_id: Option<u64>,
 }
 
+/// A job already off the queue whose start could not be stored; the caller must fail it.
+#[derive(Debug)]
+pub struct UnstartedJob {
+    pub conversation: ConversationId,
+    pub job_id: u64,
+    pub error: EngineError,
+}
+
 /// Per-conversation FIFO send queue with configurable rate limiting.
 pub struct OutboxScheduler {
     config: OutboxConfig,
@@ -86,7 +94,7 @@ impl OutboxScheduler {
         &mut self,
         store: &EngineStore,
         now_ms: i64,
-    ) -> Result<Option<QueuedSend>, EngineError> {
+    ) -> Result<Option<QueuedSend>, UnstartedJob> {
         let min_gap = self.config.min_interval_ms as i64;
         let ready_conv = self
             .queues
@@ -111,14 +119,14 @@ impl OutboxScheduler {
             self.queues.remove(&conv);
         }
 
-        store.outbox().update_status(
-            job.job_id,
-            OutboxStatus::Sending,
-            now_ms,
-            None,
-            None,
-            None,
-        )?;
+        store
+            .outbox()
+            .update_status(job.job_id, OutboxStatus::Sending, now_ms, None, None, None)
+            .map_err(|error| UnstartedJob {
+                conversation: conv,
+                job_id: job.job_id,
+                error,
+            })?;
         self.in_flight.insert(conv, job.job_id);
         Ok(Some(job))
     }
@@ -171,6 +179,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+    use crate::store::tests::garble_outbox_row;
 
     static DB_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -226,6 +235,27 @@ mod tests {
             .expect("pop 2")
             .expect("job 2");
         assert_eq!(popped2.job_id, j2.job_id);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unstorable_start_hands_the_job_back_and_frees_the_queue() {
+        let path = temp_db("unstarted");
+        let store = EngineStore::open(&path).expect("open store");
+        let conv = ConversationId::Group { group_id: 42 };
+        let mut sched = OutboxScheduler::new(OutboxConfig::default());
+        let mut enqueue = |text: &str| {
+            let segments = vec![OutSegment::Text { text: text.into() }];
+            let job = sched.enqueue(&store, conv, segments, None, 1000);
+            job.expect("enqueue").job_id
+        };
+        let (broken, next) = (enqueue("one"), enqueue("two"));
+        garble_outbox_row(&store, broken);
+
+        let unstarted = sched.pop_ready(&store, 1000).expect_err("garbled row");
+        assert_eq!((unstarted.conversation, unstarted.job_id), (conv, broken));
+        let popped = sched.pop_ready(&store, 1000).expect("pop next");
+        assert_eq!(popped.map(|job| job.job_id), Some(next));
         let _ = std::fs::remove_file(&path);
     }
 }
