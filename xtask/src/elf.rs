@@ -120,15 +120,16 @@ struct SectionHeader {
     entsize: usize,
 }
 
-/// Verifies a compiled loader `.so` exports only expected ABI symbols and stays within max glibc.
+/// Verifies a loader `.so` matches its target, exports only the expected ABI, and stays within max glibc.
 pub fn verify_loader_elf(
     path: &Path,
     slot: &str,
+    target: ElfTarget,
     expected_exports: &[&str],
     max_glibc: (u32, u32),
 ) -> Result<ElfAudit, ElfError> {
     let audit = inspect_elf(&read_elf(path)?)?;
-    verify_audit(&audit, slot, expected_exports, max_glibc)?;
+    verify_audit(&audit, slot, target, expected_exports, max_glibc)?;
     Ok(audit)
 }
 
@@ -157,18 +158,23 @@ pub fn verify_agent_audit(
     target: ElfTarget,
     expected_exports: &[&str],
 ) -> Result<(), ElfError> {
-    if audit.target != target {
-        return Err(ElfError::TargetMismatch {
-            slot: slot.into(),
-            actual: audit.target,
-            expected: target,
-        });
-    }
+    verify_target(audit, slot, target)?;
     verify_exports(audit, slot, expected_exports)?;
     if !audit.needed.is_empty() || !audit.glibc_versions.is_empty() {
         return Err(ElfError::UnexpectedNeeded {
             slot: slot.into(),
             needed: audit.needed.clone(),
+        });
+    }
+    Ok(())
+}
+
+fn verify_target(audit: &ElfAudit, slot: &str, target: ElfTarget) -> Result<(), ElfError> {
+    if audit.target != target {
+        return Err(ElfError::TargetMismatch {
+            slot: slot.into(),
+            actual: audit.target,
+            expected: target,
         });
     }
     Ok(())
@@ -190,12 +196,11 @@ fn verify_exports(audit: &ElfAudit, slot: &str, expected_exports: &[&str]) -> Re
 pub fn verify_audit(
     audit: &ElfAudit,
     slot: &str,
+    target: ElfTarget,
     expected_exports: &[&str],
     max_glibc: (u32, u32),
 ) -> Result<(), ElfError> {
-    if audit.target.class != ElfClass::Elf64 {
-        return Err(ElfError::Malformed("expected 64-bit loader"));
-    }
+    verify_target(audit, slot, target)?;
     verify_exports(audit, slot, expected_exports)?;
     for ver in &audit.glibc_versions {
         if let Some(parsed) = parse_glibc_version(ver)
@@ -445,10 +450,12 @@ fn read_usize(bytes: &[u8], off: usize, word: usize) -> Result<usize, ElfError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arch::Arch;
 
     const EM_386: u16 = 3;
     const EM_ARM: u16 = 40;
     const EM_X86_64: u16 = 62;
+    const EM_AARCH64: u16 = 183;
     const LOADER_ABI: [&str; 3] = ["la_version", "la_objopen", "la_symbind64"];
 
     // Restated from the ELF spec so a wrong parser table cannot agree with its own fixture.
@@ -645,10 +652,37 @@ mod tests {
         inspect_elf(&build_elf(fixture)).expect("parse elf")
     }
 
+    fn verify_loader(audit: &ElfAudit, arch: Arch) -> Result<(), ElfError> {
+        verify_audit(
+            audit,
+            "audit_register",
+            arch.elf_target(),
+            &LOADER_ABI,
+            (2, 36),
+        )
+    }
+
     #[test]
     fn accepts_exact_abi_exports_within_glibc_ceiling() {
         let audit = audit_of(&elf64(&LOADER_ABI, &["GLIBC_2.2.5", "GLIBC_2.36"]));
-        verify_audit(&audit, "audit_register", &LOADER_ABI, (2, 36)).expect("audit ok");
+        verify_loader(&audit, Arch::X86_64).expect("audit ok");
+    }
+
+    #[test]
+    fn loader_must_match_the_requested_arch() {
+        let arm64 = Fixture {
+            target: ElfTarget {
+                class: ElfClass::Elf64,
+                machine: EM_AARCH64,
+            },
+            ..elf64(&LOADER_ABI, &["GLIBC_2.36"])
+        };
+        let audit = audit_of(&arm64);
+        verify_loader(&audit, Arch::Aarch64).expect("arm64 loader");
+        assert!(matches!(
+            verify_loader(&audit, Arch::X86_64),
+            Err(ElfError::TargetMismatch { .. })
+        ));
     }
 
     #[test]
@@ -658,13 +692,13 @@ mod tests {
             &["GLIBC_2.14"],
         ));
         assert!(matches!(
-            verify_audit(&leaked, "audit_register", &LOADER_ABI, (2, 36)),
+            verify_loader(&leaked, Arch::X86_64),
             Err(ElfError::ExportMismatch { .. })
         ));
 
         let too_new = audit_of(&elf64(&LOADER_ABI, &["GLIBC_2.38"]));
         assert!(matches!(
-            verify_audit(&too_new, "audit_register", &LOADER_ABI, (2, 36)),
+            verify_loader(&too_new, Arch::X86_64),
             Err(ElfError::GlibcTooNew { .. })
         ));
     }
@@ -695,10 +729,6 @@ mod tests {
         };
         let clean = audit_of(&arm_agent(&[]));
         verify_agent_audit(&clean, "jvmti_attach", arm, &["Agent_OnAttach"]).expect("clean agent");
-        assert!(matches!(
-            verify_audit(&clean, "jvmti_attach", &["Agent_OnAttach"], (2, 36)),
-            Err(ElfError::Malformed(_))
-        ));
 
         let linked = audit_of(&arm_agent(&["libc.so"]));
         assert_eq!(linked.needed, vec!["libc.so"]);

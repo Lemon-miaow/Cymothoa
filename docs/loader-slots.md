@@ -16,7 +16,7 @@ Cymothoa 将宿主进程入口隔离在独立的 `loaders/<slot>/` 目录中，�
 
 | 槽位名称 | 机制 | 状态 | 备注 |
 | :--- | :--- | :--- | :--- |
-| `audit_register` | `LD_AUDIT` 拦截 `napi_module_register` | 默认启用 | 已完成编译与导出表核验 |
+| `audit_register` | `LD_AUDIT` 经 `la_symbind64` 接管宿主原生模块的注册调用，匹配的符号名见 `loader.c` | 默认启用 | 已完成编译与导出表核验 |
 | `jvmti_attach` | `am attach-agent` 载入 JVMTI agent | `host.kind = "watch"` 时使用 | 手表宿主专用，契约见下节 |
 
 ## 手表宿主槽位
@@ -33,6 +33,6 @@ Cymothoa 将宿主进程入口隔离在独立的 `loaders/<slot>/` 目录中，�
 
 1. 在 `loaders/<new_slot>/loader.c` 实现新槽位，遵循上述 `'B'` 引导帧与 `napi_run_script` 契约。
 2. 在 `xtask/src/loaders.rs` 的 `SLOTS` 表中注册 `<new_slot>` 及其最小导出 ABI 符号白名单。
-3. 执行 `cargo xtask loaders`（交叉编锁 glibc 2.36；Linux 本机直编可加 `--target native`），该命令自动完成编译、生成 `loaders/compile_commands.json` 并核验 ELF 动态导出符号表与 glibc 上限。
+3. 执行 `cargo xtask loaders`（交叉编译锁定 glibc 2.36；Linux 本机直编加 `--target native`，并用 `--arch` 指明本机架构），该命令自动完成编译、生成 `loaders/compile_commands.json` 并核验 ELF 目标架构、动态导出符号表与 glibc 上限。
 4. 在 `config.toml` 中修改 `loader.slot = "<new_slot>"`，重启 `cymothoa supervisor`。
 5. 核查优雅停机后 `/tmp/rt_*` 残留为 `0`。

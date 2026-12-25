@@ -221,7 +221,7 @@ static void my_register(napi_module *mod) {
   g_orig_register(&g_mod_copy);
 }
 
-static int is_main_host_process(void) {
+static int is_main_process(void) {
   int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
   if (fd < 0) return 0;
   size_t cap = 4096, len = 0;
@@ -243,21 +243,18 @@ static int is_main_host_process(void) {
   close(fd);
   buf[len] = '\0';
 
-  int is_host = 0, is_child = 0;
-  for (size_t i = 0; i < len;) {
-    const char *arg = buf + i;
-    if (i == 0 && strstr(arg, "/QQ/qq") != NULL) is_host = 1;
-    if (strncmp(arg, "--type=", 7) == 0) is_child = 1;
-    i += strlen(arg) + 1;
+  int is_child = 0;
+  for (size_t i = 0; i < len; i += strlen(buf + i) + 1) {
+    if (strncmp(buf + i, "--type=", 7) == 0) is_child = 1;
   }
   free(buf);
-  return is_host && !is_child;
+  return len > 0 && !is_child;
 }
 
 __attribute__((visibility("default")))
 unsigned int la_version(unsigned int version) {
   (void)version;
-  g_is_main = is_main_host_process();
+  g_is_main = is_main_process();
   return LAV_CURRENT;
 }
 

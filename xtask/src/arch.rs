@@ -1,3 +1,8 @@
+use crate::elf::{ElfClass, ElfTarget};
+
+const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
+
 /// Linux CPU architectures the host package ships for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Arch {
@@ -35,6 +40,17 @@ impl Arch {
         match self {
             Self::X86_64 => "x86_64-linux-gnu.2.36",
             Self::Aarch64 => "aarch64-linux-gnu.2.36",
+        }
+    }
+
+    pub fn elf_target(self) -> ElfTarget {
+        let machine = match self {
+            Self::X86_64 => EM_X86_64,
+            Self::Aarch64 => EM_AARCH64,
+        };
+        ElfTarget {
+            class: ElfClass::Elf64,
+            machine,
         }
     }
 }

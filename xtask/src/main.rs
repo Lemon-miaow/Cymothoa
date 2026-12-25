@@ -12,6 +12,20 @@ use crate::arch::Arch;
 use crate::loaders::{BuildTarget, LoaderError, LoaderOptions};
 use crate::watch::WatchError;
 
+const USAGE: &str = "\
+Usage: cargo xtask <command> [options]
+
+Commands:
+  loaders [--arch <x86_64|aarch64>] [--slot <name>] [--cc <cmd>]
+          [--target <triple|native>] [--clean]
+          Build C entry loaders, verify ELF ABI/glibc, update compile_commands.json
+  watch   Build watch-host JVMTI agents and bridge.dex, run the Java core tests
+          (needs zig, a JDK, and an Android SDK via ANDROID_HOME or D8/ANDROID_JAR)
+  dist    [loader options]
+          Build C loaders, watch artifacts and the release <arch>-unknown-linux-musl binary
+  check   Run fmt, clippy, workspace tests, loader and watch artifact builds
+  clean   Remove loaders/build and loaders/compile_commands.json";
+
 #[derive(Debug, Error)]
 enum TaskError {
     #[error("{0}")]
@@ -54,7 +68,7 @@ fn run(args: &[String]) -> Result<(), TaskError> {
     let root = workspace_root();
     match action {
         Action::Help => {
-            print_help();
+            println!("{USAGE}");
             Ok(())
         }
         Action::Loaders(opts) => {
@@ -207,21 +221,4 @@ fn workspace_root() -> PathBuf {
         .parent()
         .expect("xtask crate sits directly under workspace root")
         .to_path_buf()
-}
-
-fn print_help() {
-    println!(
-        "Usage: cargo xtask <command> [options]\n\
-         \n\
-         Commands:\n\
-           loaders [--arch <x86_64|aarch64>] [--slot <name>] [--cc <cmd>]\n\
-                   [--target <triple|native>] [--clean]\n\
-                   Build C entry loaders, verify ELF ABI/glibc, update compile_commands.json\n\
-           watch   Build watch-host JVMTI agents and bridge.dex, run the Java core tests\n\
-                   (needs zig, a JDK, and an Android SDK via ANDROID_HOME or D8/ANDROID_JAR)\n\
-           dist    [loader options]\n\
-                   Build C loaders, watch artifacts and the release <arch>-unknown-linux-musl binary\n\
-           check   Run fmt, clippy, workspace tests, loader and watch artifact builds\n\
-           clean   Remove loaders/build and loaders/compile_commands.json"
-    );
 }

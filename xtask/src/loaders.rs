@@ -175,7 +175,7 @@ pub fn build_loaders(workspace_root: &Path, opts: &LoaderOptions) -> Result<(), 
     let slots = select_slots(opts.slot_filter.as_deref())?;
 
     for slot in &slots {
-        compile_slot(&loaders_dir, &build_dir, &compiler, *slot)?;
+        compile_slot(&loaders_dir, &build_dir, &compiler, opts.arch, *slot)?;
     }
     write_compile_commands(&loaders_dir, &compiler, opts.arch, SLOTS)?;
     Ok(())
@@ -185,6 +185,7 @@ fn compile_slot(
     loaders_dir: &Path,
     build_dir: &Path,
     compiler: &CompilerSpec,
+    arch: Arch,
     slot: LoaderSlotSpec,
 ) -> Result<(), LoaderError> {
     let src = loaders_dir.join(slot.source_rel);
@@ -209,7 +210,13 @@ fn compile_slot(
         });
     }
 
-    let audit = verify_loader_elf(&out, slot.name, slot.expected_exports, MAX_GLIBC_VERSION)?;
+    let audit = verify_loader_elf(
+        &out,
+        slot.name,
+        arch.elf_target(),
+        slot.expected_exports,
+        MAX_GLIBC_VERSION,
+    )?;
     println!(
         "built {} (exports: {:?}, glibc: {:?})",
         out.display(),
