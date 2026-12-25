@@ -4,9 +4,9 @@ services:
     restart: unless-stopped
     shm_size: 1gb
     ports:
-      - "127.0.0.1:3000:3000"  # 控制台
+      - "127.0.0.1:3000:3000"  # Web console
       - "127.0.0.1:5700:5700"  # OneBot HTTP
-      - "127.0.0.1:6700:6700"  # OneBot 正向 WebSocket
+      - "127.0.0.1:6700:6700"  # OneBot forward WebSocket
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

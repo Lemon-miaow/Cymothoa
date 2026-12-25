@@ -14,7 +14,7 @@ COPY loaders/build/watch/armeabi-v7a/jvmti_attach.so /watch/armeabi-v7a/
 FROM debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    adb ca-certificates curl dbus-x11 ffmpeg fonts-wqy-microhei imagemagick openbox xauth xdotool xvfb \
+    adb ca-certificates curl dbus-x11 ffmpeg fonts-wqy-microhei imagemagick openbox procps tini xauth xdotool xvfb \
     libasound2t64 libatk-bridge2.0-0 libdrm2 libgbm1 libgtk-3-0 libnss3 libxss1 libxtst6 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -s /bin/bash desktop \
@@ -32,4 +32,4 @@ RUN chmod 755 /usr/local/bin/cymothoa /usr/lib/cymothoa/loaders/audit_register.s
     && find /usr/lib/cymothoa/watch -type f -exec chmod 644 {} + \
     && chmod 644 /etc/cymothoa/config.toml /etc/cymothoa/config.watch.toml /usr/share/doc/cymothoa/THIRD-PARTY-NOTICES
 
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]

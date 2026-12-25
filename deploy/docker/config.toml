@@ -1,4 +1,4 @@
-# Container defaults. Empty secrets are generated into data_dir on first start.
+# Container defaults; empty secrets are generated into data_dir on first start.
 data_dir = "/var/lib/cymothoa"
 
 [host]

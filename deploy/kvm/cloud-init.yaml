@@ -1,23 +1,29 @@
 #cloud-config
+# Covers step 1 of README.md; the host package, release files and units come from the later steps.
 package_update: true
 packages:
-  - xvfb
-  - xauth
-  - openbox
   - ca-certificates
   - curl
+  - dbus-x11
   - ffmpeg
   - fonts-wqy-microhei
   - imagemagick
+  - openbox
+  - procps
+  - xauth
   - xdotool
+  - xvfb
+  - libasound2t64
+  - libatk-bridge2.0-0
+  - libdrm2
+  - libgbm1
+  - libgtk-3-0
+  - libnss3
+  - libxss1
+  - libxtst6
 
 users:
+  - default
   - name: desktop
     shell: /bin/bash
     create_home: true
-
-runcmd:
-  - mkdir -p /etc/cymothoa /var/lib/cymothoa /usr/lib/cymothoa/loaders
-  - chown -R desktop:desktop /etc/cymothoa /var/lib/cymothoa
-  - systemctl daemon-reload
-  - systemctl enable cymothoa-xvfb.service cymothoa-openbox.service cymothoa.service

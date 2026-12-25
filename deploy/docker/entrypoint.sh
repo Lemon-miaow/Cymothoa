@@ -28,6 +28,12 @@ ensure_config_matches_host() {
   fi
 }
 
+download() {
+  echo "downloading the host client package"
+  curl --proto '=https' --tlsv1.2 -fsSL --retry 6 --connect-timeout 20 \
+    --speed-limit 1024 --speed-time 60 --max-filesize 512M "$1" -o "$2"
+}
+
 install_desktop_host() {
   [ -x /opt/QQ/qq ] && return 0
   host_arch="$(dpkg --print-architecture)"
@@ -40,7 +46,7 @@ install_desktop_host() {
   : "${HOST_PKG_SHA256:=${default_sha256}}"
   tmp_deb="$(mktemp /tmp/host_pkg.XXXXXX.deb)"
   trap 'rm -f "$tmp_deb"' EXIT
-  curl --proto '=https' --tlsv1.2 -fsSL "$HOST_PKG_URL" -o "$tmp_deb"
+  download "$HOST_PKG_URL" "$tmp_deb"
   echo "${HOST_PKG_SHA256}  ${tmp_deb}" | sha256sum -c -
   apt-get update && apt-get install -y --no-install-recommends "$tmp_deb"
   rm -f "$tmp_deb"
@@ -55,7 +61,7 @@ fetch_watch_package() {
   : "${WATCH_APK_URL:=https://bbs.hiwear.net/resources/2594/version/2852/download}"
   tmp_apk="$(mktemp "${apk%/*}/.client.XXXXXX")"
   trap 'rm -f "$tmp_apk"' EXIT
-  if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 6 "$WATCH_APK_URL" -o "$tmp_apk" \
+  if ! download "$WATCH_APK_URL" "$tmp_apk" \
     || ! /usr/local/bin/cymothoa check-package --config /var/lib/cymothoa/config.toml "$tmp_apk"; then
     echo "could not download an official watch client from ${WATCH_APK_URL}; place one at ${apk} or set WATCH_APK_URL" >&2
     exit 1
@@ -68,12 +74,18 @@ fetch_watch_package() {
 start_display() {
   export XAUTHORITY="${HOME:?HOME must be set}/.Xauthority"
   xauth -q -f "$XAUTHORITY" add :99 . "$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')"
+  # A lock from the previous run may name a pid that is in use again, which stops Xvfb.
+  rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
   Xvfb :99 -auth "$XAUTHORITY" -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 &
   for _ in $(seq 1 30); do
-    [ -S /tmp/.X11-unix/X99 ] && break
+    if [ -S /tmp/.X11-unix/X99 ]; then
+      DISPLAY=:99 openbox >/dev/null 2>&1 &
+      return 0
+    fi
     sleep 0.2
   done
-  DISPLAY=:99 openbox >/dev/null 2>&1 &
+  echo "Xvfb did not open display :99" >&2
+  exit 1
 }
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -87,17 +99,19 @@ if [ "$(id -u)" -eq 0 ]; then
   if [ ! -f /var/lib/cymothoa/config.toml ]; then
     install -m 600 "$config_template" /var/lib/cymothoa/config.toml
   fi
-  if [ "$host_kind" = watch ]; then
-    fetch_watch_package "$(config_value /var/lib/cymothoa/config.toml watch apk_path)"
-  fi
   chown -R desktop:desktop /var/lib/cymothoa
   chmod 700 /var/lib/cymothoa
   chown desktop:desktop /home/desktop /srv/share
   chmod 711 /srv/share
-  exec su -s /bin/bash desktop -c "CYMOTHOA_HOST=${host_kind} exec /usr/local/bin/entrypoint.sh"
+  # A killed supervisor cannot remove its slot directory.
+  rm -rf /tmp/rt_* /srv/share/rt_*
+  exec setpriv --reuid=desktop --regid=desktop --init-groups \
+    env HOME=/home/desktop SHELL=/bin/bash USER=desktop LOGNAME=desktop /usr/local/bin/entrypoint.sh
 fi
 
 if [ "$host_kind" = desktop ]; then
   start_display
+else
+  fetch_watch_package "$(config_value /var/lib/cymothoa/config.toml watch apk_path)"
 fi
 exec /usr/local/bin/cymothoa supervisor --config /var/lib/cymothoa/config.toml

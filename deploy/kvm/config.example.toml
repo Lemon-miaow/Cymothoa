@@ -26,8 +26,12 @@ send_timeout_ms = 15000
 
 [media]
 max_file_bytes = 52428800
+# Local files can be sent only from this directory; it must contain neither data_dir nor cache_dir.
+# upload_dir = "/var/lib/cymothoa/upload"
+# Received media is stored here; unset means data_dir/media.
+# cache_dir = "/var/lib/cymothoa/media"
 
-# Unset or 0 keeps every message; otherwise messages older than this many days, their indexes and cached media are deleted hourly.
+# Unset or 0 keeps everything; otherwise messages older than this many days, with indexes and cached media, are purged hourly.
 # [storage]
 # retain_days = 30
 
@@ -40,7 +44,7 @@ post_secret = ""
 heartbeat_interval_ms = 15000
 # Defaults to loopback and private ranges; add CIDRs or "*" to widen.
 # allowed_ips = ["192.168.0.0/16", "203.0.113.7"]
-# Optional multi-adapter configuration (overrides legacy binds when present):
+# Adapters listed here replace the binds above, and `adapters = []` turns every adapter off.
 # [[onebot.adapters]]
 # name = "http-main"
 # kind = "http_server"
@@ -63,5 +67,5 @@ bind = "127.0.0.1:3000"
 password = ""
 # Defaults to loopback and private ranges; add CIDRs or "*" to widen.
 # allowed_ips = ["192.168.0.0/16", "203.0.113.7"]
-# Reverse proxies whose X-Forwarded-For is honoured, e.g. ["127.0.0.1"] behind a local Caddy.
+# Addresses or CIDRs of reverse proxies whose X-Forwarded-For is honoured; "*" is refused.
 trusted_proxies = []
