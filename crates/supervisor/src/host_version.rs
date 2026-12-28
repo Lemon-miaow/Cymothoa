@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use crate::error::SupervisorError;
 
-/// Host builds that passed end-to-end checks.
-pub const VERIFIED_HOST_VERSIONS: &[&str] = &["3.2.35-54395"];
+/// Host builds this release has been checked against.
+pub const VERIFIED_HOST_VERSIONS: &[&str] = &["3.2.35-54395", "3.2.36-55723"];
 
 const VERSIONS_DIR: &str = ".config/QQ/versions";
 

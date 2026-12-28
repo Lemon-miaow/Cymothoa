@@ -52,11 +52,11 @@ install_desktop_host() {
   [ -x /opt/QQ/qq ] && return 0
   host_arch="$(dpkg --print-architecture)"
   case "$host_arch" in
-    amd64) default_sha256=7de03862327abbd16da27130413698c9517782b27194afc593bc3abf9b55f9ac ;;
-    arm64) default_sha256=5f93ea62347dd772c7be4115413c95d2a60d189f3dd81bc194834bd4d7343cf2 ;;
+    amd64) default_sha256=68da7d61a0798f79e65788fb8c07497e1800954c3b7110e510a576d21312f48c ;;
+    arm64) default_sha256=d523b00a52fb8cc81cf40700943fa51dd57b925c2210fda80de5ebdfa364d167 ;;
     *) echo "no verified host package for ${host_arch}" >&2; exit 1 ;;
   esac
-  : "${HOST_PKG_URL:=https://qqdl.gtimg.cn/qqfile/QQNT/9.9.37/beta/816b3c79/linuxqq_3.2.35-54395_${host_arch}.deb}"
+  : "${HOST_PKG_URL:=https://qqdl.gtimg.cn/qqfile/QQNT/9.9.38/beta/1f13231a/linuxqq_3.2.36-55723_${host_arch}.deb}"
   : "${HOST_PKG_SHA256:=${default_sha256}}"
   tmp_deb="$(mktemp /tmp/host_pkg.XXXXXX.deb)"
   trap 'rm -f "$tmp_deb"' EXIT

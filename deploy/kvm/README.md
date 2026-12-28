@@ -16,11 +16,11 @@
 2. 安装已验证版本的宿主：
 
    ```sh
-   pkg="linuxqq_3.2.35-54395_$(dpkg --print-architecture).deb"
-   curl -fLO "https://qqdl.gtimg.cn/qqfile/QQNT/9.9.37/beta/816b3c79/${pkg}"
+   pkg="linuxqq_3.2.36-55723_$(dpkg --print-architecture).deb"
+   curl -fLO "https://qqdl.gtimg.cn/qqfile/QQNT/9.9.38/beta/1f13231a/${pkg}"
    sha256sum -c --ignore-missing <<'EOF'
-   7de03862327abbd16da27130413698c9517782b27194afc593bc3abf9b55f9ac  linuxqq_3.2.35-54395_amd64.deb
-   5f93ea62347dd772c7be4115413c95d2a60d189f3dd81bc194834bd4d7343cf2  linuxqq_3.2.35-54395_arm64.deb
+   68da7d61a0798f79e65788fb8c07497e1800954c3b7110e510a576d21312f48c  linuxqq_3.2.36-55723_amd64.deb
+   d523b00a52fb8cc81cf40700943fa51dd57b925c2210fda80de5ebdfa364d167  linuxqq_3.2.36-55723_arm64.deb
    EOF
    apt-get install -y "./${pkg}"
    ```
