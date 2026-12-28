@@ -34,6 +34,20 @@ download() {
     --speed-limit 1024 --speed-time 60 --max-filesize 512M "$1" -o "$2"
 }
 
+# Kept in the data volume so that recreating the container keeps the same ID.
+ensure_machine_id() {
+  local stored=/var/lib/cymothoa/machine-id id=""
+  [ -s /etc/machine-id ] && return 0
+  if [ -f "$stored" ]; then
+    id="$(cat "$stored")"
+  fi
+  if ! [[ "$id" =~ ^[0-9a-f]{32}$ ]]; then
+    id="$(tr -d '-' </proc/sys/kernel/random/uuid)"
+    install -T -m 644 /dev/stdin "$stored" <<<"$id"
+  fi
+  install -T -m 444 /dev/stdin /etc/machine-id <<<"$id"
+}
+
 install_desktop_host() {
   [ -x /opt/QQ/qq ] && return 0
   host_arch="$(dpkg --print-architecture)"
@@ -93,6 +107,7 @@ if [ "$(id -u)" -eq 0 ]; then
     ensure_config_matches_host /var/lib/cymothoa/config.toml
   fi
   if [ "$host_kind" = desktop ]; then
+    ensure_machine_id
     install_desktop_host
   fi
   mkdir -p /var/lib/cymothoa /srv/share

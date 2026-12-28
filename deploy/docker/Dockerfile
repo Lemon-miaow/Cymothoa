@@ -16,7 +16,8 @@ FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     adb ca-certificates curl dbus-x11 ffmpeg fonts-wqy-microhei imagemagick openbox procps tini xauth xdotool xvfb \
     libasound2t64 libatk-bridge2.0-0 libdrm2 libgbm1 libgtk-3-0 libnss3 libxss1 libxtst6 \
-    && rm -rf /var/lib/apt/lists/* \
+    && rm -rf /var/lib/apt/lists/* /etc/machine-id \
+    && ln -sf /etc/machine-id /var/lib/dbus/machine-id \
     && useradd -m -s /bin/bash desktop \
     && mkdir -p /var/lib/cymothoa /etc/cymothoa /srv/share \
     && chown -R desktop:desktop /var/lib/cymothoa
