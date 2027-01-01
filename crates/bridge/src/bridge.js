@@ -606,9 +606,6 @@
         presence.linkLost = true;
         sendEvent({ event: 'login_disconnected' });
       },
-      onLogoutSucceed: () => {
-        if (loginState.uin) endLogin('');
-      },
     };
     return wrapListenerObject(listener, hooks, taps);
   }
