@@ -18,6 +18,7 @@
 | HTTP POST 快速操作 | 官方 N-API 支持 | 上报得到 2xx 且回包是不超过 64 KiB 的非空 JSON 对象时，按 `.handle_quick_operation` 同样的规则处理该事件；执行失败记入适配器错误状态 |
 | 多适配器热重载 (`[[onebot.adapters]]`) | 已实机验证 | 零重启宿主与 `engine`，原子写回 `config.toml` |
 | 消息格式 (`array` / `string` CQ 码) | 已实机验证 | 双向 CQ 解析 + `auto_escape` 兼容；`get_msg`、历史消息与最近会话里的 `message` 同样按适配器格式返回；`get_forward_msg` 与控制台调试器固定返回数组格式 |
+| 媒体链接（`url` 字段） | 官方 N-API 支持 | 启用 HTTP 服务适配器后，媒体段与 `get_image` 等动作带 `/media` URL，直接 GET 即可下载，不需要访问令牌；链接末尾的 `sig` 是只对该媒体有效的签名，不含访问令牌，来源限制 `allowed_ips` 照常生效。协议端重启后旧链接失效，重新调用 `get_msg` 或 `get_image` 取得新链接 |
 | 未知 CQ 码与未知消息段 | 官方 N-API 支持 | 字符串格式里未知类型的 CQ 码返回 `retcode = 1400`（`unsupported segment type: <类型>`），已知类型参数非法（如 `at` 的 `qq` 不是数字）返回 1400 `malformed <类型> segment`，与数组格式的未知段、非法段一致；go-cqhttp / NapCat 遇未知元素跳过并告警。不闭合、类型为空或参数缺 `=` 的片段仍按字面文本发送 |
 | 请求大小与动作顺序 | 官方 N-API 支持 | HTTP 请求体、正向与反向 WebSocket 的单条消息上限均为 72 MiB，更大的文件用 `upload_file_stream` 分块上传；返回内容超过同一上限时该动作返回 1429；同一条 WebSocket 连接上的动作按到达顺序逐个执行，排队满 64 个或合计达到 72 MiB 时暂停读取 |
 
@@ -89,8 +90,8 @@
 | 动作 | 状态 | 说明 |
 | :--- | :--- | :--- |
 | `get_image` | 已实机验证 | 支持按消息段 `file`（`<md5>.<扩展名>` 或 `native_msg_id:element_id`）/ `md5` 查询并返回 `/media` URL；发送者自定的文件名不作查询键 |
-| `get_file` | 已实机验证 | 按消息段 `file` / `file_id` / `md5` 查询，返回本地缓存路径、鉴权 `/media` URL 与元数据；群文件列表给出的 `file_id` 同样可用，见 `get_group_file_url` |
-| `get_record` | 官方 N-API 支持 | 同 `get_file`（基础查询已实测）；`out_format` 可为 `mp3`、`wav`、`ogg`、`flac`、`m4a`、`wma`、`spx`、`amr`（需 `ffmpeg`），`silk` 返回原文件，其他值返回 1400；转换结果会复用，`file`、`file_size`、`file_name`（换扩展名）指向转换后的文件，另附其 `base64`，`url` 带 `?format=<格式>`；转码路径尚未实机验证 |
+| `get_file` | 已实机验证 | 按消息段 `file` / `file_id` / `md5` 查询，返回本地缓存路径、`/media` URL 与元数据；群文件列表给出的 `file_id` 同样可用，见 `get_group_file_url` |
+| `get_record` | 官方 N-API 支持 | 同 `get_file`（基础查询已实测）；`out_format` 可为 `mp3`、`wav`、`ogg`、`flac`、`m4a`、`wma`、`spx`、`amr`（需 `ffmpeg`），`silk` 返回原文件，其他值返回 1400；转换结果会复用，`file`、`file_size`、`file_name`（换扩展名）指向转换后的文件，另附其 `base64`，`url` 带参数 `format=<格式>`；转码路径尚未实机验证 |
 | `upload_private_file` / `upload_group_file` | 已实机验证 | 按文件大小放宽发送确认等待，返回 `file_id`；`folder` / `folder_id` 指定群目录；`upload_private_file` 可带 `group_id` 发往临时会话（尚未实机验证） |
 | `upload_file_stream` | 官方 N-API 支持 | 分块上传：同一 `stream_id` 逐次发送 `chunk_data`（base64）与 `chunk_index`（从 0 起），首个请求必须带 `total_chunks`，可带 `file_size`、`expected_sha256`、`filename`；块发齐后单独发一次 `is_complete` 结束上传，返回 `file_path`（`stream://` 地址，可用在任何接受本地文件的参数里）、`file_size` 与 `sha256`；`verify_only` 查询进度，`reset` 丢弃上传。大小或哈希不符时返回 1400 并丢弃，缺块时返回 1400 并保留已收的块；同时最多 8 个未完成的上传、每个最多 10000 块，文件不超过 `media.max_file_bytes`，超出返回 1429；10 分钟没有新块即丢弃，未知 `stream_id` 返回 1404。完成的文件按 `file_retention`（毫秒，缺省 5 分钟，0 或超过 1 小时按 1 小时）保留 |
 | `clean_stream_temp_file` | 官方 N-API 支持 | 丢弃全部未完成与已完成的分块上传 |

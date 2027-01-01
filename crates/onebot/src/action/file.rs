@@ -3,6 +3,8 @@ use base64::engine::general_purpose::STANDARD;
 use control::{ControlClient, ControlCommand, ControlData, ConversationId, FileAction, MediaView};
 use serde_json::{Value, json};
 
+use crate::media_link::MediaLinks;
+
 use super::{
     OneBotResponse, Parsed, TargetKind, map_ctrl_err, missing, optional_id, optional_param,
     param_str, param_u64, required_id, required_param, unwrap_json_reply,
@@ -12,9 +14,9 @@ pub async fn dispatch(
     client: &ControlClient,
     action: &str,
     params: &Value,
-    media_base: Option<&str>,
+    media_links: Option<&MediaLinks>,
 ) -> Option<OneBotResponse> {
-    if let Some(resp) = dispatch_media_and_upload(client, action, params, media_base).await {
+    if let Some(resp) = dispatch_media_and_upload(client, action, params, media_links).await {
         return Some(resp);
     }
     let act = parse_group_file_action(action, params)?;
@@ -28,16 +30,16 @@ async fn dispatch_media_and_upload(
     client: &ControlClient,
     action: &str,
     params: &Value,
-    media_base: Option<&str>,
+    media_links: Option<&MediaLinks>,
 ) -> Option<OneBotResponse> {
     let resp = match action {
         "get_image" | "get_record" | "get_file" => {
-            handle_get_media(client, action, params, media_base).await
+            handle_get_media(client, action, params, media_links).await
         }
         "upload_private_file" => handle_upload(client, params, TargetKind::Private).await,
         "upload_group_file" => handle_upload(client, params, TargetKind::Group).await,
         "get_group_file_url" | "get_private_file_url" => {
-            handle_file_url(client, params, media_base).await
+            handle_file_url(client, params, media_links).await
         }
         _ => return None,
     };
@@ -47,13 +49,13 @@ async fn dispatch_media_and_upload(
 async fn handle_file_url(
     client: &ControlClient,
     params: &Value,
-    media_base: Option<&str>,
+    media_links: Option<&MediaLinks>,
 ) -> OneBotResponse {
     let file_key = match required_param(params, "file_id", param_str) {
         Ok(file_key) => file_key,
         Err(resp) => return resp,
     };
-    let Some(base) = media_base else {
+    let Some(links) = media_links else {
         return OneBotResponse::err(1503, "no HTTP endpoint serves media URLs");
     };
     let cmd = ControlCommand::GetMediaByFile {
@@ -61,24 +63,12 @@ async fn handle_file_url(
         out_format: None,
     };
     match client.request(cmd).await {
-        Ok(ControlData::Media(m)) => OneBotResponse::ok(json!({ "url": media_url(base, &m) })),
+        Ok(ControlData::Media(m)) => {
+            OneBotResponse::ok(json!({ "url": links.url(m.native_msg_id, &m.element_id) }))
+        }
         Ok(_) => OneBotResponse::err(1500, "unexpected reply"),
         Err(e) => map_ctrl_err(e),
     }
-}
-
-fn media_url(base: &str, m: &MediaView) -> String {
-    format!(
-        "{}/media/{}/{}",
-        base.trim_end_matches('/'),
-        m.native_msg_id,
-        path_segment(&m.element_id)
-    )
-}
-
-/// Ids of listed group files contain slashes, which would split the media route.
-fn path_segment(id: &str) -> String {
-    id.replace('%', "%25").replace('/', "%2F")
 }
 
 fn parse_group_file_action(action: &str, params: &Value) -> Option<Parsed<FileAction>> {
@@ -199,7 +189,7 @@ async fn handle_get_media(
     client: &ControlClient,
     action: &str,
     params: &Value,
-    media_base: Option<&str>,
+    media_links: Option<&MediaLinks>,
 ) -> OneBotResponse {
     let Some(file_key) = first_param(params, &["file", "file_id"]) else {
         return missing("file");
@@ -217,7 +207,7 @@ async fn handle_get_media(
         Ok(_) => return OneBotResponse::err(1500, "unexpected reply"),
         Err(e) => return map_ctrl_err(e),
     };
-    let url = media_base.map(|base| media_url(base, &media));
+    let url = media_links.map(|links| links.url(media.native_msg_id, &media.element_id));
     match out_format {
         Some(format) => converted_record(&media, url, &format).await,
         None => OneBotResponse::ok(media_body(&media, url)),
@@ -234,7 +224,7 @@ async fn converted_record(media: &MediaView, url: Option<String>, format: &str) 
         Ok(bytes) => bytes,
         Err(e) => return OneBotResponse::err(1500, format!("converted record unreadable: {e}")),
     };
-    let mut body = media_body(media, url.map(|url| format!("{url}?format={format}")));
+    let mut body = media_body(media, url.map(|url| format!("{url}&format={format}")));
     body["base64"] = json!(STANDARD.encode(bytes));
     OneBotResponse::ok(body)
 }
@@ -296,20 +286,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn media_urls_keep_slashes_of_listed_file_ids_inside_one_segment() {
-        assert_eq!(media_url("http://h:1/", &record()), "http://h:1/media/7/e1");
-        let listed = MediaView {
-            native_msg_id: 0,
-            element_id: "/f-1".into(),
-            ..record()
-        };
-        assert_eq!(
-            media_url("http://h:1", &listed),
-            "http://h:1/media/0/%2Ff-1"
-        );
-    }
-
     #[tokio::test]
     async fn converted_records_reach_clients_that_share_no_files() {
         let path = std::env::temp_dir().join(format!("cym_record_{}.mp3", std::process::id()));
@@ -318,9 +294,9 @@ mod tests {
             local_path: path.to_string_lossy().into_owned(),
             ..record()
         };
-        let url = Some("http://h:1/media/7/e1".to_owned());
+        let url = Some("http://h:1/media/7/e1?sig=00".to_owned());
         let resp = converted_record(&media, url.clone(), "mp3").await;
-        assert_eq!(resp.data["url"], "http://h:1/media/7/e1?format=mp3");
+        assert_eq!(resp.data["url"], "http://h:1/media/7/e1?sig=00&format=mp3");
         assert_eq!(resp.data["base64"], "SUQz");
         std::fs::remove_file(&path).expect("remove record");
         assert_eq!(converted_record(&media, url, "mp3").await.retcode, 1500);

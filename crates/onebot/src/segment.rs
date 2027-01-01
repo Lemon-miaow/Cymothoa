@@ -1,6 +1,8 @@
 use control::{ForwardNode, ForwardNodeView, MessageSegment, MessageView, OutSegment, ShareTarget};
 use serde_json::{Value, json};
 
+use crate::media_link::MediaLinks;
+
 const DICE_FACE_ID: u32 = 358;
 const RPS_FACE_ID: u32 = 359;
 
@@ -9,15 +11,15 @@ const RPS_FACE_ID: u32 = 359;
 pub struct SegmentCtx<'a> {
     pub onebot_id: i32,
     pub native_msg_id: u64,
-    pub media_base: Option<&'a str>,
+    pub media_links: Option<&'a MediaLinks>,
 }
 
 impl<'a> SegmentCtx<'a> {
-    pub fn of(msg: &MessageView, media_base: Option<&'a str>) -> Self {
+    pub fn of(msg: &MessageView, media_links: Option<&'a MediaLinks>) -> Self {
         Self {
             onebot_id: msg.onebot_id,
             native_msg_id: msg.native_msg_id,
-            media_base,
+            media_links,
         }
     }
 }
@@ -29,7 +31,7 @@ pub fn to_onebot_segments(segments: &[MessageSegment], ctx: SegmentCtx<'_>) -> V
         record_msg_id: ctx.native_msg_id,
         nested: false,
         inline: true,
-        media_base: ctx.media_base,
+        media_links: ctx.media_links,
     };
     encode_segments(segments, scope)
 }
@@ -38,11 +40,11 @@ pub fn to_onebot_segments(segments: &[MessageSegment], ctx: SegmentCtx<'_>) -> V
 pub fn encode_forward_nodes(
     nodes: &[ForwardNodeView],
     onebot_id: i32,
-    media_base: Option<&str>,
+    media_links: Option<&MediaLinks>,
 ) -> Vec<Value> {
     nodes
         .iter()
-        .map(|node| encode_forward_node(node, onebot_id, media_base))
+        .map(|node| encode_forward_node(node, onebot_id, media_links))
         .collect()
 }
 
@@ -53,17 +55,21 @@ struct Scope<'a> {
     record_msg_id: u64,
     nested: bool,
     inline: bool,
-    media_base: Option<&'a str>,
+    media_links: Option<&'a MediaLinks>,
 }
 
 // `message` nests cards inline while `content` keeps nested cards as ids, so payload grows linearly with depth.
-fn encode_forward_node(node: &ForwardNodeView, onebot_id: i32, media_base: Option<&str>) -> Value {
+fn encode_forward_node(
+    node: &ForwardNodeView,
+    onebot_id: i32,
+    media_links: Option<&MediaLinks>,
+) -> Value {
     let scope = Scope {
         onebot_id,
         record_msg_id: node.native_msg_id,
         nested: true,
         inline: true,
-        media_base,
+        media_links,
     };
     let user_id = node.sender_uin.unwrap_or(0);
     json!({
@@ -98,7 +104,7 @@ struct MediaRef<'a> {
     element_id: &'a str,
     file_name: &'a str,
     stable_name: Option<&'a str>,
-    media_base: Option<&'a str>,
+    media_links: Option<&'a MediaLinks>,
     file: Option<FileMeta<'a>>,
 }
 
@@ -108,7 +114,7 @@ struct FileMeta<'a> {
 }
 
 fn encode_onebot_seg(seg: &MessageSegment, scope: Scope<'_>) -> Option<Value> {
-    if let Some(m) = extract_media_ref(seg, scope.record_msg_id, scope.media_base) {
+    if let Some(m) = extract_media_ref(seg, scope.record_msg_id, scope.media_links) {
         return Some(encode_media_seg(m));
     }
     match seg {
@@ -145,7 +151,7 @@ fn encode_onebot_seg(seg: &MessageSegment, scope: Scope<'_>) -> Option<Value> {
             let id = forward_id(scope.onebot_id, *root_msg_id, scope.nested);
             let mut data = json!({ "id": id });
             if let (true, Some(nodes), Some(obj)) = (scope.inline, nodes, data.as_object_mut()) {
-                let content = encode_forward_nodes(nodes, scope.onebot_id, scope.media_base);
+                let content = encode_forward_nodes(nodes, scope.onebot_id, scope.media_links);
                 obj.insert("content".into(), json!(content));
             }
             Some(json!({ "type": "forward", "data": data }))
@@ -166,7 +172,7 @@ fn rolled_face(id: u32, result_id: Option<&str>) -> Option<(&'static str, &str)>
 fn extract_media_ref<'a>(
     seg: &'a MessageSegment,
     native_msg_id: u64,
-    media_base: Option<&'a str>,
+    media_links: Option<&'a MediaLinks>,
 ) -> Option<MediaRef<'a>> {
     let (kind, element_id, file_name, file) = match seg {
         MessageSegment::Image {
@@ -205,7 +211,7 @@ fn extract_media_ref<'a>(
         element_id,
         file_name,
         stable_name: seg.md5_image_name(),
-        media_base,
+        media_links,
         file,
     })
 }
@@ -226,15 +232,8 @@ impl MediaRef<'_> {
 }
 
 fn encode_media_seg(m: MediaRef<'_>) -> Value {
-    let addressable = m.addressable();
-    let media_url = m.media_base.filter(|_| addressable).map(|base| {
-        format!(
-            "{}/media/{}/{}",
-            base.trim_end_matches('/'),
-            m.native_msg_id,
-            m.element_id
-        )
-    });
+    let links = m.media_links.filter(|_| m.addressable());
+    let media_url = links.map(|links| links.url(m.native_msg_id, m.element_id));
     let mut data = json!({ "file": m.file_key() });
     if let Some(obj) = data.as_object_mut() {
         if let Some(url) = media_url {
@@ -530,12 +529,13 @@ fn parse_single_forward_node(item: &Value) -> Result<ForwardNode, SegmentError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_link::tests::{split_link, test_links};
 
-    fn ctx(native_msg_id: u64, media_base: &str) -> SegmentCtx<'_> {
+    fn ctx(native_msg_id: u64, base: &str) -> SegmentCtx<'static> {
         SegmentCtx {
             onebot_id: 41,
             native_msg_id,
-            media_base: Some(media_base),
+            media_links: Some(Box::leak(Box::new(test_links(base)))),
         }
     }
 
@@ -631,7 +631,7 @@ mod tests {
         assert_eq!(nodes[0]["message"], nodes[0]["content"]);
         assert_eq!(
             nodes[0]["message"][1]["data"],
-            json!({ "file": "600:e9", "url": "http://h/media/600/e9" })
+            json!({ "file": "600:e9", "url": test_links("http://h").url(600, "e9") })
         );
         assert_eq!(nodes[1]["user_id"], 0);
         let deep = &nodes[1]["message"][0]["data"];
@@ -719,14 +719,14 @@ mod tests {
             SegmentCtx {
                 onebot_id: 1,
                 native_msg_id: 55,
-                media_base: None,
+                media_links: None,
             },
         );
         assert_eq!(without_url[0]["data"], json!({ "file": "55:e1" }));
         let unaddressed = SegmentCtx {
             onebot_id: 1,
             native_msg_id: 0,
-            media_base: None,
+            media_links: None,
         };
         let orphan = to_onebot_segments(&segs[1..2], unaddressed);
         assert_eq!(orphan[0]["data"], json!({ "file": "" }));
@@ -773,7 +773,8 @@ mod tests {
         assert_eq!(data["file_id"], "/abc-123");
         assert_eq!(data["file_size"], "12");
         assert_eq!(data["name"], "a.pdf");
-        assert_eq!(data["url"], "http://h/media/7/e1");
+        let url = data["url"].as_str().expect("url");
+        assert_eq!(split_link(url).0, "http://h/media/7/e1");
     }
 
     #[test]
@@ -812,10 +813,8 @@ mod tests {
             },
         ];
         let encoded = to_onebot_segments(&segs, ctx(9001, "http://127.0.0.1:5700"));
-        assert_eq!(
-            encoded[1]["data"]["url"],
-            "http://127.0.0.1:5700/media/9001/e42"
-        );
+        let url = encoded[1]["data"]["url"].as_str().expect("url");
+        assert_eq!(split_link(url).0, "http://127.0.0.1:5700/media/9001/e42");
         assert_eq!(encoded[1]["data"]["file"], "9001:e42");
         assert_eq!(
             render_raw_message(&segs, ctx(9001, "http://127.0.0.1:5700")),

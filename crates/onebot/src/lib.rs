@@ -6,6 +6,7 @@ pub mod cq;
 mod download;
 pub mod event;
 pub mod manager;
+pub mod media_link;
 pub mod runtime;
 pub mod segment;
 pub mod server;

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,6 +19,7 @@ use crate::event::{
     encode_heartbeat_event, encode_message_event, encode_notice_event, encode_recall_event,
     encode_request_event,
 };
+use crate::media_link::{LinkKey, MediaLinks};
 use crate::runtime::{
     ReverseSession, build_rws_request, connect_reverse_ws, http_post_client, pump_rws_connection,
     send_http_post,
@@ -51,12 +53,13 @@ struct ManagerInner {
     configured: Vec<AdapterConfig>,
     running: HashMap<String, RunningAdapter>,
     last_errors: HashMap<String, String>,
-    media_base: Option<String>,
+    media_links: Option<MediaLinks>,
 }
 
 #[derive(Clone)]
 pub struct AdapterManager {
     client: ControlClient,
+    link_key: LinkKey,
     http: reqwest::Client,
     signal_tx: broadcast::Sender<HubSignal>,
     self_id_tx: watch::Sender<u64>,
@@ -70,13 +73,14 @@ impl AdapterManager {
         client: ControlClient,
         shutdown: watch::Receiver<bool>,
         allowed_ips: Vec<String>,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let http = http_post_client();
         let (signal_tx, _) = broadcast::channel(256);
         let (self_id_tx, _) = watch::channel(0u64);
         let (online_tx, _) = watch::channel(false);
         let mgr = Self {
             client: client.clone(),
+            link_key: LinkKey::generate()?,
             http,
             signal_tx: signal_tx.clone(),
             self_id_tx: self_id_tx.clone(),
@@ -86,13 +90,13 @@ impl AdapterManager {
                 configured: Vec::new(),
                 running: HashMap::new(),
                 last_errors: HashMap::new(),
-                media_base: None,
+                media_links: None,
             })),
         };
         tokio::spawn(run_control_pump(
             client, signal_tx, self_id_tx, online_tx, shutdown,
         ));
-        mgr
+        Ok(mgr)
     }
 
     /// Swaps adapters in its own task, so a caller that goes away cannot leave them half stopped.
@@ -105,11 +109,12 @@ impl AdapterManager {
     }
 
     async fn swap_adapters(&self, adapters: Vec<AdapterConfig>) -> Result<(), String> {
-        let media_base = compute_media_base(&adapters);
+        let media_links =
+            media_base(&adapters).map(|base| MediaLinks::new(base, self.link_key.clone()));
         let mut guard = self.inner.lock().await;
         let prev_configured = guard.configured.clone();
-        let prev_media_base = guard.media_base.clone();
-        let media_changed = media_base != prev_media_base;
+        let prev_media_links = guard.media_links.clone();
+        let media_changed = media_links != prev_media_links;
         let to_stop = collect_adapters_to_stop(&mut guard.running, &adapters, media_changed);
         let stopped_cfgs: Vec<AdapterConfig> = to_stop.iter().map(|r| r.config.clone()).collect();
         stop_adapters(to_stop).await;
@@ -121,7 +126,7 @@ impl AdapterManager {
                 continue;
             }
             match self
-                .spawn_adapter(adapter.clone(), media_base.clone())
+                .spawn_adapter(adapter.clone(), media_links.clone())
                 .await
             {
                 Ok(running) => {
@@ -140,14 +145,14 @@ impl AdapterManager {
                 &mut guard,
                 &started_names,
                 &stopped_cfgs,
-                &prev_media_base,
+                &prev_media_links,
             )
             .await;
             guard.configured = prev_configured;
             return Err(start_errors.join("; "));
         }
         guard.configured = adapters;
-        guard.media_base = media_base;
+        guard.media_links = media_links;
         Ok(())
     }
 
@@ -156,7 +161,7 @@ impl AdapterManager {
         guard: &mut ManagerInner,
         started_names: &[String],
         stopped_cfgs: &[AdapterConfig],
-        prev_media_base: &Option<String>,
+        prev_media_links: &Option<MediaLinks>,
     ) {
         let started = started_names
             .iter()
@@ -167,7 +172,7 @@ impl AdapterManager {
             if old.enabled
                 && !guard.running.contains_key(&old.name)
                 && let Ok(restored) = self
-                    .spawn_adapter(old.clone(), prev_media_base.clone())
+                    .spawn_adapter(old.clone(), prev_media_links.clone())
                     .await
             {
                 guard.running.insert(old.name.clone(), restored);
@@ -179,8 +184,8 @@ impl AdapterManager {
         self.inner.lock().await.configured.clone()
     }
 
-    pub async fn media_base(&self) -> Option<String> {
-        self.inner.lock().await.media_base.clone()
+    pub async fn media_links(&self) -> Option<MediaLinks> {
+        self.inner.lock().await.media_links.clone()
     }
 
     pub async fn statuses(&self) -> Vec<AdapterRuntimeStatus> {
@@ -226,12 +231,12 @@ impl AdapterManager {
     async fn spawn_adapter(
         &self,
         adapter: AdapterConfig,
-        media_base: Option<String>,
+        media_links: Option<MediaLinks>,
     ) -> Result<RunningAdapter, String> {
         let (stop_tx, stop_rx) = watch::channel(false);
         let errors = Arc::new(StdMutex::new(AdapterErrorState::default()));
         let style = ReplyStyle {
-            media_base,
+            media_links,
             format: adapter.format,
         };
         let handle = match adapter.kind {
@@ -587,7 +592,7 @@ fn adapter_to_onebot_config(adapter: &AdapterConfig, allowed_ips: &[String]) -> 
     }
 }
 
-fn compute_media_base(adapters: &[AdapterConfig]) -> Option<String> {
+fn media_base(adapters: &[AdapterConfig]) -> Option<String> {
     let bind = adapters
         .iter()
         .find(|a| a.enabled && a.kind == AdapterKind::HttpServer)?
@@ -646,7 +651,7 @@ fn encode_for_adapter(
             if !adapter.report_self && self_id > 0 && msg.sender_uin == Some(self_id) {
                 return None;
             }
-            encode_message_event(msg, self_id, style.media_base.as_deref(), style.format)
+            encode_message_event(msg, self_id, style.media_links.as_ref(), style.format)
         }
         ControlEvent::Recall {
             onebot_id,
@@ -751,7 +756,8 @@ mod tests {
     fn offline_manager() -> (AdapterManager, watch::Sender<bool>) {
         let (shutdown_tx, shutdown) = watch::channel(false);
         let client = ControlClient::new("/tmp/nonexistent_cym_stop.sock");
-        let mgr = AdapterManager::new(client, shutdown, control::local_network_sources());
+        let mgr = AdapterManager::new(client, shutdown, control::local_network_sources())
+            .expect("manager");
         (mgr, shutdown_tx)
     }
 
@@ -923,7 +929,8 @@ mod tests {
             ControlClient::new("/tmp/nonexistent_cym_mgr.sock"),
             stop_rx,
             control::local_network_sources(),
-        );
+        )
+        .expect("manager");
 
         let port1 = free_port().await;
         let port2 = free_port().await;
@@ -959,10 +966,9 @@ mod tests {
 
         let a2 = AdapterConfig { port: port2, ..a1 };
         mgr.reload(vec![a2]).await.expect("rebind http-1");
-        assert_eq!(
-            mgr.media_base().await.as_deref(),
-            Some(format!("http://127.0.0.1:{port2}").as_str())
-        );
+        let link = mgr.media_links().await.expect("links").url(7, "e1");
+        let moved = format!("http://127.0.0.1:{port2}/media/7/e1?");
+        assert!(link.starts_with(&moved), "{link}");
         assert!(TcpListener::bind(("127.0.0.1", port1)).await.is_ok());
         let ok2 = client
             .get(format!("http://127.0.0.1:{port2}/get_version_info"))
@@ -982,7 +988,8 @@ mod tests {
             ControlClient::new("/tmp/nonexistent_cym_rb.sock"),
             stop_rx,
             control::local_network_sources(),
-        );
+        )
+        .expect("manager");
         let port = free_port().await;
         let initial = AdapterConfig {
             name: "http-1".into(),

@@ -16,6 +16,8 @@ use control::{ControlClient, ControlData, ControlError, ConversationId, MessageF
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::media_link::MediaLinks;
+
 #[derive(Clone, Copy)]
 pub(crate) enum TargetKind {
     Group,
@@ -25,7 +27,7 @@ pub(crate) enum TargetKind {
 /// How the calling adapter wants messages written in replies.
 #[derive(Debug, Clone, Default)]
 pub struct ReplyStyle {
-    pub media_base: Option<String>,
+    pub media_links: Option<MediaLinks>,
     pub format: MessageFormat,
 }
 
@@ -81,7 +83,7 @@ pub async fn dispatch_action(
     if let Some(resp) = friend::dispatch(client, canonical, params).await {
         return resp;
     }
-    if let Some(resp) = file::dispatch(client, canonical, params, style.media_base.as_deref()).await
+    if let Some(resp) = file::dispatch(client, canonical, params, style.media_links.as_ref()).await
     {
         return resp;
     }

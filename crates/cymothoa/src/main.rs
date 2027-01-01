@@ -273,7 +273,8 @@ async fn bind_and_spawn_services(
         client.clone(),
         shutdown.clone(),
         cfg.onebot.allowed_ips.clone(),
-    );
+    )
+    .map_err(|e| format!("media link key: {e}"))?;
     manager.reload(cfg.onebot.effective_adapters()).await?;
 
     let ui_l = TcpListener::bind(&cfg.webui.bind)

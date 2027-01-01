@@ -107,7 +107,7 @@ impl ActionRunner for OneBotActionRunner {
     fn execute(&self, action: String, params: Value) -> BoxFuture<'_, Value> {
         Box::pin(async move {
             let style = ReplyStyle {
-                media_base: self.manager.media_base().await,
+                media_links: self.manager.media_links().await,
                 format: MessageFormat::Array,
             };
             let resp = dispatch_action(&self.client, &action, &params, &style).await;
@@ -185,7 +185,7 @@ mod tests {
         let (shutdown_tx, shutdown) = watch::channel(false);
         let client = ControlClient::new(dir.join("absent.sock"));
         let admin = LiveNetworkAdmin::new(
-            AdapterManager::new(client, shutdown, Vec::new()),
+            AdapterManager::new(client, shutdown, Vec::new()).expect("manager"),
             cfg.onebot.effective_adapters(),
             Some(path),
             "generated".into(),

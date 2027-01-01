@@ -7,6 +7,7 @@ use control::{
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
+use crate::media_link::MediaLinks;
 use crate::segment::{
     EscapeMode, SegmentCtx, encode_forward_nodes, is_node_message, parse_forward_nodes,
     parse_out_segments_mode, render_raw_message, to_onebot_segments,
@@ -44,7 +45,7 @@ async fn dispatch_core(
         "send_group_msg" => handle_send_msg(client, params, Some(TargetKind::Group)).await,
         "send_msg" => handle_send_msg(client, params, None).await,
         "delete_msg" => handle_delete_msg(client, params).await,
-        "get_forward_msg" => handle_get_forward(client, params, style.media_base.as_deref()).await,
+        "get_forward_msg" => handle_get_forward(client, params, style.media_links.as_ref()).await,
         "send_group_forward_msg" => {
             handle_send_forward(client, params, Some(TargetKind::Group)).await
         }
@@ -213,7 +214,7 @@ async fn handle_delete_msg(client: &ControlClient, params: &Value) -> OneBotResp
 async fn handle_get_forward(
     client: &ControlClient,
     params: &Value,
-    media_base: Option<&str>,
+    media_links: Option<&MediaLinks>,
 ) -> OneBotResponse {
     let Some(id) = params
         .get("id")
@@ -228,7 +229,7 @@ async fn handle_get_forward(
     };
     match client.request(ControlCommand::GetForwardMsg { id }).await {
         Ok(ControlData::ForwardMessages { onebot_id, nodes }) => OneBotResponse::ok(
-            json!({ "messages": encode_forward_nodes(&nodes, onebot_id, media_base) }),
+            json!({ "messages": encode_forward_nodes(&nodes, onebot_id, media_links) }),
         ),
         Ok(_) => OneBotResponse::err(1500, "unexpected reply"),
         Err(e) => map_ctrl_err(e),
@@ -331,7 +332,7 @@ pub(super) fn encode_history_message(m: &MessageView, style: &ReplyStyle) -> Val
         ConversationId::Group { .. } => "group",
         ConversationId::Private { .. } => "private",
     };
-    let ctx = SegmentCtx::of(m, style.media_base.as_deref());
+    let ctx = SegmentCtx::of(m, style.media_links.as_ref());
     let raw_message = render_raw_message(&m.segments, ctx);
     let message = match style.format {
         MessageFormat::Array => json!(to_onebot_segments(&m.segments, ctx)),
@@ -602,7 +603,7 @@ mod tests {
         msg.segments = vec![MessageSegment::Text { text: "a&b".into() }];
         let encode = |format| {
             let style = ReplyStyle {
-                media_base: None,
+                media_links: None,
                 format,
             };
             encode_history_message(&msg, &style)["message"].take()

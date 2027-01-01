@@ -26,6 +26,7 @@ use crate::action::{OneBotResponse, ReplyStyle, dispatch_action};
 use crate::auth::{AuthFailure, verify_access_token};
 use crate::download::{DownloadKind, download_frames};
 use crate::event::encode_lifecycle_connect;
+use crate::media_link::SIGNATURE_PARAM;
 use crate::session::{ActionLane, drained, stopped};
 
 const MAX_WS_CONNECTIONS: usize = 64;
@@ -109,10 +110,20 @@ async fn refuse_when_stopped_mw(
 async fn require_token_mw(State(state): State<OneBotState>, req: Request, next: Next) -> Response {
     let query = Query::<HashMap<String, String>>::try_from_uri(req.uri());
     let query = query.map(|Query(fields)| fields).unwrap_or_default();
-    if let Err(code) = check_auth(&state.config, req.headers(), &query) {
+    if !is_signed_link(&state.style, req.uri().path(), &query)
+        && let Err(code) = check_auth(&state.config, req.headers(), &query)
+    {
         return refusal(code, "unauthorized");
     }
     next.run(req).await
+}
+
+/// Clients fetch media links as plain URLs, without the access token.
+fn is_signed_link(style: &ReplyStyle, path: &str, query: &HashMap<String, String>) -> bool {
+    match (&style.media_links, query.get(SIGNATURE_PARAM)) {
+        (Some(links), Some(signature)) => links.admits(path, signature),
+        _ => false,
+    }
 }
 
 fn refusal(code: StatusCode, message: &str) -> Response {
@@ -450,6 +461,7 @@ mod tests {
 
     use super::*;
     use crate::download::tests::engine_with_media;
+    use crate::media_link::tests::{split_link, test_links};
 
     struct AdapterSide {
         event_tx: broadcast::Sender<String>,
@@ -653,6 +665,38 @@ mod tests {
             out_format: Some("mp3".into()),
         };
         assert_eq!(*requests.lock().expect("lock"), [asked]);
+    }
+
+    #[tokio::test]
+    async fn signed_media_links_open_without_the_token_and_open_nothing_else() {
+        let (mut state, _adapter) = test_state("tok123");
+        (state.client, _) = engine_with_media("signed", b"pixels");
+        let links = test_links("");
+        let url = links.url(7, "el");
+        let (path, signature) = split_link(&url);
+        state.style.media_links = Some(links.clone());
+        let app = |peer| app_from(state.clone(), peer);
+        let get = |uri: &str| Request::get(uri).body(Body::empty()).expect("req");
+        let local = [127, 0, 0, 1];
+
+        let opened = app(local).oneshot(get(&url)).await.expect("resp");
+        assert_eq!(opened.status(), StatusCode::OK);
+        assert_eq!(body_bytes(opened).await, "pixels");
+        let converted = get(&format!("{url}&format=mp3"));
+        let converted = app(local).oneshot(converted).await.expect("resp");
+        assert_eq!(converted.status(), StatusCode::OK);
+
+        for refused in [
+            path.to_owned(),
+            format!("{path}?sig="),
+            format!("/media/7/other?sig={signature}"),
+            format!("/get_version_info?sig={signature}"),
+        ] {
+            let resp = app(local).oneshot(get(&refused)).await.expect("resp");
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{refused}");
+        }
+        let outside = app([8, 8, 8, 8]).oneshot(get(&url)).await.expect("resp");
+        assert_eq!(outside.status(), StatusCode::FORBIDDEN);
     }
 
     async fn serve(state: OneBotState) -> SocketAddr {
