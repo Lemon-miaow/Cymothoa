@@ -282,7 +282,7 @@ mod tests {
 
     use super::*;
     use crate::media::stage_single_file;
-    use crate::media::tests::split_dirs;
+    use crate::media::tests::{IdleHost, split_dirs};
 
     const HELLO_WORLD_SHA256: &str =
         "B94D27B9934D3E08A52E52D7DA7DABFAC484EFE37A5380EE9088F7ACE2EFCDE9";
@@ -373,7 +373,8 @@ mod tests {
         let handle = done["file_path"].as_str().expect("handle");
         assert!(handle.starts_with("stream://stream_"), "{handle}");
         assert!(handle.ends_with("/报告.txt"), "{handle}");
-        let staged = stage_single_file(handle, &client.cfg).await;
+        let host = IdleHost::new();
+        let staged = stage_single_file(handle, host.ctx(&client.cfg)).await;
         let staged = staged.expect("stage");
         assert_eq!(fs::read(&staged.path).expect("read"), b"hello world");
         drop(staged);
@@ -459,10 +460,12 @@ mod tests {
             let handle = done["file_path"].as_str().expect("handle").to_owned();
             let later = Instant::now() + Duration::from_secs(minutes * 60);
             client.streams.table.lock().await.drop_expired(later);
-            let kept = stage_single_file(&handle, &client.cfg).await.is_ok();
+            let host = IdleHost::new();
+            let media = host.ctx(&client.cfg);
+            let kept = stage_single_file(&handle, media).await.is_ok();
             assert_eq!(kept, minutes == 4);
             assert_eq!(client.send(StreamAction::CleanAll).await, Ok(Value::Null));
-            assert!(stage_single_file(&handle, &client.cfg).await.is_err());
+            assert!(stage_single_file(&handle, media).await.is_err());
         }
         assert_eq!(client.cached_entries(), 0);
         client.finish();

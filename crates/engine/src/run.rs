@@ -25,13 +25,13 @@ use crate::ext_social::resolve_contacts;
 use crate::ext_stream::UploadStreams;
 use crate::forward::{
     CardRef, ForwardSource, MAX_CUSTOM_FORWARD_NODES, expand_forward_tree, expand_inline_forwards,
-    find_forward_node, forward_cards, send_custom_forward,
+    forward_cards, send_custom_forward,
 };
 use crate::host_result::{bridge_error_code, host_rejection};
 use crate::identity::{resolve_group_member_uin, resolve_uid_to_uin, resolve_uin_to_uid};
 use crate::media::{
-    BRIDGE_REPLY_MARGIN, LISTED_FILE_MSG_ID, PreparedOutbound, duration_ms, fetch_listed_file,
-    fetch_media, prepare_outbound_segments, relay_outbound_files, sweep_stale_stage_dirs,
+    BRIDGE_REPLY_MARGIN, PreparedOutbound, duration_ms, prepare_outbound_segments,
+    relay_outbound_files, sweep_stale_stage_dirs,
 };
 use crate::notice::{
     FRIEND_FLAG_SEP, NoticeDedup, spawn_buddy_req, spawn_group_file_upload,
@@ -45,6 +45,7 @@ use crate::quick_login::{AutoLogin, AutoLoginRun, saved_accounts};
 use crate::refs::resolve_segment_refs;
 use crate::retention::{RetentionTask, spawn_retention};
 use crate::store::{AlertFilter, EngineStore};
+use crate::stored_media::{MediaCtx, fetch_keyed_media, fetch_message_media};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const FORWARD_QUERY_BUDGET: Duration = Duration::from_secs(30);
@@ -692,6 +693,10 @@ impl AsyncCtx {
             self_nick: &self.self_nick,
         }
     }
+
+    fn media(&self) -> MediaCtx<'_> {
+        self.ext().media()
+    }
 }
 
 fn spawn_async_command(
@@ -764,7 +769,7 @@ async fn execute_async_media_or_fallback(ctx: &AsyncCtx, cmd: ControlCommand) ->
         ControlCommand::GetMedia {
             native_msg_id,
             element_id,
-        } => match fetch_message_media(ctx, native_msg_id, &element_id).await {
+        } => match fetch_message_media(ctx.media(), native_msg_id, &element_id).await {
             Ok(media) => ControlReply::Ok(ControlData::Media(Box::new(media))),
             Err(e) => media_err_reply(e),
         },
@@ -1012,58 +1017,12 @@ fn parse_forward_id(id: &str) -> Option<(i32, CardTarget<'static>)> {
     }
 }
 
-/// Finds the message owning a media element, including nodes of expanded forward cards.
-fn media_owner(store: &EngineStore, native_msg_id: u64) -> Option<MessageView> {
-    let messages = store.messages();
-    if let Some(onebot_id) = messages.onebot_id_for_native(native_msg_id).ok().flatten() {
-        return messages.get_by_onebot_id(onebot_id).ok().flatten();
-    }
-    let owner = messages.forward_node_owner(native_msg_id).ok().flatten()?;
-    let segments = find_forward_node(&owner.segments, native_msg_id)?
-        .segments
-        .clone();
-    Some(MessageView {
-        native_msg_id,
-        segments,
-        ..owner
-    })
-}
-
-fn resolve_file_key(store: &EngineStore, file_key: &str) -> Option<(u64, String)> {
-    if let Some((msg_part, el_part)) = file_key.split_once(':')
-        && let Ok(native_id) = msg_part.parse::<u64>()
-    {
-        return Some((native_id, el_part.to_string()));
-    }
-    if let Ok(Some(hit)) = store.messages().lookup_media_by_name(file_key) {
-        return Some(hit);
-    }
-    let tail = file_key.rsplit('/').next().unwrap_or(file_key);
-    store.messages().lookup_media_by_name(tail).ok().flatten()
-}
-
-/// Serves message media first, then files known only from a group file listing.
-async fn fetch_keyed_media(ctx: &AsyncCtx, file_key: &str) -> Result<MediaView, EngineError> {
-    if let Some((native_id, element_id)) = resolve_file_key(&ctx.store, file_key) {
-        return fetch_message_media(ctx, native_id, &element_id).await;
-    }
-    fetch_unsent_media(ctx, file_key).await
-}
-
-async fn fetch_unsent_media(ctx: &AsyncCtx, file_id: &str) -> Result<MediaView, EngineError> {
-    let listed = ctx
-        .store
-        .listed_file(file_id)
-        .ok_or_else(|| EngineError::NotFound("media file is in no message or listing".into()))?;
-    fetch_listed_file(&ctx.bridge, &ctx.media_cfg, file_id, &listed).await
-}
-
 async fn execute_get_media_by_file(
     ctx: &AsyncCtx,
     file_key: &str,
     out_format: Option<&str>,
 ) -> ControlReply {
-    let mut media = match fetch_keyed_media(ctx, file_key).await {
+    let mut media = match fetch_keyed_media(ctx.media(), file_key).await {
         Ok(media) => media,
         Err(e) => return media_err_reply(e),
     };
@@ -1193,19 +1152,6 @@ fn sent_file_uuid(raw: &Value) -> Option<&str> {
         .iter()
         .find_map(|el| el.get("fileElement")?.get("fileUuid")?.as_str())
         .filter(|s| !s.is_empty())
-}
-
-async fn fetch_message_media(
-    ctx: &AsyncCtx,
-    native_msg_id: u64,
-    element_id: &str,
-) -> Result<MediaView, EngineError> {
-    if native_msg_id == LISTED_FILE_MSG_ID {
-        return fetch_unsent_media(ctx, element_id).await;
-    }
-    let msg = media_owner(&ctx.store, native_msg_id)
-        .ok_or_else(|| EngineError::NotFound("message not found".into()))?;
-    fetch_media(&ctx.store, &ctx.bridge, &ctx.media_cfg, &msg, element_id).await
 }
 
 fn media_err_reply(err: EngineError) -> ControlReply {
@@ -1608,7 +1554,7 @@ async fn stage_segments(
     } else {
         None
     };
-    prepare_outbound_segments(&segments, &ctx.media_cfg).await
+    prepare_outbound_segments(&segments, ctx.media()).await
 }
 
 fn needs_staging(segment: &OutSegment) -> bool {
@@ -1818,11 +1764,12 @@ mod tests {
 
     use super::*;
     use crate::identity::tests::member_list_host;
-    use crate::media::HOST_READ_GRACE;
     use crate::media::tests::{RpcLog, age_entry, rpc_bridge, split_dirs};
+    use crate::media::{HOST_READ_GRACE, LISTED_FILE_MSG_ID};
     use crate::quick_login::tests::refusing_host;
     use crate::store::tests::garble_outbox_row;
     use crate::store::{ListedGroupFile, NewMessage};
+    use crate::stored_media::media_owner;
 
     #[test]
     fn transcoded_records_report_the_converted_file() {

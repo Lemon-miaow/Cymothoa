@@ -11,10 +11,10 @@ use crate::error::EngineError;
 use crate::ext_commands::{ExtCtx, err, svc_value};
 use crate::identity::resolve_uin_to_uid;
 use crate::media::{
-    StageBudget, StageDir, plain_file_name, relay_file, sniff_file_image_header, source_file_name,
-    stage_file_within,
+    StageBudget, StageDir, plain_file_name, relay_file, sniff_file_image_header, stage_file_within,
 };
 use crate::media_folder::{copy_upload_folder, is_upload_folder};
+use crate::stored_media::MediaCtx;
 use crate::transcode::extract_first_frame;
 
 const FLASH_SCENE: u32 = 1;
@@ -320,7 +320,7 @@ async fn stage_flash_entry(
     let copied = if is_upload_folder(source, ctx.media_cfg) {
         stage.add_folder(source, "", ctx.media_cfg).await
     } else {
-        stage.add_file(source, ctx.media_cfg).await
+        stage.add_file(source, ctx.media()).await
     };
     let copy = copied.map_err(stage_failure)?;
     let host_path = host_path(ctx, &copy).await?;
@@ -335,7 +335,7 @@ async fn flash_cover(
     thumb: Option<&str>,
 ) -> Result<String, ControlReply> {
     if let Some(source) = thumb {
-        let added = stage.add_file(source, ctx.media_cfg).await;
+        let added = stage.add_file(source, ctx.media()).await;
         return host_path(ctx, &added.map_err(stage_failure)?).await;
     }
     let [only] = uploads else {
@@ -359,12 +359,11 @@ async fn send_online_file(
 ) -> Result<Value, ControlReply> {
     let peer = c2c_peer(ctx, user_id).await?;
     let mut stage = TransferStage::open(ctx.media_cfg, 1).map_err(stage_failure)?;
-    let added = stage.add_file(source, ctx.media_cfg).await;
-    let path = host_path(ctx, &added.map_err(stage_failure)?).await?;
-    let shown = Some(name.to_owned())
-        .filter(|n| !n.is_empty())
-        .or_else(|| source_file_name(source))
-        .unwrap_or_default();
+    let added = stage.add_file(source, ctx.media()).await;
+    let copy = added.map_err(stage_failure)?;
+    let path = host_path(ctx, &copy).await?;
+    let staged_name = copy.file_name().unwrap_or_default().to_string_lossy();
+    let shown = if name.is_empty() { &staged_name } else { name };
     let args = vec![peer, json!(path), json!(shown)];
     let reply = svc_value(ctx.bridge, "helper", "sendOnlineFile", args).await?;
     keep_for_host(ctx, stage);
@@ -431,10 +430,16 @@ impl TransferStage {
         })
     }
 
-    async fn add_file(&mut self, source: &str, cfg: &MediaConfig) -> Result<PathBuf, EngineError> {
+    async fn add_file(
+        &mut self,
+        source: &str,
+        media: MediaCtx<'_>,
+    ) -> Result<PathBuf, EngineError> {
         let slot = self.next_slot()?;
-        let staged = stage_file_within(source, cfg, &mut self.budget).await?;
-        let name = source_file_name(source)
+        let staged = stage_file_within(source, media, &mut self.budget).await?;
+        let name = staged
+            .name
+            .clone()
             .or_else(|| plain_file_name(&staged.path))
             .ok_or_else(|| EngineError::NotFound("the upload has no file name".into()))?;
         staged.settle_in(&slot, &name)

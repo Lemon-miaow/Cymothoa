@@ -27,6 +27,7 @@ mod retention;
 pub mod run;
 pub mod silk;
 pub mod store;
+pub mod stored_media;
 pub mod transcode;
 
 use std::path::PathBuf;

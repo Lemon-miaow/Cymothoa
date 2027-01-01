@@ -29,7 +29,7 @@
 | `text` | 是 | 是 | 已实机验证 | 原生文本段与 CQ 编解码 |
 | `at` (`qq` / `all`) | 是 | 是 | 已实机验证 | 群成员 UIN 与全体成员；入站一条消息里的所有 @ 合并成一次 uid→UIN 查询 |
 | `reply` | 是 | 是 | 官方 N-API 支持 | 自动映射 `onebot_id` 与原生 `msgSeq`（基础映射已实测）；入站 `replayMsgId` 为 0 时改用 `sourceMsgIdInRecords`，库里查不到原消息且带 `replayMsgSeq` 时，群聊经 `msg.getSingleMsg` 按 seq 回查（回包 `msgSeq` 必须一致，命中的原消息顺带入库，不上报事件），每条入站消息最多回查一次，私聊不做 seq 回查；回退路径尚未实机验证 |
-| `image` (`summary` / `sub_type`) | 是 | 是 | 已实机验证 | 支持本地文件（须在 `media.upload_dir` 内）、`http(s)://`、`base64://`、分块上传得到的 `stream://` 与 `/media` 代理，其他媒体段与文件类动作的来源规则相同；入站 `file` 只在文件名为宿主 `<md5>.<扩展名>` 时保留原名，其余图片、语音、视频、文件一律为 `<native_msg_id>:<element_id>`（数组格式与 `raw_message` 一致），文件原名放 `name` |
+| `image` (`summary` / `sub_type`) | 是 | 是 | 已实机验证 | 支持本地文件（须在 `media.upload_dir` 内）、`http(s)://`、`base64://`、分块上传得到的 `stream://`，以及已入库消息的媒体段里 `file` 的原值（不需要 `upload_dir`，引擎取回原文件后重新发送，尚未实机验证），其他媒体段与文件类动作的来源规则相同；入站 `file` 只在文件名为宿主 `<md5>.<扩展名>` 时保留原名，其余图片、语音、视频、文件一律为 `<native_msg_id>:<element_id>`（数组格式与 `raw_message` 一致），文件原名放 `name` |
 | `face` | 是 | 是 | 已实机验证 | 系统表情 `id` 双向映射（含 CQ 码） |
 | `mface` | 是 | 是 | 官方 N-API 支持 | 商城表情 `emoji_id` / `emoji_package_id` / `key` / `summary` |
 | `record` | 是 | 是 | 已实机验证 | 内置 SILK 编解码（进程外运行），按 SILK 帧数计算时长；发送 SILK / AMR 时原样发出，不限时长；MP3 / WAV / OGG 等需 `ffmpeg`，只转码前 600 秒；收到的语音经 `get_record` 转换格式时，超过 600 秒的 SILK 拒绝解码，其余格式只转换前 600 秒 |

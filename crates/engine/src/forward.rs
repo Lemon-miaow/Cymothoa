@@ -497,7 +497,7 @@ async fn custom_draft(
     budget: &mut StageBudget,
 ) -> Result<Draft, EngineError> {
     let content = resolve_contacts(ctx.bridge, content).await?;
-    let media = prepare_within(&content, ctx.media_cfg, budget).await?;
+    let media = prepare_within(&content, ctx.media(), budget).await?;
     let (reply_id, uid_map) = resolve_node_refs(ctx.store, ctx.bridge, &media.segments).await;
     let elements = encode_prepared(&media, reply_id, &uid_map)?;
     Ok(Draft { elements, media })
@@ -518,7 +518,7 @@ async fn clone_draft(
             slots.push(slot);
         }
     }
-    let media = prepare_within(&uploads, ctx.media_cfg, budget).await?;
+    let media = prepare_within(&uploads, ctx.media(), budget).await?;
     let encoded = encode_prepared(&media, None, &HashMap::new())?;
     for (slot, element) in slots.into_iter().zip(encoded) {
         elements[slot] = element;

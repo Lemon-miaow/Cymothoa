@@ -23,6 +23,7 @@ use crate::media::{HOST_READ_GRACE, relay_staged_file, stage_single_file, sweep_
 use crate::peer::{conversation_peer, message_peer, peer_json};
 use crate::refs::resolve_segment_refs;
 use crate::store::EngineStore;
+use crate::stored_media::MediaCtx;
 
 const EXT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_COOKIE_DOMAIN: &str = "qun.qq.com";
@@ -75,6 +76,12 @@ pub struct ExtCtx<'a> {
     pub self_nick: &'a str,
 }
 
+impl<'a> ExtCtx<'a> {
+    pub(crate) fn media(&self) -> MediaCtx<'a> {
+        MediaCtx::new(self.store, self.bridge, self.media_cfg)
+    }
+}
+
 /// Computes the DJB CSRF token (`bkn`) from `skey`.
 pub fn compute_bkn(skey: &str) -> i32 {
     let mut hash: i32 = 5381;
@@ -122,7 +129,8 @@ pub async fn execute_message_ext(
             event_type,
         } => execute_input_status(store, bridge, user_id, event_type).await,
         MessageAction::OcrImage { path_or_url } => {
-            execute_ocr_image(bridge, media_cfg, &path_or_url).await
+            let media = MediaCtx::new(store, bridge, media_cfg);
+            execute_ocr_image(media, &path_or_url).await
         }
         other => execute_reaction(store, bridge, other).await,
     }
@@ -303,20 +311,16 @@ async fn execute_input_status(
     .await
 }
 
-async fn execute_ocr_image(
-    bridge: &BridgeHandle,
-    media_cfg: &MediaConfig,
-    path_or_url: &str,
-) -> ControlReply {
-    let staged = match stage_single_file(path_or_url, media_cfg).await {
+async fn execute_ocr_image(media: MediaCtx<'_>, path_or_url: &str) -> ControlReply {
+    let staged = match stage_single_file(path_or_url, media).await {
         Ok(s) => s,
         Err(e) => return err(ErrorCode::InvalidArgument, e.to_string()),
     };
-    let path = match relay_staged_file(bridge, &staged).await {
+    let path = match relay_staged_file(media.bridge, &staged).await {
         Ok(path) => path,
         Err(e) => return err(ErrorCode::BridgeFailed, e.to_string()),
     };
-    svc_call(bridge, "helper", "ocrImage", vec![json!(path)]).await
+    svc_call(media.bridge, "helper", "ocrImage", vec![json!(path)]).await
 }
 
 pub async fn execute_account_action(
@@ -350,16 +354,19 @@ pub async fn execute_account_action(
             })
             .await
         }
-        other => execute_self_account_action(bridge, media_cfg, skeys, other).await,
+        other => {
+            let media = MediaCtx::new(store, bridge, media_cfg);
+            execute_self_account_action(media, skeys, other).await
+        }
     }
 }
 
 async fn execute_self_account_action(
-    bridge: &BridgeHandle,
-    media_cfg: &MediaConfig,
+    media: MediaCtx<'_>,
     skeys: &SkeyCache,
     action: AccountAction,
 ) -> ControlReply {
+    let bridge = media.bridge;
     match action {
         AccountAction::SetSelfProfile {
             nickname,
@@ -379,7 +386,7 @@ async fn execute_self_account_action(
             svc_ack(bridge, "profile", "modifySelfProfile", vec![body]).await
         }
         AccountAction::SetSelfAvatar { path_or_url } => {
-            execute_set_avatar(bridge, media_cfg, &path_or_url).await
+            execute_set_avatar(media, &path_or_url).await
         }
         AccountAction::GetCookies { domain } => execute_cookies(bridge, skeys, &domain).await,
         AccountAction::GetCsrfToken { .. } => execute_csrf_token(bridge, skeys).await,
@@ -389,7 +396,7 @@ async fn execute_self_account_action(
             })
             .await
         }
-        AccountAction::CleanCache => execute_clean_cache(media_cfg),
+        AccountAction::CleanCache => execute_clean_cache(media.cfg),
         AccountAction::SetLongNick { long_nick } => {
             svc_ack(bridge, "profile", "setLongNick", vec![json!(long_nick)]).await
         }
@@ -580,20 +587,16 @@ pub(crate) async fn set_buddy_remark(
     .await
 }
 
-async fn execute_set_avatar(
-    bridge: &BridgeHandle,
-    media_cfg: &MediaConfig,
-    path_or_url: &str,
-) -> ControlReply {
-    let staged = match stage_single_file(path_or_url, media_cfg).await {
+async fn execute_set_avatar(media: MediaCtx<'_>, path_or_url: &str) -> ControlReply {
+    let staged = match stage_single_file(path_or_url, media).await {
         Ok(s) => s,
         Err(e) => return err(ErrorCode::InvalidArgument, e.to_string()),
     };
-    let path = match relay_staged_file(bridge, &staged).await {
+    let path = match relay_staged_file(media.bridge, &staged).await {
         Ok(path) => path,
         Err(e) => return err(ErrorCode::BridgeFailed, e.to_string()),
     };
-    svc_ack(bridge, "profile", "setHeader", vec![json!(path)]).await
+    svc_ack(media.bridge, "profile", "setHeader", vec![json!(path)]).await
 }
 
 pub async fn execute_group_ext(
@@ -757,7 +760,8 @@ async fn execute_group_essence_and_notice(
                 pinned,
                 confirm_required,
             };
-            execute_send_notice(bridge, media_cfg, group_id, draft).await
+            let media = MediaCtx::new(store, bridge, media_cfg);
+            execute_send_notice(media, group_id, draft).await
         }
         GroupExtAction::DeleteNotice {
             group_id,
@@ -778,13 +782,13 @@ struct NoticeDraft {
 }
 
 async fn execute_send_notice(
-    bridge: &BridgeHandle,
-    media_cfg: &MediaConfig,
+    media: MediaCtx<'_>,
     group_id: u64,
     draft: NoticeDraft,
 ) -> ControlReply {
+    let bridge = media.bridge;
     let staged = match draft.image.as_deref().filter(|s| !s.is_empty()) {
-        Some(src) => match stage_single_file(src, media_cfg).await {
+        Some(src) => match stage_single_file(src, media).await {
             Ok(s) => Some(s),
             Err(e) => return err(ErrorCode::InvalidArgument, e.to_string()),
         },
@@ -2082,7 +2086,9 @@ mod tests {
         fs::write(&local, b"png bytes").expect("write");
         let local = local.to_string_lossy().into_owned();
 
-        let ocr = execute_ocr_image(&bridge, &cfg, &local).await;
+        let store = EngineStore::open(&base.join("engine.redb")).expect("open");
+        let media = MediaCtx::new(&store, &bridge, &cfg);
+        let ocr = execute_ocr_image(media, &local).await;
         let ControlReply::Ok(ControlData::Json { value }) = ocr else {
             panic!("ocr_image failed: {ocr:?}");
         };
@@ -2094,7 +2100,7 @@ mod tests {
             pinned: false,
             confirm_required: true,
         };
-        let notice = execute_send_notice(&bridge, &cfg, 1, draft).await;
+        let notice = execute_send_notice(media, 1, draft).await;
         assert!(
             matches!(notice, ControlReply::Ok(ControlData::Ack)),
             "send_notice failed: {notice:?}"

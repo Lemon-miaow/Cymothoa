@@ -20,6 +20,7 @@ use crate::error::EngineError;
 use crate::peer::{message_peer, peer_json};
 use crate::silk::silk_duration_secs;
 use crate::store::{EngineStore, ListedGroupFile};
+use crate::stored_media::{MediaCtx, fetch_named_media};
 use crate::transcode::{VideoMeta, prepare_outbound_audio, prepare_outbound_video};
 
 const MEDIA_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -128,9 +129,11 @@ pub struct PreparedOutbound {
     temp_files: Vec<PathBuf>,
 }
 
-/// Single staged file (local confined path, base64, or HTTP download) with automatic cleanup.
+/// Single staged file from any outbound source, with automatic cleanup.
 pub struct StagedFile {
     pub path: String,
+    /// The name the source goes by; inline data has none.
+    pub name: Option<String>,
     temp_file: Option<PathBuf>,
 }
 
@@ -257,19 +260,24 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
-pub async fn stage_single_file(source: &str, cfg: &MediaConfig) -> Result<StagedFile, EngineError> {
-    stage_file_within(source, cfg, &mut StageBudget::per_request(cfg)).await
+pub async fn stage_single_file(source: &str, ctx: MediaCtx<'_>) -> Result<StagedFile, EngineError> {
+    stage_file_within(source, ctx, &mut StageBudget::per_request(ctx.cfg)).await
 }
 
 pub(crate) async fn stage_file_within(
     source: &str,
-    cfg: &MediaConfig,
+    ctx: MediaCtx<'_>,
     budget: &mut StageBudget,
 ) -> Result<StagedFile, EngineError> {
     let mut prepared = PreparedOutbound::default();
-    let path = stage_outbound_source(source, cfg, MediaKind::Image, budget, &mut prepared).await?;
+    let staged =
+        stage_outbound_source(source, ctx, MediaKind::Image, budget, &mut prepared).await?;
     let temp_file = prepared.temp_files.pop();
-    Ok(StagedFile { path, temp_file })
+    Ok(StagedFile {
+        path: staged.path,
+        name: staged.name,
+        temp_file,
+    })
 }
 
 impl PreparedOutbound {
@@ -456,23 +464,23 @@ fn parse_bmp(bytes: &[u8]) -> Option<ImageMeta> {
     })
 }
 
-/// Resolves outbound base64, HTTP(S), file URI, or local media segments into staged files.
+/// Resolves outbound base64, HTTP(S), stored, file URI, or local media segments into staged files.
 pub async fn prepare_outbound_segments(
     segments: &[OutSegment],
-    cfg: &MediaConfig,
+    ctx: MediaCtx<'_>,
 ) -> Result<PreparedOutbound, EngineError> {
-    prepare_within(segments, cfg, &mut StageBudget::per_request(cfg)).await
+    prepare_within(segments, ctx, &mut StageBudget::per_request(ctx.cfg)).await
 }
 
 pub(crate) async fn prepare_within(
     segments: &[OutSegment],
-    cfg: &MediaConfig,
+    ctx: MediaCtx<'_>,
     budget: &mut StageBudget,
 ) -> Result<PreparedOutbound, EngineError> {
     budget.take_files(segments.iter().filter_map(staged_media_path).count())?;
     let mut prepared = PreparedOutbound::default();
     for seg in segments {
-        let next = prepare_single_segment(seg, cfg, budget, &mut prepared).await?;
+        let next = prepare_single_segment(seg, ctx, budget, &mut prepared).await?;
         prepared.segments.push(next);
     }
     Ok(prepared)
@@ -480,7 +488,7 @@ pub(crate) async fn prepare_within(
 
 async fn prepare_single_segment(
     seg: &OutSegment,
-    cfg: &MediaConfig,
+    ctx: MediaCtx<'_>,
     budget: &mut StageBudget,
     out: &mut PreparedOutbound,
 ) -> Result<OutSegment, EngineError> {
@@ -490,18 +498,19 @@ async fn prepare_single_segment(
             summary,
             sub_type,
         } => {
-            let path =
-                stage_outbound_source(path_or_url, cfg, MediaKind::Image, budget, out).await?;
+            let staged =
+                stage_outbound_source(path_or_url, ctx, MediaKind::Image, budget, out).await?;
             Ok(OutSegment::Image {
-                path_or_url: path,
+                path_or_url: staged.path,
                 summary: summary.clone(),
                 sub_type: *sub_type,
             })
         }
         OutSegment::Video { path_or_url } => {
-            let path =
-                stage_outbound_source(path_or_url, cfg, MediaKind::File, budget, out).await?;
-            let stage_dir = ensure_cache_root(cfg)?;
+            let staged =
+                stage_outbound_source(path_or_url, ctx, MediaKind::File, budget, out).await?;
+            let path = staged.path;
+            let stage_dir = ensure_cache_root(ctx.cfg)?;
             let meta = prepare_outbound_video(Path::new(&path), &stage_dir).await;
             if let Some(thumb) = &meta.thumb_path {
                 out.temp_files.push(thumb.clone());
@@ -509,12 +518,12 @@ async fn prepare_single_segment(
             out.video_meta.insert(path.clone(), meta);
             Ok(OutSegment::Video { path_or_url: path })
         }
-        OutSegment::Record { path_or_url } => prepare_record(path_or_url, cfg, budget, out).await,
+        OutSegment::Record { path_or_url } => prepare_record(path_or_url, ctx, budget, out).await,
         OutSegment::File { path, name } => {
-            let staged = stage_outbound_source(path, cfg, MediaKind::File, budget, out).await?;
+            let staged = stage_outbound_source(path, ctx, MediaKind::File, budget, out).await?;
             Ok(OutSegment::File {
-                path: staged,
-                name: name.clone().or_else(|| source_file_name(path)),
+                path: staged.path,
+                name: name.clone().or(staged.name),
             })
         }
         other => Ok(other.clone()),
@@ -523,13 +532,13 @@ async fn prepare_single_segment(
 
 async fn prepare_record(
     path_or_url: &str,
-    cfg: &MediaConfig,
+    ctx: MediaCtx<'_>,
     budget: &mut StageBudget,
     out: &mut PreparedOutbound,
 ) -> Result<OutSegment, EngineError> {
-    let staged = stage_outbound_source(path_or_url, cfg, MediaKind::Record, budget, out).await?;
-    let stage_dir = ensure_cache_root(cfg)?;
-    let final_path = prepare_outbound_audio(Path::new(&staged), &stage_dir).await?;
+    let staged = stage_outbound_source(path_or_url, ctx, MediaKind::Record, budget, out).await?;
+    let stage_dir = ensure_cache_root(ctx.cfg)?;
+    let final_path = prepare_outbound_audio(Path::new(&staged.path), &stage_dir).await?;
     let final_str = final_path.to_string_lossy().into_owned();
     if let Some(secs) = fs::read(&final_path)
         .ok()
@@ -538,7 +547,7 @@ async fn prepare_record(
     {
         out.record_secs.insert(final_str.clone(), secs);
     }
-    if final_str != staged {
+    if final_str != staged.path {
         out.temp_files.push(final_path);
     }
     Ok(OutSegment::Record {
@@ -546,20 +555,35 @@ async fn prepare_record(
     })
 }
 
+/// The private copy of a source and the name that source goes by.
+struct StagedCopy {
+    path: String,
+    name: Option<String>,
+}
+
 async fn stage_outbound_source(
     source: &str,
-    cfg: &MediaConfig,
+    ctx: MediaCtx<'_>,
     kind: MediaKind,
     budget: &mut StageBudget,
     out: &mut PreparedOutbound,
-) -> Result<String, EngineError> {
-    if let Some(b64) = source.strip_prefix("base64://") {
-        return stage_base64(b64, cfg, kind, budget, out);
+) -> Result<StagedCopy, EngineError> {
+    let cfg = ctx.cfg;
+    if let Some(media) = fetch_named_media(ctx, source).await? {
+        let upload = stored_upload(&media, cfg)?;
+        let path = stage_local_copy(upload, cfg, kind, budget, out).await?;
+        let name = plain_file_name(&media.file_name);
+        return Ok(StagedCopy { path, name });
     }
-    if is_http_url(source) {
-        return stage_http(source, cfg, kind, budget, out).await;
-    }
-    stage_local_copy(local_upload(source, cfg)?, cfg, kind, budget, out).await
+    let path = if let Some(b64) = source.strip_prefix("base64://") {
+        stage_base64(b64, cfg, kind, budget, out)?
+    } else if is_http_url(source) {
+        stage_http(source, cfg, kind, budget, out).await?
+    } else {
+        stage_local_copy(local_upload(source, cfg)?, cfg, kind, budget, out).await?
+    };
+    let name = source_file_name(source);
+    Ok(StagedCopy { path, name })
 }
 
 fn is_http_url(source: &str) -> bool {
@@ -584,6 +608,15 @@ fn local_upload(source: &str, cfg: &MediaConfig) -> Result<LocalUpload, EngineEr
     let path = local_source_path(source);
     let ext = staged_extension(&path).to_owned();
     Ok(LocalUpload { path, root, ext })
+}
+
+/// Cached media has no type in its own name, so the copy takes it from the original one.
+fn stored_upload(media: &MediaView, cfg: &MediaConfig) -> Result<LocalUpload, EngineError> {
+    Ok(LocalUpload {
+        path: PathBuf::from(&media.local_path),
+        root: ensure_cache_root(cfg)?,
+        ext: staged_extension(Path::new(&media.file_name)).to_owned(),
+    })
 }
 
 fn streamed_upload(handle: &str, cfg: &MediaConfig) -> Result<LocalUpload, EngineError> {
@@ -1519,6 +1552,27 @@ pub(crate) mod tests {
         (base, cfg)
     }
 
+    /// An empty store and a host nobody answers for, enough to stage paths, URLs and inline data.
+    pub(crate) struct IdleHost {
+        store: EngineStore,
+        bridge: BridgeHandle,
+    }
+
+    impl IdleHost {
+        pub(crate) fn new() -> Self {
+            let (db, sock) = (temp_path("idle", "redb"), temp_path("idle", "sock"));
+            let store = EngineStore::open(&db).expect("open store");
+            let (_server, bridge, _events) = BridgeServer::bind(&sock).expect("bind");
+            let _ = fs::remove_file(&db);
+            let _ = fs::remove_file(&sock);
+            Self { store, bridge }
+        }
+
+        pub(crate) fn ctx<'a>(&'a self, cfg: &'a MediaConfig) -> MediaCtx<'a> {
+            MediaCtx::new(&self.store, &self.bridge, cfg)
+        }
+    }
+
     fn file_message(path: Option<String>, size: u64) -> MessageView {
         MessageView {
             onebot_id: 1,
@@ -1557,7 +1611,8 @@ pub(crate) mod tests {
             path: "/etc/hosts".into(),
             name: None,
         }];
-        let refused = prepare_outbound_segments(&outside, &cfg).await;
+        let ctx = MediaCtx::new(&store, &handle, &cfg);
+        let refused = prepare_outbound_segments(&outside, ctx).await;
         assert!(matches!(refused, Err(EngineError::NotFound(_))));
 
         let err = fetch_media(&store, &handle, &cfg, &file_message(None, 2048), "e1")
@@ -1579,6 +1634,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn stages_private_copy_of_uploads_and_rejects_aliases() {
         let (base, cfg) = split_dirs("alias");
+        let host = IdleHost::new();
         let upload = base.join("upload");
         let original = upload.join("report.txt");
         fs::write(&original, b"hello").expect("write");
@@ -1587,7 +1643,7 @@ pub(crate) mod tests {
                 path: original.to_string_lossy().into_owned(),
                 name: None,
             }],
-            &cfg,
+            host.ctx(&cfg),
         )
         .await
         .expect("prepare");
@@ -1610,7 +1666,7 @@ pub(crate) mod tests {
                 path: upload.join(name).to_string_lossy().into_owned(),
                 name: None,
             };
-            let res = prepare_outbound_segments(&[seg], &cfg).await;
+            let res = prepare_outbound_segments(&[seg], host.ctx(&cfg)).await;
             assert!(matches!(res, Err(EngineError::NotFound(_))), "{name}");
         }
         prepared.cleanup();
@@ -1690,21 +1746,22 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn one_request_shares_a_size_and_count_budget() {
         let (base, cfg) = split_dirs("budget");
+        let host = IdleHost::new();
         let source = base.join("upload").join("part.bin");
         fs::write(&source, [7u8; 1000]).expect("write");
         let source = source.to_string_lossy().into_owned();
         let ten = vec![file_segment(source.as_str()); 10];
 
         let mut budget = StageBudget::per_request(&cfg);
-        let staged = prepare_within(&ten, &cfg, &mut budget)
+        let staged = prepare_within(&ten, host.ctx(&cfg), &mut budget)
             .await
             .expect("10000 of 10240 bytes");
-        let over = prepare_within(&ten[..1], &cfg, &mut budget).await;
+        let over = prepare_within(&ten[..1], host.ctx(&cfg), &mut budget).await;
         assert!(matches!(over, Err(EngineError::MediaTooLarge(1000))));
         drop(staged);
 
         let crowd = vec![file_segment(source); 1001];
-        let refused = prepare_outbound_segments(&crowd, &cfg).await;
+        let refused = prepare_outbound_segments(&crowd, host.ctx(&cfg)).await;
         assert!(matches!(refused, Err(EngineError::TooManyFiles(1000))));
         let cached = fs::read_dir(base.join("cache")).expect("cache").count();
         assert_eq!(cached, 0);
@@ -1714,12 +1771,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn paths_outside_the_root_answer_like_missing_ones() {
         let (base, cfg) = split_dirs("probe");
+        let host = IdleHost::new();
         let hidden = base.join("hidden.bin");
         fs::write(&hidden, [0u8; 2000]).expect("write");
         let mut answers = Vec::new();
         for path in [hidden.clone(), base.clone(), base.join("absent.bin")] {
             let seg = file_segment(path.to_string_lossy());
-            let refused = prepare_outbound_segments(&[seg], &cfg).await;
+            let refused = prepare_outbound_segments(&[seg], host.ctx(&cfg)).await;
             answers.push(refused.err().map(|e| e.to_string()));
         }
         assert!(answers[0].is_some());
@@ -1738,7 +1796,8 @@ pub(crate) mod tests {
             file_segment(format!("file://{}/a%20b.txt", upload.display())),
             file_segment(format!("{}/a%20b.txt", upload.display())),
         ];
-        let prepared = prepare_outbound_segments(&segments, &cfg)
+        let host = IdleHost::new();
+        let prepared = prepare_outbound_segments(&segments, host.ctx(&cfg))
             .await
             .expect("prepare");
         let staged: Vec<_> = prepared
@@ -1837,7 +1896,8 @@ pub(crate) mod tests {
                 sub_type: None,
             },
         ];
-        let prepared = prepare_outbound_segments(&segs, &cfg)
+        let host = IdleHost::new();
+        let prepared = prepare_outbound_segments(&segs, host.ctx(&cfg))
             .await
             .expect("prepare");
         let OutSegment::Image {
@@ -1880,7 +1940,7 @@ pub(crate) mod tests {
                 summary: None,
                 sub_type: None,
             }],
-            &cfg,
+            IdleHost::new().ctx(&cfg),
         )
         .await;
         assert!(matches!(err, Err(EngineError::MediaTooLarge(_))));
@@ -1936,12 +1996,13 @@ pub(crate) mod tests {
             cache_dir: Some(stage.clone()),
             upload_dir: None,
         };
+        let host = IdleHost::new();
         let local = prepare_outbound_segments(
             &[OutSegment::File {
                 path: cached.to_string_lossy().into_owned(),
                 name: None,
             }],
-            &cfg,
+            host.ctx(&cfg),
         )
         .await;
         assert!(matches!(local, Err(EngineError::NotFound(_))));
@@ -1957,7 +2018,7 @@ pub(crate) mod tests {
                     summary: None,
                     sub_type: None,
                 }],
-                &cfg,
+                host.ctx(&cfg),
             )
             .await;
             assert!(matches!(res, Err(EngineError::NotFound(_))));

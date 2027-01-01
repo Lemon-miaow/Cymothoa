@@ -13,7 +13,7 @@ use crate::ext_commands::{
     value_u64,
 };
 use crate::identity::resolve_uid_to_uin;
-use crate::media::{relay_staged_file, source_file_name, stage_single_file};
+use crate::media::{relay_staged_file, stage_single_file};
 use crate::peer::{message_peer, peer_json};
 
 const EMOJI_LIKE_PAGE: u32 = 15;
@@ -82,12 +82,11 @@ async fn execute_custom_face(ctx: &ExtCtx<'_>, action: ChatToolAction) -> Contro
             is_origin,
         } => {
             let given_name = file_name.filter(|name| !name.is_empty());
-            let file_name = given_name.or_else(|| source_file_name(&path_or_url));
             let req = json!({
-                "emojiId": emoji_id, "packageId": package_id, "fileName": file_name.unwrap_or_default(),
+                "emojiId": emoji_id, "packageId": package_id,
                 "isMarkFace": is_mark_face, "isOrigin": is_origin,
             });
-            add_custom_face(ctx, &path_or_url, req).await
+            add_custom_face(ctx, &path_or_url, given_name, req).await
         }
         ChatToolAction::DeleteCustomFaces { ids } => {
             svc_call(ctx.bridge, "msg", "deleteFavEmoji", vec![json!(ids)]).await
@@ -275,8 +274,13 @@ fn recent_contact(item: &Value, latest: Option<MessageView>) -> RecentContactVie
     }
 }
 
-async fn add_custom_face(ctx: &ExtCtx<'_>, source: &str, mut req: Value) -> ControlReply {
-    let staged = match stage_single_file(source, ctx.media_cfg).await {
+async fn add_custom_face(
+    ctx: &ExtCtx<'_>,
+    source: &str,
+    given_name: Option<String>,
+    mut req: Value,
+) -> ControlReply {
+    let staged = match stage_single_file(source, ctx.media()).await {
         Ok(staged) => staged,
         Err(e) => return err(ErrorCode::InvalidArgument, e.to_string()),
     };
@@ -284,9 +288,9 @@ async fn add_custom_face(ctx: &ExtCtx<'_>, source: &str, mut req: Value) -> Cont
         Ok(path) => path,
         Err(e) => return err(ErrorCode::BridgeFailed, e.to_string()),
     };
-    if let Some(obj) = req.as_object_mut() {
-        obj.insert("emojiPath".into(), json!(path));
-    }
+    let file_name = given_name.or_else(|| staged.name.clone());
+    req["fileName"] = json!(file_name.unwrap_or_default());
+    req["emojiPath"] = json!(path);
     svc_call(ctx.bridge, "helper", "addFavEmoji", vec![req]).await
 }
 

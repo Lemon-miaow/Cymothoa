@@ -396,7 +396,7 @@ async fn kick_members(
 }
 
 async fn set_portrait(ctx: &ExtCtx<'_>, group_id: u64, source: &str) -> ControlReply {
-    let staged = match stage_single_file(source, ctx.media_cfg).await {
+    let staged = match stage_single_file(source, ctx.media()).await {
         Ok(staged) => staged,
         Err(e) => return err(ErrorCode::InvalidArgument, e.to_string()),
     };
