@@ -29,6 +29,7 @@ use crate::forward::{
 };
 use crate::host_result::{bridge_error_code, host_rejection};
 use crate::identity::{resolve_group_member_uin, resolve_uid_to_uin, resolve_uin_to_uid};
+use crate::live_window::LiveWindow;
 use crate::media::{
     BRIDGE_REPLY_MARGIN, PreparedOutbound, duration_ms, prepare_outbound_segments,
     relay_outbound_files, sweep_stale_stage_dirs,
@@ -53,7 +54,6 @@ const OUTBOX_TICK: Duration = Duration::from_millis(100);
 const MAX_CONCURRENT_ASYNC_COMMANDS: usize = 32;
 const MAX_CONCURRENT_INBOUND_EXPANSIONS: usize = 2;
 const MAX_CONCURRENT_STAGINGS: usize = 4;
-const LIVE_UPDATE_WINDOW_MS: i64 = 10 * 60 * 1000;
 const FORCED_MEMBER_PULL_COOLDOWN: Duration = Duration::from_secs(60);
 const LOGOUT_WITHOUT_TIPS: &str = "账号已退出登录，宿主没有给出原因";
 const AUTO_LOGIN_ALERT_KEY: &str = "auto_login_failed";
@@ -102,6 +102,7 @@ struct EngineRuntime {
     media_config: MediaConfig,
     login: LoginStateView,
     presence: Presence,
+    live_window: LiveWindow,
     auto_login: AutoLoginRun,
     dropped_unresolved: Arc<AtomicU64>,
     restart_requested: bool,
@@ -202,6 +203,7 @@ impl EngineRuntime {
             media_config: opts.media_config,
             login: LoginStateView::default(),
             presence: Presence::default(),
+            live_window: LiveWindow::default(),
             auto_login: AutoLoginRun::new(opts.auto_login),
             dropped_unresolved: Arc::new(AtomicU64::new(0)),
             restart_requested: false,
@@ -236,6 +238,7 @@ fn drain_waiters(rt: &mut EngineRuntime) {
 
 fn handle_bridge_event(rt: &mut EngineRuntime, event: BridgeEvent) {
     rt.presence.observe(&event);
+    track_live_window(rt);
     rt.auto_login.observe(&event, Instant::now());
     match event {
         BridgeEvent::Hello { .. } => {
@@ -287,6 +290,9 @@ fn handle_bridge_event(rt: &mut EngineRuntime, event: BridgeEvent) {
 
 fn handle_bridge_message_or_notice(rt: &mut EngineRuntime, event: BridgeEvent) {
     match event {
+        BridgeEvent::RecvMsg { raw } if !rt.live_window.contains(&raw, now_ms()) => {
+            spawn_missed_message(rt, raw);
+        }
         BridgeEvent::RecvMsg { raw } => {
             spawn_message_notices(
                 &rt.store,
@@ -310,7 +316,8 @@ fn handle_bridge_message_or_notice(rt: &mut EngineRuntime, event: BridgeEvent) {
                 rt.login.uin,
                 raw.clone(),
             );
-            if is_live_update(&raw, now_ms()) {
+            // Hosts also push updates for old records, such as a late reaction.
+            if is_delivered(&raw) && rt.live_window.contains(&raw, now_ms()) {
                 spawn_inbound_message(rt, raw);
             }
         }
@@ -333,14 +340,13 @@ fn handle_bridge_message_or_notice(rt: &mut EngineRuntime, event: BridgeEvent) {
     }
 }
 
-/// Hosts also push updates for old records, such as a late reaction; those are not new messages.
-fn is_live_update(raw: &Value, now_ms: i64) -> bool {
-    let delivered = raw.get("sendStatus").and_then(Value::as_i64) == Some(2);
-    let sent_secs = raw.get("msgTime").and_then(parse_json_u64);
-    delivered
-        && sent_secs
-            .and_then(|secs| i64::try_from(secs).ok())
-            .is_some_and(|secs| now_ms - secs.saturating_mul(1000) <= LIVE_UPDATE_WINDOW_MS)
+fn is_delivered(raw: &Value) -> bool {
+    raw.get("sendStatus").and_then(Value::as_i64) == Some(2)
+}
+
+fn track_live_window(rt: &mut EngineRuntime) {
+    let online = rt.presence.is_up(&rt.login);
+    rt.live_window.track(online, now_ms());
 }
 
 fn spawn_fetch_self_nick(rt: &EngineRuntime) {
@@ -404,6 +410,7 @@ fn handle_kicked_offline(rt: &mut EngineRuntime, tips: String) {
 
 fn handle_tick(rt: &mut EngineRuntime, now: Instant) {
     review_presence(rt, now);
+    track_live_window(rt);
     run_auto_login(rt, now);
     pump_outbox(rt);
 }
@@ -474,6 +481,40 @@ fn spawn_inbound_message(rt: &EngineRuntime, raw: Value) {
     });
 }
 
+/// Keeps a message sent while the account was offline for later lookups, without announcing it.
+fn spawn_missed_message(rt: &mut EngineRuntime, raw: Value) {
+    if rt.live_window.note_backlog() {
+        eprintln!(
+            "messages sent before the account came online or over 10 minutes ago are stored but not reported; if live messages go missing too, check the system clock"
+        );
+    }
+    let store = Arc::clone(&rt.store);
+    let bridge = rt.bridge.clone();
+    let sem = Arc::clone(&rt.inbound_sem);
+    tokio::spawn(async move {
+        let Ok(_permit) = sem.acquire_owned().await else {
+            return;
+        };
+        store_missed_message(&store, &bridge, &raw).await;
+    });
+}
+
+async fn store_missed_message(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    raw: &Value,
+) -> Option<MessageView> {
+    let (conversation, decoded) = decode_chat_record(store, bridge, raw, None).await?;
+    let view = store
+        .messages()
+        .save(&decoded.into_new_message(conversation))
+        .ok()?;
+    if store.take_early_recall(view.native_msg_id).is_some() {
+        let _ = store.messages().mark_recalled(view.native_msg_id);
+    }
+    Some(view)
+}
+
 // Counts stored messages whose sender uin stays unresolved, since OneBot never reports them.
 async fn persist_inbound(
     store: &Arc<EngineStore>,
@@ -498,6 +539,28 @@ async fn persist_raw_message(
     fallback_sender_uin: Option<u64>,
     forward_gate: Option<&Semaphore>,
 ) -> Option<MessageView> {
+    let (conversation, mut decoded) =
+        decode_chat_record(store, bridge, raw, fallback_sender_uin).await?;
+    expand_cards_of_new_message(store, bridge, &mut decoded, forward_gate).await;
+    let new_msg = decoded.into_new_message(conversation);
+    let (view, first_announced) = store.messages().save_live(&new_msg).ok()?;
+    if !first_announced {
+        return Some(view);
+    }
+    let _ = event_tx.send(ControlEvent::Message(view.clone()));
+    if let Some(recall) = store.take_early_recall(view.native_msg_id) {
+        spawn_recall_notice(store, bridge, event_tx, recall);
+    }
+    Some(view)
+}
+
+/// Decodes a chat record and resolves its conversation, sender, mentions and quoted message.
+async fn decode_chat_record(
+    store: &EngineStore,
+    bridge: &BridgeHandle,
+    raw: &Value,
+    fallback_sender_uin: Option<u64>,
+) -> Option<(ConversationId, DecodedMessage)> {
     if !is_chat_record(raw) {
         return None;
     }
@@ -516,17 +579,7 @@ async fn persist_raw_message(
             .or(fallback_sender_uin);
     }
     resolve_segment_refs(store, bridge, conversation, &mut decoded.segments).await;
-    expand_cards_of_new_message(store, bridge, &mut decoded, forward_gate).await;
-    let new_msg = decoded.into_new_message(conversation);
-    let (view, first_announced) = store.messages().save_live(&new_msg).ok()?;
-    if !first_announced {
-        return Some(view);
-    }
-    let _ = event_tx.send(ControlEvent::Message(view.clone()));
-    if let Some(recall) = store.take_early_recall(view.native_msg_id) {
-        spawn_recall_notice(store, bridge, event_tx, recall);
-    }
-    Some(view)
+    Some((conversation, decoded))
 }
 
 async fn expand_cards_of_new_message(
@@ -1951,13 +2004,118 @@ mod tests {
         let _ = std::fs::remove_file(&db);
     }
 
-    #[test]
-    fn only_recent_delivered_updates_count_as_live() {
-        let now = 1_760_000_600_000;
-        let update = |status: i32, secs: &str| json!({ "sendStatus": status, "msgTime": secs });
-        assert!(is_live_update(&update(2, "1760000590"), now));
-        assert!(!is_live_update(&update(2, "1759996000"), now));
-        assert!(!is_live_update(&update(1, "1760000590"), now));
+    /// A delivered group file message, which also yields an upload notice when it is live.
+    fn group_file(msg_id: u64, age_secs: i64) -> Value {
+        json!({ "msgId": msg_id.to_string(), "chatType": 2, "peerUid": "900", "senderUid": "u_a",
+            "senderUin": "1001", "msgTime": (now_ms() / 1000 - age_secs).to_string(),
+            "sendStatus": 2, "elements": [{ "elementType": 3, "elementId": "e1", "fileElement": {
+                "fileName": "a.txt", "fileSize": "1", "fileUuid": format!("/f{msg_id}") } }] })
+    }
+
+    async fn wait_until(reached: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if reached() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("condition never reached");
+    }
+
+    /// The ids of announced messages and the files of announced uploads.
+    fn announced(events: &[ControlEvent]) -> (Vec<u64>, Vec<String>) {
+        let mut messages = Vec::new();
+        let mut uploads = Vec::new();
+        for event in events {
+            match event {
+                ControlEvent::Message(view) => messages.push(view.native_msg_id),
+                ControlEvent::Notice(NoticeEvent::GroupUpload { file_id, .. }) => {
+                    uploads.push(file_id.clone());
+                }
+                _ => {}
+            }
+        }
+        (messages, uploads)
+    }
+
+    /// Delivers `missed`, sent `age_secs` ago, then a live message; only the live one may show up.
+    async fn expect_missed(rt: &mut EngineRuntime, missed: u64, age_secs: i64) {
+        let store = Arc::clone(&rt.store);
+        let is_stored = |id| {
+            let found = store.messages().onebot_id_for_native(id);
+            found.is_ok_and(|id| id.is_some())
+        };
+        let live = missed + 1;
+        let mut events = rt.event_tx.subscribe();
+        for (id, age_secs) in [(missed, age_secs), (live, 0)] {
+            let raw = group_file(id, age_secs);
+            handle_bridge_event(rt, BridgeEvent::RecvMsg { raw });
+            wait_until(|| is_stored(id)).await;
+        }
+        wait_until(|| events.len() >= 2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let seen = announced(&drain_events(&mut events));
+        assert_eq!(seen, (vec![live], vec![format!("/f{live}")]));
+        assert!(!store.announced().contains(missed).expect("ledger"));
+
+        let raw = group_file(missed, age_secs);
+        handle_bridge_event(rt, BridgeEvent::MsgUpdate { raw });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(announced(&drain_events(&mut events)).0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn messages_sent_while_offline_are_stored_but_never_announced() {
+        let (mut rt, _nicks, base, tasks) = scripted_runtime("backlog", member_list_host).await;
+        log_in(&mut rt);
+        expect_missed(&mut rt, 801, 60).await;
+
+        rt.live_window = LiveWindow::default();
+        rt.live_window.track(true, now_ms() - 3_600_000);
+        expect_missed(&mut rt, 803, 20_000).await;
+
+        handle_bridge_event(&mut rt, BridgeEvent::LoginDisconnected);
+        handle_bridge_event(&mut rt, BridgeEvent::LoginConnected { fresh: false });
+        expect_missed(&mut rt, 805, 60).await;
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn a_missed_message_recalled_while_offline_is_stored_as_recalled() {
+        let (mut rt, _nicks, base, tasks) = scripted_runtime("missed", member_list_host).await;
+        log_in(&mut rt);
+        let mut events = rt.event_tx.subscribe();
+        rt.store.park_early_recall(811, json!({ "msgId": "811" }));
+        let raw = group_file(811, 3600);
+        handle_bridge_event(&mut rt, BridgeEvent::RecvMsg { raw });
+        let store = Arc::clone(&rt.store);
+        wait_until(|| {
+            let id = store.messages().onebot_id_for_native(811).expect("read");
+            let view = id.and_then(|id| store.messages().get_by_onebot_id(id).expect("read"));
+            view.is_some_and(|view| view.recalled)
+        })
+        .await;
+        assert_eq!(drain_events(&mut events), []);
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn updates_of_undelivered_messages_are_not_announced() {
+        let (mut rt, _nicks, base, tasks) = scripted_runtime("unsent", member_list_host).await;
+        log_in(&mut rt);
+        let mut events = rt.event_tx.subscribe();
+        let mut sending = group_file(821, 0);
+        sending["sendStatus"] = json!(1);
+        for raw in [sending, group_file(822, 0)] {
+            handle_bridge_event(&mut rt, BridgeEvent::MsgUpdate { raw });
+        }
+        wait_until(|| events.len() >= 3).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(announced(&drain_events(&mut events)).0, [822]);
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

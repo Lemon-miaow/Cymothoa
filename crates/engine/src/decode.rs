@@ -95,7 +95,7 @@ pub fn decode_raw_message(raw: &Value) -> Result<DecodedMessage, EngineError> {
         .then(|| parse_u64_field(raw, "guildId").or_else(|| parse_u64_field(raw, "tempGroupCode")))
         .flatten()
         .filter(|&g| g > 0);
-    let msg_time_ms = parse_time_ms(raw);
+    let msg_time_ms = message_time_ms(raw).unwrap_or(0);
 
     let elements = raw
         .get("elements")
@@ -137,7 +137,7 @@ pub fn decode_forward_record(raw: &Value) -> Option<(ForwardNodeView, String)> {
         native_msg_id,
         sender_uin: parse_u64_field(raw, "senderUin").filter(|&u| u > 0),
         sender_name: first_non_empty(raw, &["sendMemberName", "sendNickName", "sendRemarkName"]),
-        msg_time_ms: parse_time_ms(raw),
+        msg_time_ms: message_time_ms(raw).unwrap_or(0),
         segments: elements
             .iter()
             .filter_map(|el| decode_element(el, native_msg_id))
@@ -563,12 +563,13 @@ fn decode_forward(fwd: &Value, root_msg_id: u64) -> Option<MessageSegment> {
     })
 }
 
-fn parse_time_ms(raw: &Value) -> i64 {
-    let sec_or_ms = parse_u64_field(raw, "msgTime").unwrap_or(0) as i64;
-    if sec_or_ms > 0 && sec_or_ms < 10_000_000_000 {
-        sec_or_ms * 1000
-    } else {
-        sec_or_ms
+/// Hosts stamp seconds or milliseconds, and zero when the time is unknown.
+pub(crate) fn message_time_ms(raw: &Value) -> Option<i64> {
+    let sec_or_ms = i64::try_from(parse_u64_field(raw, "msgTime")?).ok()?;
+    match sec_or_ms {
+        0 => None,
+        secs @ 1..10_000_000_000 => Some(secs * 1000),
+        ms => Some(ms),
     }
 }
 

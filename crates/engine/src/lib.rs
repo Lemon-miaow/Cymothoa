@@ -15,6 +15,7 @@ mod ext_transfer;
 pub mod forward;
 pub mod host_result;
 pub mod identity;
+mod live_window;
 pub mod media;
 mod media_folder;
 pub mod notice;

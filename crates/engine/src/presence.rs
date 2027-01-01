@@ -110,6 +110,11 @@ impl Presence {
         Some(PresenceChange::WentOffline(cause))
     }
 
+    /// Unlike [`Self::review`], this answers at once, without the grace period.
+    pub(crate) fn is_up(&self, login: &LoginStateView) -> bool {
+        self.cause(login).is_none()
+    }
+
     /// While offline, one send per interval still goes out, so a wrong verdict corrects itself.
     pub(crate) fn admits_send(&mut self, now: Instant) -> bool {
         if !self.offline {
