@@ -78,8 +78,16 @@ pub enum BridgeEvent {
     SessionReady,
     /// The host dropped its kernel session while the account stays logged in.
     SessionLost,
+    /// `tips` is empty when the host gives no reason.
     KickedOffline {
         tips: String,
+    },
+    LoginDisconnected,
+    OnlineStatus {
+        online: bool,
+    },
+    SelfStatus {
+        status: i64,
     },
     RecvMsg {
         raw: Value,
@@ -259,6 +267,23 @@ mod tests {
             raw: serde_json::json!({ "fromUin": "u_a" }),
         });
         assert_eq!(frame, expected);
+    }
+
+    #[test]
+    fn presence_events_parse_from_host_lines() {
+        let parse = |line: &str| serde_json::from_str::<BridgeFrame>(line).expect("frame");
+        assert_eq!(
+            parse(r#"{"kind":"event","event":"login_disconnected"}"#),
+            BridgeFrame::Event(BridgeEvent::LoginDisconnected)
+        );
+        assert_eq!(
+            parse(r#"{"kind":"event","event":"online_status","online":false}"#),
+            BridgeFrame::Event(BridgeEvent::OnlineStatus { online: false })
+        );
+        assert_eq!(
+            parse(r#"{"kind":"event","event":"self_status","status":20}"#),
+            BridgeFrame::Event(BridgeEvent::SelfStatus { status: 20 })
+        );
     }
 
     #[test]

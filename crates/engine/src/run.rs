@@ -11,7 +11,7 @@ use control::{
     AccountAction, AlertSeverity, ControlCommand, ControlData, ControlEvent, ControlReply,
     ConversationId, EngineStatusView, ErrorCode, ForwardNode, FriendInfo, GroupAdminAction,
     GroupInfo, LoginAccount, LoginStateView, MediaConfig, MediaView, MessageOrder, MessageSegment,
-    MessageView, OutSegment, OutboxConfig,
+    MessageView, NoticeEvent, OutSegment, OutboxConfig,
 };
 use serde_json::Value;
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
@@ -40,6 +40,7 @@ use crate::notice::{
 };
 use crate::outbox::{OutboxScheduler, QueuedSend, UnstartedJob};
 use crate::peer::{message_peer, open_send_peer, record_peer};
+use crate::presence::{Presence, PresenceChange};
 use crate::refs::resolve_segment_refs;
 use crate::retention::{RetentionTask, spawn_retention};
 use crate::store::{AlertFilter, EngineStore};
@@ -52,6 +53,7 @@ const MAX_CONCURRENT_INBOUND_EXPANSIONS: usize = 2;
 const MAX_CONCURRENT_STAGINGS: usize = 4;
 const LIVE_UPDATE_WINDOW_MS: i64 = 10 * 60 * 1000;
 const FORCED_MEMBER_PULL_COOLDOWN: Duration = Duration::from_secs(60);
+const LOGOUT_WITHOUT_TIPS: &str = "账号已退出登录，宿主没有给出原因";
 const MAX_QR_PNG_BYTES: usize = 64 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -93,6 +95,7 @@ struct EngineRuntime {
     outbox: OutboxScheduler,
     media_config: MediaConfig,
     login: LoginStateView,
+    presence: Presence,
     dropped_unresolved: Arc<AtomicU64>,
     restart_requested: bool,
 }
@@ -147,7 +150,7 @@ pub async fn run_engine(
             }
             Some(done) = send_done_rx.recv() => finish_outbox_send(&mut rt, done),
             Some(nick) = nick_rx.recv() => update_login_state(&mut rt, |l| l.nickname = nick),
-            _ = outbox_tick.tick() => pump_outbox(&mut rt),
+            _ = outbox_tick.tick() => handle_tick(&mut rt),
         }
     }
 
@@ -201,6 +204,7 @@ impl EngineRuntime {
             outbox,
             media_config,
             login: LoginStateView::default(),
+            presence: Presence::default(),
             dropped_unresolved: Arc::new(AtomicU64::new(0)),
             restart_requested: false,
         }
@@ -233,6 +237,7 @@ fn drain_waiters(rt: &mut EngineRuntime) {
 }
 
 fn handle_bridge_event(rt: &mut EngineRuntime, event: BridgeEvent) {
+    rt.presence.observe(&event);
     match event {
         BridgeEvent::Hello { .. } => {
             rt.login.connected = true;
@@ -373,7 +378,7 @@ fn update_login_state(rt: &mut EngineRuntime, f: impl FnOnce(&mut LoginStateView
 fn handle_login_ready(rt: &mut EngineRuntime, uin: &str, uid: String) {
     rt.login.uin = uin.parse::<u64>().ok();
     rt.login.uid = Some(uid.clone());
-    rt.login.kicked_tips = None;
+    rt.login.offline_tips = None;
     rt.login.qr_url = None;
     rt.login.qr_png = None;
     rt.login.scanned = false;
@@ -390,17 +395,45 @@ fn handle_login_ready(rt: &mut EngineRuntime, uin: &str, uid: String) {
 
 fn handle_kicked_offline(rt: &mut EngineRuntime, tips: String) {
     rt.login.session_ready = false;
-    rt.login.kicked_tips = Some(tips.clone());
-    if let Ok(alert) =
-        rt.store
-            .alerts()
-            .raise("kicked_offline", AlertSeverity::Error, &tips, now_ms())
+    rt.presence.logged_out();
+    let tips = Some(tips)
+        .filter(|tips| !tips.is_empty())
+        .unwrap_or_else(|| LOGOUT_WITHOUT_TIPS.to_string());
+    announce_offline(rt, "kicked_offline", "kicked", tips);
+}
+
+fn handle_tick(rt: &mut EngineRuntime) {
+    review_presence(rt, Instant::now());
+    pump_outbox(rt);
+}
+
+fn review_presence(rt: &mut EngineRuntime, now: Instant) {
+    match rt.presence.review(&rt.login, now) {
+        Some(PresenceChange::WentOffline(cause)) => {
+            announce_offline(rt, "account_offline", cause.tag(), cause.message().into());
+        }
+        Some(PresenceChange::CameBack) => update_login_state(rt, |l| l.offline_tips = None),
+        None => {}
+    }
+}
+
+fn announce_offline(rt: &mut EngineRuntime, alert_key: &str, tag: &str, tips: String) {
+    if let Ok(alert) = rt
+        .store
+        .alerts()
+        .raise(alert_key, AlertSeverity::Error, &tips, now_ms())
     {
         let _ = rt.event_tx.send(ControlEvent::Alert(alert));
     }
-    let _ = rt
-        .event_tx
-        .send(ControlEvent::LoginChanged(rt.login.clone()));
+    update_login_state(rt, |l| l.offline_tips = Some(tips.clone()));
+    if let Some(user_id) = rt.login.uin {
+        let notice = NoticeEvent::BotOffline {
+            user_id,
+            tag: tag.into(),
+            message: tips,
+        };
+        let _ = rt.event_tx.send(ControlEvent::Notice(notice));
+    }
 }
 
 fn spawn_inbound_message(rt: &EngineRuntime, raw: Value) {
@@ -819,6 +852,13 @@ fn enqueue_send_and_wait(
         send_reply(
             reply_tx,
             err_reply(ErrorCode::NotReady, "host session is not ready"),
+        );
+        return;
+    }
+    if !rt.presence.admits_send(Instant::now()) {
+        send_reply(
+            reply_tx,
+            err_reply(ErrorCode::NotReady, "account is offline"),
         );
         return;
     }
@@ -1642,6 +1682,7 @@ fn finish_outbox_send(rt: &mut EngineRuntime, outcome: SendOutcome) {
     let ts = now_ms();
     let reply = match outcome.result {
         Ok((native_id, onebot_id)) => {
+            rt.presence.clear_signals();
             let _ = rt.outbox.mark_sent(
                 &rt.store,
                 outcome.conversation,
@@ -1713,6 +1754,7 @@ fn build_status(rt: &EngineRuntime) -> EngineStatusView {
     EngineStatusView {
         bridge_connected: rt.login.connected,
         session_ready: rt.login.session_ready,
+        online: rt.login.online(),
         self_uin: rt.login.uin,
         self_uid: rt.login.uid.clone(),
         message_count: rt.store.messages().count().unwrap_or(0),
@@ -2410,6 +2452,141 @@ mod tests {
 
         let _ = stop_tx.send(true);
         let _ = eng.await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn drain_events(rx: &mut broadcast::Receiver<ControlEvent>) -> Vec<ControlEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn offline_notices(events: &[ControlEvent]) -> Vec<(u64, &str, &str)> {
+        events
+            .iter()
+            .filter_map(|ev| match ev {
+                ControlEvent::Notice(NoticeEvent::BotOffline {
+                    user_id,
+                    tag,
+                    message,
+                }) => Some((*user_id, tag.as_str(), message.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn log_in(rt: &mut EngineRuntime) {
+        for event in [
+            BridgeEvent::Hello { protocol: 1 },
+            BridgeEvent::LoginReady {
+                uin: "10001".into(),
+                uid: "u_self".into(),
+            },
+            BridgeEvent::SessionReady,
+        ] {
+            handle_bridge_event(rt, event);
+        }
+        review_presence(rt, Instant::now());
+    }
+
+    #[tokio::test]
+    async fn a_lasting_drop_is_announced_once_and_a_message_brings_the_account_back() {
+        let signals = [
+            (BridgeEvent::LoginDisconnected, "link_lost"),
+            (
+                BridgeEvent::OnlineStatus { online: false },
+                "status_offline",
+            ),
+            (BridgeEvent::SelfStatus { status: 20 }, "status_offline"),
+        ];
+        let (mut rt, _nicks, base, tasks) = scripted_runtime("drop", member_list_host).await;
+        log_in(&mut rt);
+        for (signal, tag) in signals {
+            let mut events = rt.event_tx.subscribe();
+            let start = Instant::now();
+            handle_bridge_event(&mut rt, signal);
+            review_presence(&mut rt, start);
+            assert!(build_status(&rt).online, "{tag} reported without delay");
+            review_presence(&mut rt, start + Duration::from_secs(60));
+            review_presence(&mut rt, start + Duration::from_secs(61));
+            assert!(!build_status(&rt).online);
+
+            let seen = drain_events(&mut events);
+            let notices = offline_notices(&seen);
+            assert_eq!(notices.len(), 1);
+            assert_eq!((notices[0].0, notices[0].1), (10001, tag));
+            let alerts = rt.store.alerts().list(AlertFilter::ActiveOnly);
+            let alerts = alerts.expect("alerts");
+            assert_eq!(alerts.len(), 1);
+            assert_eq!(alerts[0].message, notices[0].2);
+
+            handle_bridge_event(&mut rt, BridgeEvent::RecvMsg { raw: json!({}) });
+            handle_tick(&mut rt);
+            assert!(build_status(&rt).online, "{tag} did not clear");
+        }
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn a_logout_is_announced_at_once_with_the_host_reason() {
+        let (mut rt, _nicks, base, tasks) = scripted_runtime("logout", member_list_host).await;
+        for (tips, shown) in [("已在别处登录", "已在别处登录"), ("", LOGOUT_WITHOUT_TIPS)]
+        {
+            log_in(&mut rt);
+            assert!(build_status(&rt).online);
+            let mut events = rt.event_tx.subscribe();
+            handle_bridge_event(&mut rt, BridgeEvent::KickedOffline { tips: tips.into() });
+            handle_bridge_event(&mut rt, BridgeEvent::Disconnected);
+            let later = Instant::now();
+            review_presence(&mut rt, later);
+            review_presence(&mut rt, later + Duration::from_secs(120));
+            let seen = drain_events(&mut events);
+            assert_eq!(offline_notices(&seen), [(10001, "kicked", shown)]);
+            assert_eq!(rt.login.offline_tips.as_deref(), Some(shown));
+            assert!(!build_status(&rt).online);
+        }
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn offline_account_refuses_sends_after_one_trial() {
+        let (mut rt, _nicks, base, tasks) = scripted_runtime("trial", member_list_host).await;
+        log_in(&mut rt);
+        let start = Instant::now();
+        handle_bridge_event(&mut rt, BridgeEvent::LoginDisconnected);
+        review_presence(&mut rt, start);
+        review_presence(&mut rt, start + Duration::from_secs(60));
+
+        let mut send = || {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let conversation = ConversationId::Group { group_id: 900 };
+            let segments = vec![OutSegment::Text { text: "hi".into() }];
+            enqueue_send_and_wait(&mut rt, conversation, segments, None, reply_tx);
+            reply_rx
+        };
+        let mut trial = send();
+        let mut refused = send();
+        assert!(
+            trial.try_recv().is_err(),
+            "the trial send answered too early"
+        );
+        assert!(matches!(
+            refused.try_recv(),
+            Ok(ControlReply::Err {
+                code: ErrorCode::NotReady,
+                ..
+            })
+        ));
+
+        let delivered = SendOutcome {
+            conversation: ConversationId::Group { group_id: 900 },
+            job_id: 1,
+            result: Ok((Some(1), Some(1))),
+        };
+        finish_outbox_send(&mut rt, delivered);
+        review_presence(&mut rt, start + Duration::from_secs(61));
+        assert!(build_status(&rt).online);
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
         let _ = std::fs::remove_dir_all(&base);
     }
 

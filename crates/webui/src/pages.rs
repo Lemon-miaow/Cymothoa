@@ -57,7 +57,7 @@ pub fn render_overview(
 }
 
 fn render_overview_hero(status: &EngineStatusView, login: &LoginStateView) -> Markup {
-    let state_badge = session_badge(session_phase(status.bridge_connected, status.session_ready));
+    let state_badge = session_badge(session_phase(login));
     let account = format_account(status.self_uin.or(login.uin), &login.nickname);
     let initial = account_initial(&login.nickname, status.self_uin.or(login.uin));
     html! {
@@ -189,14 +189,14 @@ pub fn render_login(
 }
 
 fn render_qr_card(login: &LoginStateView, host: HostKind) -> Markup {
-    let status = session_badge(session_phase(login.connected, login.session_ready));
+    let status = session_badge(session_phase(login));
     let qr_svg = login.qr_url.as_deref().and_then(render_qr_svg);
     let has_qr = qr_svg.is_some() || login.qr_png.is_some();
     card_with_action(
         "扫码登录",
         badge(&status),
         html! {
-            @if let Some(tips) = &login.kicked_tips {
+            @if let Some(tips) = &login.offline_tips {
                 p class="alert-error" { "离线提示：" (tips) }
             }
             div class="qr-stage" {
@@ -523,12 +523,13 @@ fn render_alerts_table(alerts: &[AlertView]) -> Markup {
             div class="table-wrap" {
                 table {
                     thead {
-                        tr { th { "ID" } th { "级别" } th { "键" } th { "说明" } th { "操作" } }
+                        tr { th { "ID" } th { "时间" } th { "级别" } th { "键" } th { "说明" } th { "操作" } }
                     }
                     tbody {
                         @for a in alerts {
                             tr {
                                 td class="mono muted" { "#" (a.alert_id) }
+                                td { time data-ms=(a.created_ms) { "—" } }
                                 td { (badge(&alert_badge(a.severity))) }
                                 td { code { (a.key) } }
                                 td { (a.message) }

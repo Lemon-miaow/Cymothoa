@@ -270,6 +270,14 @@
     });
   }
 
+  function showLocalTimes() {
+    document.querySelectorAll('time[data-ms]').forEach((el) => {
+      el.textContent = new Date(Number(el.dataset.ms)).toLocaleString();
+    });
+  }
+  window.addEventListener('cym:partial-swapped', showLocalTimes);
+  showLocalTimes();
+
   const logFilter = document.getElementById('log-filter-input');
   function applyLogFilter() {
     const logPre = document.getElementById('runtime-logs-pre');

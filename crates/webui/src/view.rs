@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 
-use control::{AlertSeverity, ConversationId, MessageSegment, MessageView, OutboxStatus};
+use control::{
+    AlertSeverity, ConversationId, LoginStateView, MessageSegment, MessageView, OutboxStatus,
+};
 use serde::Deserialize;
 
 /// Engine data for one page section, or the reason the engine did not deliver it.
@@ -51,12 +53,14 @@ pub enum NavSection {
 pub enum SessionPhase {
     Disconnected,
     AwaitingLogin,
+    Offline,
     Ready,
 }
 
-pub fn session_phase(connected: bool, session_ready: bool) -> SessionPhase {
-    match (connected, session_ready) {
-        (true, true) => SessionPhase::Ready,
+pub fn session_phase(login: &LoginStateView) -> SessionPhase {
+    match (login.connected, login.session_ready) {
+        (true, true) if login.online() => SessionPhase::Ready,
+        (true, true) => SessionPhase::Offline,
         (true, false) => SessionPhase::AwaitingLogin,
         (false, _) => SessionPhase::Disconnected,
     }
@@ -71,6 +75,10 @@ pub fn session_badge(phase: SessionPhase) -> StatusBadge {
         SessionPhase::AwaitingLogin => StatusBadge {
             label: "待登录",
             css_class: "badge-warn",
+        },
+        SessionPhase::Offline => StatusBadge {
+            label: "已掉线",
+            css_class: "badge-err",
         },
         SessionPhase::Disconnected => StatusBadge {
             label: "未连接",

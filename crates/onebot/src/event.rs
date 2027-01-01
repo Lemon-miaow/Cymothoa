@@ -231,6 +231,13 @@ fn encode_notice_body_misc(notice: &NoticeEvent) -> Value {
             "notice_type": "notify", "sub_type": "input_status", "user_id": user_id,
             "group_id": group_id.unwrap_or(0), "status_text": status_text, "event_type": event_type,
         }),
+        NoticeEvent::BotOffline {
+            user_id,
+            tag,
+            message,
+        } => json!({
+            "notice_type": "bot_offline", "user_id": user_id, "tag": tag, "message": message,
+        }),
         _ => json!({}),
     }
 }
@@ -470,5 +477,21 @@ mod tests {
             10,
         );
         assert_eq!((&ban["user_id"], &ban["duration"]), (&json!(0), &json!(-1)));
+    }
+
+    #[test]
+    fn encodes_bot_offline_notice() {
+        let notice = NoticeEvent::BotOffline {
+            user_id: 100,
+            tag: "link_lost".into(),
+            message: "断开".into(),
+        };
+        assert_eq!(
+            encode_notice_event(&notice, 100, 10),
+            json!({
+                "time": 10, "self_id": 100, "post_type": "notice", "notice_type": "bot_offline",
+                "user_id": 100, "tag": "link_lost", "message": "断开",
+            })
+        );
     }
 }

@@ -1,6 +1,7 @@
 package ipc.wire;
 
 import ipc.wire.core.HostException;
+import ipc.wire.core.ProxyHandler;
 import ipc.wire.core.Reflect;
 
 import java.io.File;
@@ -16,6 +17,9 @@ final class Host {
     private static final String AUTO_LOGIN = "mqq.app.AutoLoginUtil";
     private static final String WRAPPER_UTIL = "com.tencent.qqnt.kernel.nativeinterface.QQNTWrapperUtil$CppProxy";
     private static final String TICKET_SERVICE = "com.tencent.qqnt.account.login.api.ITicketRuntimeService";
+    private static final String ROUTE = "com.tencent.mobileqq.qroute.QRoute";
+    private static final String LINK_HELPER = "com.tencent.qqnt.watch.mainframe.api.IMsfConnHelper";
+    private static final String LINK_LISTENER = "com.tencent.qqnt.watch.mainframe.api.IMsfConnPushListener";
     static final String TICKET_PROMISE = "oicq.wlogin_sdk.request.WtTicketPromise";
 
     private final ClassLoader loader;
@@ -51,6 +55,14 @@ final class Host {
 
     void unobserve(Object runtime, QrObserver observer) throws Exception {
         Reflect.call(runtime, "unRegistObserver", observer);
+    }
+
+    /** Returns the registered listener, which the caller must hold because the client keeps it weakly. */
+    Object watchLink(ProxyHandler handler) throws Exception {
+        Object helper = Reflect.callStatic(type(ROUTE), "api", type(LINK_HELPER));
+        Object listener = ProxyHandler.create(type(LINK_LISTENER), handler);
+        Reflect.call(helper, "addPushListenerWeak", listener);
+        return listener;
     }
 
     /** Returns the kernel wrapper session once the kernel reports itself initialised. */

@@ -12,7 +12,6 @@ import ipc.wire.core.Trees;
 import ipc.wire.core.ValueWatch;
 
 import java.util.Base64;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
@@ -54,6 +53,7 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
     private final Rpc rpc;
 
     private Object watchedRuntime;
+    private Object linkListener;
     private volatile Object session;
     private boolean awaitingLogout;
     private volatile boolean stopped;
@@ -142,8 +142,24 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
         post(() -> {
             String heldQr = logout();
             awaitingLogout = true;
-            emit(Frames.event("kicked_offline", Collections.<String, Object>singletonMap("tips", tips)));
+            emit(LoginState.logoutLine(tips));
             announceQr(heldQr);
+        });
+    }
+
+    void onLink(boolean up) {
+        post(() -> {
+            state.link(up);
+            emit(LoginState.linkLine(up));
+        });
+    }
+
+    void onOnlineStatus(boolean online) {
+        post(() -> {
+            if (state.loggedIn()) {
+                state.online(online);
+                emit(LoginState.onlineLine(online));
+            }
         });
     }
 
@@ -214,6 +230,7 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
                 return;
             }
             watchRuntime(runtime);
+            watchLink();
             pollLogin(runtime);
             pollSession(runtime);
             pollQr(runtime);
@@ -250,12 +267,23 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
         watchedRuntime = runtime;
     }
 
+    // Login must keep working on a client without these callbacks.
+    private void watchLink() {
+        if (linkListener != null) {
+            return;
+        }
+        try {
+            linkListener = host.watchLink(new LinkEvents(this));
+        } catch (Exception ignored) {
+        }
+    }
+
     private void pollLogin(Object runtime) throws Exception {
         if (!host.isLogin(runtime)) {
             awaitingLogout = false;
             if (state.loggedIn()) {
                 String heldQr = logout();
-                emit(Frames.event("kicked_offline", Collections.<String, Object>singletonMap("tips", "logged out on host")));
+                emit(LoginState.logoutLine(""));
                 announceQr(heldQr);
             }
             return;
@@ -349,6 +377,7 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
         link.close();
         listeners.detach();
         unobserve();
+        linkListener = null;
         workers.shutdownNow();
         loop.shutdownNow();
     }

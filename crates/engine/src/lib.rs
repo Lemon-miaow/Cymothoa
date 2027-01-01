@@ -20,6 +20,7 @@ mod media_folder;
 pub mod notice;
 pub mod outbox;
 mod peer;
+mod presence;
 mod refs;
 mod retention;
 pub mod run;

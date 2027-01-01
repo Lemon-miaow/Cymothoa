@@ -304,7 +304,14 @@ pub struct LoginStateView {
     pub uid: Option<String>,
     #[serde(default)]
     pub nickname: String,
-    pub kicked_tips: Option<String>,
+    /// Why the account counts as offline; cleared once it is back.
+    pub offline_tips: Option<String>,
+}
+
+impl LoginStateView {
+    pub fn online(&self) -> bool {
+        self.session_ready && self.offline_tips.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,6 +437,8 @@ pub struct AlertView {
 pub struct EngineStatusView {
     pub bridge_connected: bool,
     pub session_ready: bool,
+    #[serde(default)]
+    pub online: bool,
     pub self_uin: Option<u64>,
     pub self_uid: Option<String>,
     pub message_count: u64,

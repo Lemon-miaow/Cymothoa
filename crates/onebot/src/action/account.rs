@@ -73,8 +73,8 @@ async fn handle_login_info(client: &ControlClient) -> OneBotResponse {
 async fn handle_status(client: &ControlClient) -> OneBotResponse {
     match client.request(ControlCommand::GetStatus).await {
         Ok(ControlData::Status(s)) => OneBotResponse::ok(json!({
-            "online": s.session_ready,
-            "good": s.bridge_connected && s.session_ready
+            "online": s.online,
+            "good": s.bridge_connected && s.online
         })),
         Ok(_) => OneBotResponse::err(1500, "unexpected reply"),
         Err(e) => map_ctrl_err(e),

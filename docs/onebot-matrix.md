@@ -43,7 +43,7 @@
 
 | 事件 (`post_type` / `notice_type` / `request_type`) | 状态 | 说明 |
 | :--- | :--- | :--- |
-| `meta_event`: `lifecycle.connect` / `heartbeat` | 已实机验证 | 按适配器心跳周期独立触发 |
+| `meta_event`: `lifecycle.connect` / `heartbeat` | 已实机验证 | 按适配器心跳周期独立触发；`status.online` 与 `get_status` 的 `online` 一致，账号掉线后为 `false`（判定规则见 `bot_offline`） |
 | `message`: `private` (`friend` / `group`) / `group` (`normal`) | 已实机验证 | 附带 `card`、`role`、`message_seq`、`temp_source`；`sender.nickname` 为 QQ 昵称、`sender.card` 为群名片；群消息附带宿主 `peerName` 给出的 `group_name`（NapCat 扩展字段，宿主未给时省略）；群消息发送者 uid 未缓存时按群拉取一次成员列表并写入整批 uid↔uin（每群 60 秒冷却），仍解析不出的计入状态页 `dropped_unresolved`（成员列表兜底尚未实机验证） |
 | `notice`: `group_recall` / `friend_recall` | 已实机验证 | 撤回事件同步更新本地状态；同一条消息只在首次标记撤回时上报一次，手表无 `operatorUid` 的兜底撤回推迟 1.5 秒让带操作者的灰条先上报；撤回推送早于原消息入库时先保留，待消息事件上报后再上报（去重、延迟与提前到达的撤回尚未实机复验） |
 | `notice`: `group_increase` / `group_admin` / `group_upload` | 官方 N-API 支持 | 经 `bridge.js` 群与文件监听转发；`group_increase` 的 `sub_type` 按灰条 `memberAdd.showType` 判定：2–7（扫码、邀请）记 `invite` 并取邀请人为 `operator_id`（3、7 的邀请人与 4、6 在灰条缺少成员 uid 时的入群者为本账号），其余记 `approve`，8（已是成员）不上报；`showType` 序号与各分支字段路径来自宿主枚举定义，尚无实机样本 |
@@ -53,6 +53,7 @@
 | `notice`: `essence` | 官方 N-API 支持 | `add` 来自精华灰条：两端 JSON 灰条 busiId 2401（从 `jsonStr` 链接取 `msgSeq` / `msgRandom`，经 `getMsgsBySeqAndCount` 回查原消息得到 `message_id` 与 `sender_id`；`operator_id` 取灰条中不是发送者的用户，灰条没有用户时查精华列表第一页，仍查不到时记为发送者）；手表另认 subtype 7 `essenceElement`，`isSetEssence` 为 0 或 `false` 记为 `delete`、非零或 `true` 记为 `add`（无操作者信息，`operator_id` 记为发送者），字段缺失或无法识别时不上报。宿主找不回原消息或发送者时不上报。`onGroupEssenceListChange` 只带群号，不产生事件，因此桌面不上报 `delete`。2401 灰条的 `jsonStr` 结构依开源实现推断，尚无实机样本 |
 | `notice`: `friend_add` / `notify` (`poke`) | 官方 N-API 支持 | 覆盖好友添加与戳一戳 |
 | `notice`: `notify` (`input_status`) | 官方 N-API 支持 | 两端监听 `onInputStatusPush`；`fromUin` 兼容数字 uin 与 `u_` uid，`event_type` 与 `status_text` 原样透传，私聊时 `group_id` 为 0（同 NapCat）；推送字段形态与自身输入是否回显尚无实机样本 |
+| `notice`: `bot_offline` | 官方 N-API 支持 | 本账号掉线时上报一次，带 `user_id`、`tag`、`message`。`tag` 取值：`kicked` 被踢或退出登录，立即上报；`link_lost` 与服务器的连接断开、`status_offline` 宿主报告账号离线、`session_gone` 登录会话失效、`host_gone` 宿主进程断开，这四种持续 60 秒没有恢复才上报。只监听宿主已有的回调，不主动查询。收到消息或发送成功即视为恢复；掉线期间每 30 秒放行一次发送用于确认，其余发送返回错误。手表版的 `status_offline` 只有在线标志一个来源，桌面版另有账号自身状态。连接断开与恢复的信号已在两种宿主上断网实测，测试时均未登录（手表客户端登录后才分发这些回调，测试中由测试代码代为启动）；已登录账号掉线尚未实机验证 |
 | `notice`: `group_msg_emoji_like` | 官方 N-API 支持 | 仅覆盖他人对本账号消息的回应：解析 templId 10382 灰条，`<qq jp>` 为操作者、`<url msgseq>` 在本地该群最近 500 条消息内按 seq 回查 `message_id`、`<face id>` 为表情；回查不到原消息时不上报。他人消息上的回应宿主不推送灰条，无法上报。10382 XML 结构依开源实现推断，尚无实机样本 |
 | `request`: `friend` / `group` (`add` / `invite`) | 官方 N-API 支持 | 生成 `flag` 供审批动作消费；`invite` 表示本账号被邀请入群，`user_id` 为邀请人；直接申请与成员邀请他人后待管理员审批的请求都记 `add`，`user_id` 为入群者；群请求 `flag` 为 `seq\|通知类型\|群号`，来自宿主可疑请求列表（`doubt`）时追加 `\|1`。桌面另监听 `onGroupNotifiesUpdatedV2`，`onGroupSingleScreenNotifiesV2` 取 seq 之后的第一个数组作为通知列表（参数顺序按手表内核签名推断） |
 

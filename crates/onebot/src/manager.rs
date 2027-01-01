@@ -60,7 +60,7 @@ pub struct AdapterManager {
     http: reqwest::Client,
     signal_tx: broadcast::Sender<HubSignal>,
     self_id_tx: watch::Sender<u64>,
-    ready_tx: watch::Sender<bool>,
+    online_tx: watch::Sender<bool>,
     allowed_ips: Arc<Vec<String>>,
     inner: Arc<Mutex<ManagerInner>>,
 }
@@ -74,13 +74,13 @@ impl AdapterManager {
         let http = http_post_client();
         let (signal_tx, _) = broadcast::channel(256);
         let (self_id_tx, _) = watch::channel(0u64);
-        let (ready_tx, _) = watch::channel(false);
+        let (online_tx, _) = watch::channel(false);
         let mgr = Self {
             client: client.clone(),
             http,
             signal_tx: signal_tx.clone(),
             self_id_tx: self_id_tx.clone(),
-            ready_tx: ready_tx.clone(),
+            online_tx: online_tx.clone(),
             allowed_ips: Arc::new(allowed_ips),
             inner: Arc::new(Mutex::new(ManagerInner {
                 configured: Vec::new(),
@@ -90,7 +90,7 @@ impl AdapterManager {
             })),
         };
         tokio::spawn(run_control_pump(
-            client, signal_tx, self_id_tx, ready_tx, shutdown,
+            client, signal_tx, self_id_tx, online_tx, shutdown,
         ));
         mgr
     }
@@ -298,7 +298,7 @@ impl AdapterManager {
             style.clone(),
             self.signal_tx.subscribe(),
             self.self_id_tx.subscribe(),
-            self.ready_tx.subscribe(),
+            self.online_tx.subscribe(),
             event_tx.clone(),
             stop_rx.clone(),
         ));
@@ -331,7 +331,7 @@ impl AdapterManager {
             style.clone(),
             self.signal_tx.subscribe(),
             self.self_id_tx.subscribe(),
-            self.ready_tx.subscribe(),
+            self.online_tx.subscribe(),
             event_tx,
             stop_rx.clone(),
         ));
@@ -362,7 +362,7 @@ impl AdapterManager {
             style.clone(),
             self.signal_tx.subscribe(),
             self.self_id_tx.subscribe(),
-            self.ready_tx.subscribe(),
+            self.online_tx.subscribe(),
             event_tx,
             stop_rx.clone(),
         ));
@@ -605,7 +605,7 @@ async fn run_adapter_event_feed(
     style: ReplyStyle,
     mut signal_rx: broadcast::Receiver<HubSignal>,
     self_id_rx: watch::Receiver<u64>,
-    ready_rx: watch::Receiver<bool>,
+    online_rx: watch::Receiver<bool>,
     out_tx: broadcast::Sender<String>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
@@ -617,7 +617,7 @@ async fn run_adapter_event_feed(
             _ = hb_tick.tick(), if hb_ms > 0 => {
                 let self_id = *self_id_rx.borrow();
                 if self_id > 0 {
-                    let hb = encode_heartbeat_event(self_id, hb_ms, *ready_rx.borrow(), now_sec());
+                    let hb = encode_heartbeat_event(self_id, hb_ms, *online_rx.borrow(), now_sec());
                     let _ = out_tx.send(hb.to_string());
                 }
             }
@@ -670,7 +670,7 @@ async fn run_control_pump(
     client: ControlClient,
     signal_tx: broadcast::Sender<HubSignal>,
     self_id_tx: watch::Sender<u64>,
-    ready_tx: watch::Sender<bool>,
+    online_tx: watch::Sender<bool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut cursor: Option<i32> = None;
@@ -682,7 +682,7 @@ async fn run_control_pump(
             }
         };
         self_id_tx.send_replace(login.uin.unwrap_or(0));
-        ready_tx.send_replace(login.session_ready);
+        online_tx.send_replace(login.online());
         loop {
             tokio::select! {
                 _ = shutdown.changed() => return,
@@ -691,13 +691,13 @@ async fn run_control_pump(
                         match &ev {
                             ControlEvent::LoginChanged(s) => {
                                 self_id_tx.send_replace(s.uin.unwrap_or(0));
-                                ready_tx.send_replace(s.session_ready);
+                                online_tx.send_replace(s.online());
                             }
                             ControlEvent::StatusChanged(st) => {
                                 if let Some(u) = st.self_uin {
                                     self_id_tx.send_replace(u);
                                 }
-                                ready_tx.send_replace(st.session_ready);
+                                online_tx.send_replace(st.online);
                             }
                             ControlEvent::Message(m) => {
                                 cursor = Some(cursor.map_or(m.onebot_id, |c| c.max(m.onebot_id)));
@@ -710,7 +710,7 @@ async fn run_control_pump(
                 }
             }
         }
-        ready_tx.send_replace(false);
+        online_tx.send_replace(false);
     }
 }
 

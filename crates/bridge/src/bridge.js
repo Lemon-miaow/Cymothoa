@@ -42,6 +42,7 @@
     nick: '',
     lastError: null,
   };
+  const presence = { linkLost: false, online: null, status: null };
   const sessionProxies = new WeakMap();
   const loginServiceProxies = new WeakMap();
   const msgServiceProxies = new WeakMap();
@@ -128,23 +129,27 @@
     return proxy;
   }
 
-  function wrapListenerObject(listener, hooks) {
+  // Taps only follow callbacks the host listener already has, so its set of methods stays the same.
+  function wrapListenerObject(listener, hooks, taps = {}) {
     const target = listener && typeof listener === 'object' ? listener : {};
     const methods = new Map();
     const descriptors = Object.getOwnPropertyDescriptors(target);
     const wrapped = {};
+    const wrap = (name, hook) => (...args) => {
+      const orig = target[name];
+      const ret = typeof orig === 'function' ? Reflect.apply(orig, target, args) : undefined;
+      try {
+        hook(...args);
+      } catch {}
+      return ret;
+    };
 
     for (const [name, hook] of Object.entries(hooks)) {
-      const fn = (...args) => {
-        const orig = target[name];
-        const ret = typeof orig === 'function' ? Reflect.apply(orig, target, args) : undefined;
-        try {
-          hook(...args);
-        } catch {}
-        return ret;
-      };
-      wrapped[name] = fn;
-      descriptors[name] = { value: fn, enumerable: true, configurable: true };
+      wrapped[name] = wrap(name, hook);
+      descriptors[name] = { value: wrapped[name], enumerable: true, configurable: true };
+    }
+    for (const [name, tap] of Object.entries(taps)) {
+      if (typeof target[name] === 'function') wrapped[name] = wrap(name, tap);
     }
 
     const holder = Object.create(Object.getPrototypeOf(target), descriptors);
@@ -234,8 +239,37 @@
     resolveMediaWaiters(`model:${info.commonFileInfo?.fileModelId ?? ''}`, info);
   }
 
+  function forgetPresence() {
+    presence.linkLost = false;
+    presence.online = null;
+    presence.status = null;
+  }
+
+  function endLogin(tips) {
+    sessionReady = false;
+    loginState.uin = null;
+    loginState.uid = null;
+    loginState.nick = '';
+    forgetPresence();
+    sendEvent({ event: 'kicked_offline', tips });
+  }
+
+  function noteOnline(online) {
+    if (typeof online !== 'boolean') return;
+    presence.online = online;
+    sendEvent({ event: 'online_status', online });
+  }
+
+  function noteSelfStatus(info) {
+    const status = Number(info?.status);
+    const foreign = info?.uid && loginState.uid && String(info.uid) !== loginState.uid;
+    if (foreign || !Number.isInteger(status)) return;
+    presence.status = status;
+    sendEvent({ event: 'self_status', status });
+  }
+
   function wrapMsgListener(listener) {
-    return wrapListenerObject(listener, {
+    const hooks = {
       onRecvMsg: (msgList) => {
         const items = Array.isArray(msgList) ? msgList : [msgList];
         for (const raw of items) {
@@ -284,15 +318,9 @@
       onInputStatusPush: (info) => {
         if (info) sendEvent({ event: 'input_status', raw: info });
       },
-      onKickedOffLine: (info) => {
-        sessionReady = false;
-        loginState.uin = null;
-        loginState.uid = null;
-        loginState.nick = '';
-        const tips = String(info?.tipsDesc || info?.tipsTitle || 'kicked offline');
-        sendEvent({ event: 'kicked_offline', tips });
-      },
-    });
+      onKickedOffLine: (info) => endLogin(String(info?.tipsDesc || info?.tipsTitle || '')),
+    };
+    return wrapListenerObject(listener, hooks, { onUserOnlineStatusChanged: noteOnline });
   }
 
   function replaceGroupList(groups) {
@@ -412,7 +440,7 @@
   }
 
   function wrapProfileListener(listener) {
-    return wrapListenerObject(listener, {
+    const hooks = {
       onUserDetailInfoChanged: (info) => {
         if (!info) return;
         resolveMatchingWaiter(userDetailWaiters, (w) => String(info.uid ?? '') === w.uid, info);
@@ -421,7 +449,8 @@
         if (!info) return;
         resolveMatchingWaiter(userDetailWaiters, (w) => String(info.uid ?? '') === w.uid, info);
       },
-    });
+    };
+    return wrapListenerObject(listener, hooks, { onSelfStatusChanged: noteSelfStatus });
   }
 
   function captureProfileService(svc) {
@@ -535,9 +564,10 @@
   }
 
   function wrapLoginListener(listener) {
-    return wrapListenerObject(listener, {
+    const hooks = {
       onLoginConnected: () => {
         loginState.connected = true;
+        presence.linkLost = false;
         sendEvent({ event: 'login_connected' });
       },
       onQRCodeGetPicture: (info) => {
@@ -561,7 +591,17 @@
       onLoginFailed: (err) => {
         loginState.lastError = err ?? 'login_failed';
       },
-    });
+    };
+    const taps = {
+      onLoginDisConnected: () => {
+        presence.linkLost = true;
+        sendEvent({ event: 'login_disconnected' });
+      },
+      onLogoutSucceed: () => {
+        if (loginState.uin) endLogin('');
+      },
+    };
+    return wrapListenerObject(listener, hooks, taps);
   }
 
   function recordLoginSuccess(info) {
@@ -576,6 +616,7 @@
     if (loginState.uin && loginState.uid) {
       loginState.qrUrl = null;
       loginState.scanned = false;
+      forgetPresence();
       sendEvent({ event: 'login_ready', uin: loginState.uin, uid: loginState.uid });
     }
   }
@@ -1685,6 +1726,9 @@
     if (loginState.uin && loginState.uid) {
       sendEvent({ event: 'login_ready', uin: loginState.uin, uid: loginState.uid });
     }
+    if (presence.linkLost) sendEvent({ event: 'login_disconnected' });
+    if (presence.online !== null) sendEvent({ event: 'online_status', online: presence.online });
+    if (presence.status !== null) sendEvent({ event: 'self_status', status: presence.status });
     if (sessionReady) sendEvent({ event: 'session_ready' });
   }
 

@@ -95,6 +95,12 @@ pub enum NoticeEvent {
         status_text: String,
         event_type: i32,
     },
+    /// `tag` names the cause; `message` is the text shown to people.
+    BotOffline {
+        user_id: u64,
+        tag: String,
+        message: String,
+    },
 }
 
 /// Strongly typed OneBot v11 friend and group request events.

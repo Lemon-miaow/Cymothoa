@@ -13,6 +13,8 @@ public final class LoginState {
     private String uin;
     private String uid;
     private boolean sessionReady;
+    private boolean linkLost;
+    private Boolean online;
 
     public synchronized boolean loggedIn() {
         return uin != null;
@@ -49,7 +51,17 @@ public final class LoginState {
         uid = newUid;
         qrPng = null;
         scanned = false;
+        linkLost = false;
+        online = null;
         return true;
+    }
+
+    public synchronized void link(boolean up) {
+        linkLost = !up;
+    }
+
+    public synchronized void online(boolean value) {
+        online = value;
     }
 
     /** Returns the QR image held since login, which is now due for announcement. */
@@ -58,6 +70,7 @@ public final class LoginState {
         uid = null;
         sessionReady = false;
         scanned = false;
+        online = null;
         return qrPng;
     }
 
@@ -85,6 +98,12 @@ public final class LoginState {
         if (uin != null) {
             lines.add(loginLine(uin, uid));
         }
+        if (linkLost) {
+            lines.add(linkLine(false));
+        }
+        if (online != null) {
+            lines.add(onlineLine(online));
+        }
         if (sessionReady) {
             lines.add(Frames.event("session_ready"));
         }
@@ -105,6 +124,19 @@ public final class LoginState {
 
     public static String qrImageLine(String png) {
         return Frames.event("qr_image", Collections.<String, Object>singletonMap("png", png));
+    }
+
+    public static String linkLine(boolean up) {
+        return Frames.event(up ? "login_connected" : "login_disconnected");
+    }
+
+    public static String onlineLine(boolean online) {
+        return Frames.event("online_status", Collections.<String, Object>singletonMap("online", online));
+    }
+
+    /** Empty tips mean the client gave no reason. */
+    public static String logoutLine(String tips) {
+        return Frames.event("kicked_offline", Collections.<String, Object>singletonMap("tips", tips));
     }
 
     public static String loginLine(String uin, String uid) {

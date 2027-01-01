@@ -712,7 +712,10 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::Request as HttpRequest;
     use axum::http::request::Builder;
-    use control::{ControlFrame, ControlReply, ErrorCode, HostKind, LoginAccount, MessageSegment};
+    use control::{
+        ControlFrame, ControlReply, EngineStatusView, ErrorCode, HostKind, LoginAccount,
+        MessageSegment,
+    };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
     use tokio::task::JoinHandle;
@@ -1042,6 +1045,34 @@ mod tests {
             pages::render_login(&Ok(login), &Ok(vec![acc]), HostKind::Desktop, None).into_string();
         assert!(login_html.contains("<svg"));
         assert!(login_html.contains("1000000002"));
+    }
+
+    #[test]
+    fn offline_account_is_marked_and_alerts_show_their_time() {
+        let offline = LoginStateView {
+            connected: true,
+            session_ready: true,
+            offline_tips: Some("连接<断开>".into()),
+            ..LoginStateView::default()
+        };
+        let login_html =
+            pages::render_login(&Ok(offline.clone()), &Ok(vec![]), HostKind::Desktop, None)
+                .into_string();
+        assert!(login_html.contains("已掉线"));
+        assert!(login_html.contains("离线提示：连接&lt;断开&gt;"));
+        let overview = pages::render_overview(&Ok(EngineStatusView::default()), &Ok(offline));
+        assert!(overview.into_string().contains("已掉线"));
+
+        let alert = control::AlertView {
+            alert_id: 1,
+            key: "account_offline".into(),
+            severity: control::AlertSeverity::Error,
+            message: "m".into(),
+            created_ms: 1_700_000_000_000,
+            acked: false,
+        };
+        let alerts_html = pages::render_alerts(&Ok(vec![alert]), None).into_string();
+        assert!(alerts_html.contains("<time data-ms=\"1700000000000\">"));
     }
 
     #[test]

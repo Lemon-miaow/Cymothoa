@@ -1335,6 +1335,7 @@ fn prune_outbox_tx(tx: &redb::WriteTransaction, keep: usize) -> Result<usize, En
     Ok(expired.len())
 }
 
+/// An unacknowledged alert with the same key takes over the new message and time.
 fn raise_alert_tx(
     tx: &redb::WriteTransaction,
     key: &str,
@@ -1343,11 +1344,10 @@ fn raise_alert_tx(
     now_ms: i64,
 ) -> Result<AlertView, EngineError> {
     let mut alerts = tx.open_table(ALERTS)?;
-    if let Some(existing) = find_active_alert(&alerts, key)? {
-        return Ok(existing);
-    }
-    let mut meta = tx.open_table(META)?;
-    let alert_id = next_counter(&mut meta, META_NEXT_ALERT_ID)?;
+    let alert_id = match find_active_alert(&alerts, key)? {
+        Some(existing) => existing.alert_id,
+        None => next_counter(&mut tx.open_table(META)?, META_NEXT_ALERT_ID)?,
+    };
     let alert = AlertView {
         alert_id,
         key: key.to_string(),
@@ -1887,9 +1887,18 @@ pub(crate) mod tests {
             .expect("a1");
         let a2 = store
             .alerts()
-            .raise("kicked", AlertSeverity::Error, "kicked", 20)
+            .raise("kicked", AlertSeverity::Error, "kicked again", 20)
             .expect("a2");
         assert_eq!(a1.alert_id, a2.alert_id);
+        let active = store
+            .alerts()
+            .list(AlertFilter::ActiveOnly)
+            .expect("active");
+        assert_eq!(active.len(), 1);
+        assert_eq!(
+            (active[0].message.as_str(), active[0].created_ms),
+            ("kicked again", 20)
+        );
         assert!(store.alerts().ack(a1.alert_id).expect("ack"));
         assert!(
             store
