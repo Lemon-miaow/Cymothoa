@@ -8,6 +8,7 @@ import java.util.Map;
 
 /** Login and session progress, replayed to every new engine connection. */
 public final class LoginState {
+    private boolean loginOpen;
     private String qrPng;
     private boolean scanned;
     private String uin;
@@ -26,6 +27,15 @@ public final class LoginState {
 
     public synchronized String uid() {
         return uid;
+    }
+
+    /** Returns true the first time the app is seen waiting for a login, and again after each login. */
+    public synchronized boolean openLogin() {
+        if (loginOpen) {
+            return false;
+        }
+        loginOpen = true;
+        return true;
     }
 
     /** Returns true when the image should be announced now; while logged in it is held until logout. */
@@ -49,6 +59,7 @@ public final class LoginState {
         }
         uin = newUin;
         uid = newUid;
+        loginOpen = false;
         qrPng = null;
         scanned = false;
         linkLost = false;
@@ -86,9 +97,12 @@ public final class LoginState {
         sessionReady = false;
     }
 
-    public synchronized List<String> replay() {
+    public synchronized List<String> replay(boolean fresh) {
         List<String> lines = new ArrayList<>();
         lines.add(Frames.hello());
+        if (loginOpen) {
+            lines.add(connectedLine(fresh));
+        }
         if (qrPng != null && uin == null) {
             lines.add(qrImageLine(qrPng));
         }
@@ -120,6 +134,11 @@ public final class LoginState {
         out.put("session_ready", sessionReady);
         out.put("last_error", null);
         return out;
+    }
+
+    /** {@code fresh} holds until the host process sees its first sign-in, scan or quick-login call. */
+    public static String connectedLine(boolean fresh) {
+        return Frames.event("login_connected", Collections.<String, Object>singletonMap("fresh", fresh));
     }
 
     public static String qrImageLine(String png) {

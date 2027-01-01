@@ -1,5 +1,6 @@
 package ipc.wire;
 
+import ipc.wire.core.Generation;
 import ipc.wire.core.HostCall;
 import ipc.wire.core.HostException;
 import ipc.wire.core.Reflect;
@@ -80,6 +81,7 @@ final class Rpc {
 
     // Same path as the app's own "log in as" button, offered only while signed out with a live saved session.
     private Object quickLogin(String uin) throws Exception {
+        Generation.markLoginTried();
         Object runtime = bridge.host.runtime();
         if (runtime == null) {
             throw new HostException("app runtime not ready");

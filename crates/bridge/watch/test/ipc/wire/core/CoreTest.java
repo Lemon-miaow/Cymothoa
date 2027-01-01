@@ -29,6 +29,7 @@ public final class CoreTest {
         suite("outbound media", OutboundMediaTest::run);
         suite("push watch", PushWatchTest::run);
         suite("promise call", PromiseCallTest::run);
+        suite("generation", GenerationTest::run);
         System.out.println(passed + " checks passed, " + failed + " failed");
         if (failed > 0) {
             System.exit(1);

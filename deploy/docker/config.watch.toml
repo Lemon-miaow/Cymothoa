@@ -3,6 +3,8 @@ data_dir = "/var/lib/cymothoa"
 
 [host]
 kind = "watch"
+auto_login = true
+# auto_login_uin = 10001
 
 [watch]
 adb_serial = "redroid:5555"

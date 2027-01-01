@@ -14,6 +14,7 @@ async fn selftest_suite_passes_against_live_engine() {
         bridge_payload: None,
         bridge_access: engine::SocketAccess::OwnerOnly,
         bridge_remote_files: false,
+        auto_login: engine::AutoLogin::Off,
         control_sock: base.join("control.sock"),
         outbox_config: OutboxConfig::default(),
         media_config: MediaConfig::default(),

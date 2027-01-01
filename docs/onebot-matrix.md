@@ -53,7 +53,7 @@
 | `notice`: `essence` | 官方 N-API 支持 | `add` 来自精华灰条：两端 JSON 灰条 busiId 2401（从 `jsonStr` 链接取 `msgSeq` / `msgRandom`，经 `getMsgsBySeqAndCount` 回查原消息得到 `message_id` 与 `sender_id`；`operator_id` 取灰条中不是发送者的用户，灰条没有用户时查精华列表第一页，仍查不到时记为发送者）；手表另认 subtype 7 `essenceElement`，`isSetEssence` 为 0 或 `false` 记为 `delete`、非零或 `true` 记为 `add`（无操作者信息，`operator_id` 记为发送者），字段缺失或无法识别时不上报。宿主找不回原消息或发送者时不上报。`onGroupEssenceListChange` 只带群号，不产生事件，因此桌面不上报 `delete`。2401 灰条的 `jsonStr` 结构依开源实现推断，尚无实机样本 |
 | `notice`: `friend_add` / `notify` (`poke`) | 官方 N-API 支持 | 覆盖好友添加与戳一戳 |
 | `notice`: `notify` (`input_status`) | 官方 N-API 支持 | 两端监听 `onInputStatusPush`；`fromUin` 兼容数字 uin 与 `u_` uid，`event_type` 与 `status_text` 原样透传，私聊时 `group_id` 为 0（同 NapCat）；推送字段形态与自身输入是否回显尚无实机样本 |
-| `notice`: `bot_offline` | 官方 N-API 支持 | 本账号掉线时上报一次，带 `user_id`、`tag`、`message`。`tag` 取值：`kicked` 被踢或退出登录，立即上报；`link_lost` 与服务器的连接断开、`status_offline` 宿主报告账号离线、`session_gone` 登录会话失效、`host_gone` 宿主进程断开，这四种持续 60 秒没有恢复才上报。只监听宿主已有的回调，不主动查询。收到消息或发送成功即视为恢复；掉线期间每 30 秒放行一次发送用于确认，其余发送返回错误。手表版的 `status_offline` 只有在线标志一个来源，桌面版另有账号自身状态。连接断开与恢复的信号已在两种宿主上断网实测，测试时均未登录（手表客户端登录后才分发这些回调，测试中由测试代码代为启动）；已登录账号掉线尚未实机验证 |
+| `notice`: `bot_offline` | 官方 N-API 支持 | 本账号掉线时上报一次，带 `user_id`、`tag`、`message`。`tag` 取值：`kicked` 被踢或退出登录，立即上报；`link_lost` 与服务器的连接断开、`status_offline` 宿主报告账号离线、`session_gone` 登录会话失效、`host_gone` 宿主进程断开，这四种持续 60 秒没有恢复才上报。只监听宿主已有的回调，不主动查询。收到消息或发送成功即视为恢复；掉线期间每 30 秒放行一次发送用于确认，其余发送返回错误。手表版的 `status_offline` 只有在线标志一个来源，桌面版另有账号自身状态。连接断开与恢复的信号已在两种宿主上断网实测，测试时均未登录（手表客户端登录后才分发这些回调，测试中由测试代码代为启动）；已登录的桌面账号断网约 54 秒后宿主会报告离线（已实测），从判定到上报的完整流程尚未用已登录账号验证 |
 | `notice`: `group_msg_emoji_like` | 官方 N-API 支持 | 仅覆盖他人对本账号消息的回应：解析 templId 10382 灰条，`<qq jp>` 为操作者、`<url msgseq>` 在本地该群最近 500 条消息内按 seq 回查 `message_id`、`<face id>` 为表情；回查不到原消息时不上报。他人消息上的回应宿主不推送灰条，无法上报。10382 XML 结构依开源实现推断，尚无实机样本 |
 | `request`: `friend` / `group` (`add` / `invite`) | 官方 N-API 支持 | 生成 `flag` 供审批动作消费；`invite` 表示本账号被邀请入群，`user_id` 为邀请人；直接申请与成员邀请他人后待管理员审批的请求都记 `add`，`user_id` 为入群者；群请求 `flag` 为 `seq\|通知类型\|群号`，来自宿主可疑请求列表（`doubt`）时追加 `\|1`。桌面另监听 `onGroupNotifiesUpdatedV2`，`onGroupSingleScreenNotifiesV2` 取 seq 之后的第一个数组作为通知列表（参数顺序按手表内核签名推断） |
 
@@ -65,11 +65,11 @@
 | :--- | :--- | :--- |
 | `send_private_msg` / `send_group_msg` / `send_msg` | 已实机验证 | 兼容消息段数组、CQ 字符串与 `auto_escape`；全由 `node` 段组成的消息按合并转发发出并返回 `message_id`；私聊对象不是好友、且能确定来源群时按临时会话发送，来源群取参数 `group_id`，缺省查 `msg.getTempChatInfo`，发送前先调 `msg.prepareTempChat`，其余情况按普通私聊发送；临时会话尚未实机验证 |
 | `delete_msg` / `get_msg` | 已实机验证 | 基于 `redb` 持久映射与原生拉取；配置 `[storage] retain_days` 后，超过天数的消息连同索引与媒体缓存每小时清理一次，之后按其 `message_id` 查询返回未找到（默认不清理）；`get_msg` 附 `emoji_likes_list`（每种表情的回应数），向宿主实时读取，宿主没有应答时省略该字段；读取回应尚未实机验证 |
-| `get_forward_msg` | 官方 N-API 支持 | `id` 接受转发段的 `id`（`<message_id>` 或嵌套的 `<message_id>_<节点 msgId>`）、所在消息的 `message_id` 与宿主 `resId`；已入站展开的卡片直接从库返回，否则实时拉取，宿主拒绝时返回 `retcode = 1500` 并带宿主错误信息。每个节点含 `time`、`user_id`、`sender{user_id,nickname}`、`message`（嵌套转发内联）、`content`（嵌套转发只给 `id`）、`raw_message`；节点内媒体带 `/media` URL，经 `downloadRichMedia` 按节点 msgId 取回 |
+| `get_forward_msg` | 官方 N-API 支持 | `id` 接受转发段的 `id`（`<message_id>` 或嵌套的 `<message_id>_<节点 msgId>`）、所在消息的 `message_id` 与宿主 `resId`；已入站展开的卡片直接从库返回，否则实时拉取，宿主拒绝时返回 `retcode = 1500` 并带宿主错误信息。每个节点含 `time`、`user_id`、`sender{user_id,nickname}`、`message`（嵌套转发内联）、`content`（嵌套转发只给 `id`）、`raw_message`；节点内媒体带 `/media` URL，经 `downloadRichMedia` 按节点 msgId 取回；读取收到的合并转发已在桌面版实测 |
 | `send_group_forward_msg` / `send_private_forward_msg` / `send_forward_msg` | 已实机验证 | 节点上限 100（含嵌套节点），嵌套与引用规则见 `node` 段；私聊可带 `group_id` 发往临时会话（尚未实机验证） |
 | `get_group_msg_history` / `get_friend_msg_history` | 官方 N-API 支持 | 缺省 `message_seq` 走 `getAioFirstViewLatestMsgs`，带锚点走 `getMsgsBySeqAndCount` 并回填 `onebot_id`（基础拉取已实测）；历史消息里的 `at` 与 `reply` 同入站一样解析出 QQ 号与 `message_id`，同批消息按 `msgSeq` 升序入库，批内被引用的消息先入库，返回顺序不变；引用解析尚未实机验证 |
 | `mark_msg_as_read` / `mark_group_msg_as_read` / `mark_private_msg_as_read` | 已实机验证 | 调用 `setMsgRead`；可给 `message_id`，标记该消息所在的会话，查不到该消息时改用同时给出的 `user_id` / `group_id` |
-| `set_msg_emoji_like` / `fetch_emoji_like` | 官方 N-API 支持 | 表情回应设置与拉取（系统表情回应已实测）；`emoji_id` 超过 3 位按 Unicode 表情传 `emojiType` 2，其余传 1，`fetch_emoji_like` 可用 `emojiType` 覆盖，`count` 缺省 20，翻页时把上次返回的 `cookie` 传回；兼容 NapCat 参数名 `emojiId`；原消息没有 `msgSeq` 时返回 `retcode = 1404`。`emojiType` 2 尚未实机验证 |
+| `set_msg_emoji_like` / `fetch_emoji_like` | 官方 N-API 支持 | 表情回应设置与拉取（系统表情回应已实测）；`emoji_id` 超过 3 位按 Unicode 表情传 `emojiType` 2，其余传 1，`fetch_emoji_like` 可用 `emojiType` 覆盖，`count` 缺省 20，翻页时把上次返回的 `cookie` 传回；兼容 NapCat 参数名 `emojiId`；原消息没有 `msgSeq` 时返回 `retcode = 1404`。用 `emojiType` 2 设置 Unicode 表情回应已在桌面版实测 |
 | `forward_friend_single_msg` / `forward_group_single_msg` | 已实机验证 | 单条消息转发（真实 `Map` 参数） |
 | `send_poke` / `group_poke` / `friend_poke` | 已实机验证 | 调用 `sendNudge(peer, 目标 UIN, 群号或好友 UIN)`；私聊以 `user_id` 指定会话，`target_id` 指定被戳的人，缺省为 `user_id`；私聊里戳另一方以外的人尚未实机验证 |
 | `ocr_image` / `.ocr_image` | 官方 N-API 支持 | 经 `stage_single_file` 隔离校验后走 `rich_media.getScreenOCR`；桌面在回包没有识别结果时等待 `onQQScreenOCRComplete`，10 秒内没有推送返回 `retcode = 1500`，宿主非零 `result` 同样返回 1500；推送等待与超时报错尚未实机验证 |
@@ -209,3 +209,19 @@
 | 快捷登录（WebUI） | 列出手表应用保存过的账号，未登录时按应用自己的「以该账号登录」路径恢复仍有效的会话；已登录其他账号时先登出再切换 |
 
 4.1 至 4.4 里按 NapCat 补齐的动作在手表版调用同名内核接口，内核没有对应服务或方法时返回 1501；中转到手表的文件名由桥生成，闪传文件集里的条目名不保留原文件名。以上手表版路径尚待真实账号验证。
+
+### 4.7 启动后自动快捷登录
+
+宿主启动后停在登录页时，`engine` 先等待约 15 秒，期间无人扫码且宿主没有自行恢复登录，就对保存过的账号快捷登录一次。两端规则相同：桌面版调 `quickLoginWithUin`，手表版走 4.6 所列的快捷登录路径。宿主没有可用的快捷登录账号时，仍按原流程扫码登录。
+
+| `[host]` 配置 | 行为 |
+| :--- | :--- |
+| `auto_login = true`（默认） | 恰好一个账号支持快捷登录时登录该账号 |
+| `auto_login_uin = 10001` | 只登录指定的账号，用于保存了多个账号的情况 |
+| `auto_login = false` | 关闭自动快捷登录 |
+
+- **次数**：每次宿主启动最多尝试一次，失败后不再重试。宿主进程启动后只要登录过、扫过码或发起过快捷登录，桥就会记下并随登录页事件上报，`engine` 单独重启或桥重连后据此不再尝试。
+- **不介入的情况**：二维码已扫描、已在控制台点击快捷登录、账号被踢下线或已退出登录。被踢下线后需到控制台重新登录；容器、主机或宿主进程重启算一次新的启动。
+- **告警**：宿主拒绝登录、60 秒内没有完成登录、多个账号支持快捷登录却未指定、保存的账号都不支持快捷登录，以及指定的账号不可用时，产生告警 `auto_login_failed` 并附原因，登录成功后自动确认。未指定账号且本机没有保存过账号时不产生告警。
+
+桌面版已实机验证（重启宿主后约 17 秒登录成功，单独重启 `engine` 不再触发），手表版尚未实机验证。

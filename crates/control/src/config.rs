@@ -165,6 +165,10 @@ pub struct HostConfig {
     pub bin: PathBuf,
     pub display: String,
     pub home_dir: Option<PathBuf>,
+    /// Signs a saved account in once after each host start.
+    pub auto_login: bool,
+    /// Account to sign in when several are saved.
+    pub auto_login_uin: Option<u64>,
 }
 
 impl Default for HostConfig {
@@ -174,6 +178,8 @@ impl Default for HostConfig {
             bin: PathBuf::from("/opt/QQ/qq"),
             display: ":99".into(),
             home_dir: None,
+            auto_login: true,
+            auto_login_uin: None,
         }
     }
 }
@@ -791,6 +797,21 @@ mod tests {
         let text = toml::to_string(&cfg).expect("serialize");
         let again: CymothoaConfig = toml::from_str(&text).expect("reparse");
         assert_eq!(again, cfg);
+    }
+
+    #[test]
+    fn auto_login_is_on_without_an_account_until_configured() {
+        let parse = |raw: &str| toml::from_str::<CymothoaConfig>(raw).expect("parse");
+        for raw in ["", "[host]\nkind = \"watch\"\n"] {
+            let host = parse(raw).host;
+            assert_eq!((host.auto_login, host.auto_login_uin), (true, None));
+        }
+        assert!(!parse("[host]\nauto_login = false\n").host.auto_login);
+
+        let named = parse("[host]\nauto_login_uin = 10001\n");
+        assert_eq!(named.host.auto_login_uin, Some(10001));
+        let text = toml::to_string(&named).expect("serialize");
+        assert_eq!(parse(&text), named);
     }
 
     #[test]

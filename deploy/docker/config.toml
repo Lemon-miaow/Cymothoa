@@ -3,6 +3,8 @@ data_dir = "/var/lib/cymothoa"
 
 [host]
 home_dir = "/home/desktop"
+auto_login = true
+# auto_login_uin = 10001
 
 [onebot]
 http_bind = "0.0.0.0:5700"

@@ -10,8 +10,8 @@ use bridge::{BRIDGE_JS, BridgeEvent, BridgeHandle, BridgeServer, ChatType, RpcCa
 use control::{
     AccountAction, AlertSeverity, ControlCommand, ControlData, ControlEvent, ControlReply,
     ConversationId, EngineStatusView, ErrorCode, ForwardNode, FriendInfo, GroupAdminAction,
-    GroupInfo, LoginAccount, LoginStateView, MediaConfig, MediaView, MessageOrder, MessageSegment,
-    MessageView, NoticeEvent, OutSegment, OutboxConfig,
+    GroupInfo, LoginStateView, MediaConfig, MediaView, MessageOrder, MessageSegment, MessageView,
+    NoticeEvent, OutSegment, OutboxConfig,
 };
 use serde_json::Value;
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
@@ -41,6 +41,7 @@ use crate::notice::{
 use crate::outbox::{OutboxScheduler, QueuedSend, UnstartedJob};
 use crate::peer::{message_peer, open_send_peer, record_peer};
 use crate::presence::{Presence, PresenceChange};
+use crate::quick_login::{AutoLogin, AutoLoginRun, saved_accounts};
 use crate::refs::resolve_segment_refs;
 use crate::retention::{RetentionTask, spawn_retention};
 use crate::store::{AlertFilter, EngineStore};
@@ -54,6 +55,9 @@ const MAX_CONCURRENT_STAGINGS: usize = 4;
 const LIVE_UPDATE_WINDOW_MS: i64 = 10 * 60 * 1000;
 const FORCED_MEMBER_PULL_COOLDOWN: Duration = Duration::from_secs(60);
 const LOGOUT_WITHOUT_TIPS: &str = "账号已退出登录，宿主没有给出原因";
+const AUTO_LOGIN_ALERT_KEY: &str = "auto_login_failed";
+const AUTO_LOGIN_ALERT_TEXT: &str =
+    "宿主启动后自动快捷登录未成功，不会再次尝试，请在控制台「会话登录」页快捷登录或扫码登录。";
 const MAX_QR_PNG_BYTES: usize = 64 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -64,6 +68,7 @@ pub struct EngineOptions {
     pub bridge_payload: Option<PathBuf>,
     pub bridge_access: SocketAccess,
     pub bridge_remote_files: bool,
+    pub auto_login: AutoLogin,
     pub control_sock: PathBuf,
     pub outbox_config: OutboxConfig,
     pub media_config: MediaConfig,
@@ -96,6 +101,7 @@ struct EngineRuntime {
     media_config: MediaConfig,
     login: LoginStateView,
     presence: Presence,
+    auto_login: AutoLoginRun,
     dropped_unresolved: Arc<AtomicU64>,
     restart_requested: bool,
 }
@@ -124,17 +130,8 @@ pub async fn run_engine(
     let (send_done_tx, mut send_done_rx) = mpsc::channel::<SendOutcome>(64);
     let (nick_tx, mut nick_rx) = mpsc::channel::<String>(8);
 
-    let mut outbox = OutboxScheduler::new(opts.outbox_config);
-    outbox.restore_queued(queued_jobs);
-    let mut rt = EngineRuntime::new(
-        store,
-        bridge_handle,
-        event_tx,
-        send_done_tx,
-        nick_tx,
-        outbox,
-        opts.media_config,
-    );
+    let mut rt = EngineRuntime::new(store, bridge_handle, event_tx, send_done_tx, nick_tx, opts);
+    rt.outbox.restore_queued(queued_jobs);
 
     loop {
         tokio::select! {
@@ -150,7 +147,7 @@ pub async fn run_engine(
             }
             Some(done) = send_done_rx.recv() => finish_outbox_send(&mut rt, done),
             Some(nick) = nick_rx.recv() => update_login_state(&mut rt, |l| l.nickname = nick),
-            _ = outbox_tick.tick() => handle_tick(&mut rt),
+            _ = outbox_tick.tick() => handle_tick(&mut rt, Instant::now()),
         }
     }
 
@@ -183,8 +180,7 @@ impl EngineRuntime {
         event_tx: broadcast::Sender<ControlEvent>,
         send_done_tx: mpsc::Sender<SendOutcome>,
         nick_tx: mpsc::Sender<String>,
-        outbox: OutboxScheduler,
-        media_config: MediaConfig,
+        opts: EngineOptions,
     ) -> Self {
         Self {
             store,
@@ -201,10 +197,11 @@ impl EngineRuntime {
             request_dedup: Arc::new(StdMutex::new(NoticeDedup::default())),
             skeys: Arc::default(),
             uploads: Arc::default(),
-            outbox,
-            media_config,
+            outbox: OutboxScheduler::new(opts.outbox_config),
+            media_config: opts.media_config,
             login: LoginStateView::default(),
             presence: Presence::default(),
+            auto_login: AutoLoginRun::new(opts.auto_login),
             dropped_unresolved: Arc::new(AtomicU64::new(0)),
             restart_requested: false,
         }
@@ -238,6 +235,7 @@ fn drain_waiters(rt: &mut EngineRuntime) {
 
 fn handle_bridge_event(rt: &mut EngineRuntime, event: BridgeEvent) {
     rt.presence.observe(&event);
+    rt.auto_login.observe(&event, Instant::now());
     match event {
         BridgeEvent::Hello { .. } => {
             rt.login.connected = true;
@@ -249,7 +247,7 @@ fn handle_bridge_event(rt: &mut EngineRuntime, event: BridgeEvent) {
             rt.login.session_ready = false;
             broadcast_status(rt);
         }
-        BridgeEvent::LoginConnected => update_login_state(rt, |l| l.connected = true),
+        BridgeEvent::LoginConnected { .. } => update_login_state(rt, |l| l.connected = true),
         BridgeEvent::QrCode { url } => update_login_state(rt, |l| {
             l.qr_url = Some(url);
             l.scanned = false;
@@ -376,6 +374,7 @@ fn update_login_state(rt: &mut EngineRuntime, f: impl FnOnce(&mut LoginStateView
 }
 
 fn handle_login_ready(rt: &mut EngineRuntime, uin: &str, uid: String) {
+    close_alert(rt, AUTO_LOGIN_ALERT_KEY);
     rt.login.uin = uin.parse::<u64>().ok();
     rt.login.uid = Some(uid.clone());
     rt.login.offline_tips = None;
@@ -402,9 +401,18 @@ fn handle_kicked_offline(rt: &mut EngineRuntime, tips: String) {
     announce_offline(rt, "kicked_offline", "kicked", tips);
 }
 
-fn handle_tick(rt: &mut EngineRuntime) {
-    review_presence(rt, Instant::now());
+fn handle_tick(rt: &mut EngineRuntime, now: Instant) {
+    review_presence(rt, now);
+    run_auto_login(rt, now);
     pump_outbox(rt);
+}
+
+fn run_auto_login(rt: &mut EngineRuntime, now: Instant) {
+    if let Some(reason) = rt.auto_login.advance(&rt.bridge, now) {
+        eprintln!("auto login failed: {reason}");
+        let text = format!("{AUTO_LOGIN_ALERT_TEXT}原因：{reason}");
+        raise_error_alert(rt, AUTO_LOGIN_ALERT_KEY, &text);
+    }
 }
 
 fn review_presence(rt: &mut EngineRuntime, now: Instant) {
@@ -417,14 +425,28 @@ fn review_presence(rt: &mut EngineRuntime, now: Instant) {
     }
 }
 
-fn announce_offline(rt: &mut EngineRuntime, alert_key: &str, tag: &str, tips: String) {
+fn raise_error_alert(rt: &EngineRuntime, key: &str, message: &str) {
     if let Ok(alert) = rt
         .store
         .alerts()
-        .raise(alert_key, AlertSeverity::Error, &tips, now_ms())
+        .raise(key, AlertSeverity::Error, message, now_ms())
     {
         let _ = rt.event_tx.send(ControlEvent::Alert(alert));
     }
+}
+
+fn close_alert(rt: &EngineRuntime, key: &str) {
+    let alerts = rt.store.alerts();
+    let Ok(active) = alerts.list(AlertFilter::ActiveOnly) else {
+        return;
+    };
+    for alert in active.iter().filter(|a| a.key == key) {
+        let _ = alerts.ack(alert.alert_id);
+    }
+}
+
+fn announce_offline(rt: &mut EngineRuntime, alert_key: &str, tag: &str, tips: String) {
+    raise_error_alert(rt, alert_key, &tips);
     update_login_state(rt, |l| l.offline_tips = Some(tips.clone()));
     if let Some(user_id) = rt.login.uin {
         let notice = NoticeEvent::BotOffline {
@@ -579,6 +601,9 @@ async fn resolve_conversation(
 
 /// Dispatches fast store commands inline and spawns slow bridge RPCs to avoid blocking the loop.
 fn handle_control_command(rt: &mut EngineRuntime, incoming: IncomingCommand) {
+    if matches!(incoming.command, ControlCommand::QuickLogin { .. }) {
+        rt.auto_login.stand_down();
+    }
     if let ControlCommand::SendMessage {
         conversation,
         segments,
@@ -1423,33 +1448,9 @@ async fn require_uid(
 
 async fn fetch_login_list(bridge: &BridgeHandle) -> ControlReply {
     match bridge.call(RpcCall::GetLoginList, RPC_TIMEOUT).await {
-        Ok(val) => {
-            let items = val
-                .get("LocalLoginInfoList")
-                .and_then(Value::as_array)
-                .or_else(|| val.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let accounts = items
-                .into_iter()
-                .filter_map(|v| {
-                    let uin = v.get("uin").and_then(Value::as_str)?.to_string();
-                    Some(LoginAccount {
-                        uin,
-                        nickname: v
-                            .get("nickName")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .into(),
-                        quick_login: v
-                            .get("isQuickLogin")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                    })
-                })
-                .collect();
-            ControlReply::Ok(ControlData::LoginList { accounts })
-        }
+        Ok(val) => ControlReply::Ok(ControlData::LoginList {
+            accounts: saved_accounts(&val),
+        }),
         Err(e) => err_reply(ErrorCode::BridgeFailed, e.to_string()),
     }
 }
@@ -1819,6 +1820,7 @@ mod tests {
     use crate::identity::tests::member_list_host;
     use crate::media::HOST_READ_GRACE;
     use crate::media::tests::{RpcLog, age_entry, rpc_bridge, split_dirs};
+    use crate::quick_login::tests::refusing_host;
     use crate::store::tests::garble_outbox_row;
     use crate::store::{ListedGroupFile, NewMessage};
 
@@ -2473,18 +2475,111 @@ mod tests {
             .collect()
     }
 
+    fn signed_in() -> BridgeEvent {
+        BridgeEvent::LoginReady {
+            uin: "10001".into(),
+            uid: "u_self".into(),
+        }
+    }
+
     fn log_in(rt: &mut EngineRuntime) {
         for event in [
             BridgeEvent::Hello { protocol: 1 },
-            BridgeEvent::LoginReady {
-                uin: "10001".into(),
-                uid: "u_self".into(),
-            },
+            signed_in(),
             BridgeEvent::SessionReady,
         ] {
             handle_bridge_event(rt, event);
         }
         review_presence(rt, Instant::now());
+    }
+
+    fn open_login_page(rt: &mut EngineRuntime, fresh: bool) {
+        handle_bridge_event(rt, BridgeEvent::Hello { protocol: 1 });
+        handle_bridge_event(rt, BridgeEvent::LoginConnected { fresh });
+    }
+
+    /// Runs the periodic work at one moment while the host answers in between.
+    async fn work_through(rt: &mut EngineRuntime, at: Instant) {
+        for _ in 0..10 {
+            handle_tick(rt, at);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn active_alerts(rt: &EngineRuntime) -> Vec<String> {
+        let alerts = rt.store.alerts().list(AlertFilter::ActiveOnly);
+        let keys = alerts.expect("alerts").into_iter().map(|alert| alert.key);
+        keys.collect()
+    }
+
+    #[tokio::test]
+    async fn a_failed_automatic_login_alerts_once_and_a_later_login_closes_the_alert() {
+        static LOGINS: AtomicU64 = AtomicU64::new(0);
+        let host = |call: &RpcCall| {
+            let is_login = matches!(call, RpcCall::QuickLogin { .. });
+            LOGINS.fetch_add(u64::from(is_login), Ordering::Relaxed);
+            refusing_host(call)
+        };
+        let (mut rt, _nicks, base, tasks) = scripted_runtime("auto_fail", host).await;
+        rt.auto_login = AutoLoginRun::new(AutoLogin::OnlyAccount);
+        open_login_page(&mut rt, true);
+        work_through(&mut rt, Instant::now() + Duration::from_secs(20)).await;
+        assert_eq!(active_alerts(&rt), ["auto_login_failed"]);
+
+        handle_bridge_event(&mut rt, signed_in());
+        assert!(active_alerts(&rt).is_empty());
+
+        let tips = "signed in elsewhere".into();
+        handle_bridge_event(&mut rt, BridgeEvent::KickedOffline { tips });
+        handle_bridge_event(&mut rt, BridgeEvent::LoginConnected { fresh: true });
+        work_through(&mut rt, Instant::now() + Duration::from_secs(3600)).await;
+        assert_eq!(LOGINS.load(Ordering::Relaxed), 1);
+        assert_eq!(active_alerts(&rt), ["kicked_offline"]);
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn only_an_untouched_login_page_of_a_new_host_is_signed_in() {
+        static QUERIES: AtomicU64 = AtomicU64::new(0);
+        let host = |call: &RpcCall| {
+            let is_query = matches!(call, RpcCall::GetLoginList);
+            QUERIES.fetch_add(u64::from(is_query), Ordering::Relaxed);
+            refusing_host(call)
+        };
+        let (mut rt, _nicks, base, tasks) = scripted_runtime("auto_acted", host).await;
+        rt.auto_login = AutoLoginRun::new(AutoLogin::OnlyAccount);
+        let later = Instant::now() + Duration::from_secs(20);
+
+        open_login_page(&mut rt, false);
+        work_through(&mut rt, later).await;
+        let tips = String::new();
+        for act in [
+            BridgeEvent::QrScanned,
+            signed_in(),
+            BridgeEvent::KickedOffline { tips },
+            BridgeEvent::Disconnected,
+        ] {
+            let name = format!("{act:?}");
+            open_login_page(&mut rt, true);
+            handle_bridge_event(&mut rt, act);
+            work_through(&mut rt, later).await;
+            assert_eq!(QUERIES.load(Ordering::Relaxed), 0, "{name}");
+        }
+        open_login_page(&mut rt, true);
+        let (reply_tx, _reply) = oneshot::channel();
+        let command = ControlCommand::QuickLogin {
+            uin: "10001".into(),
+        };
+        handle_control_command(&mut rt, IncomingCommand { command, reply_tx });
+        work_through(&mut rt, later).await;
+        assert_eq!(QUERIES.load(Ordering::Relaxed), 0);
+
+        open_login_page(&mut rt, true);
+        work_through(&mut rt, later).await;
+        assert_eq!(QUERIES.load(Ordering::Relaxed), 1);
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
@@ -2519,7 +2614,7 @@ mod tests {
             assert_eq!(alerts[0].message, notices[0].2);
 
             handle_bridge_event(&mut rt, BridgeEvent::RecvMsg { raw: json!({}) });
-            handle_tick(&mut rt);
+            handle_tick(&mut rt, start + Duration::from_secs(62));
             assert!(build_status(&rt).online, "{tag} did not clear");
         }
         tasks.iter().for_each(tokio::task::JoinHandle::abort);
@@ -2737,14 +2832,17 @@ mod tests {
         let store = Arc::new(EngineStore::open(&base.join("engine.redb")).expect("open"));
         let (bridge, _log, tasks) = rpc_bridge(&label, host).await;
         let (nick_tx, nicks) = mpsc::channel(1);
+        let opts = EngineOptions {
+            media_config: media,
+            ..test_engine_options(&base)
+        };
         let rt = EngineRuntime::new(
             store,
             bridge,
             broadcast::channel(8).0,
             mpsc::channel(1).0,
             nick_tx,
-            OutboxScheduler::new(OutboxConfig::default()),
-            media,
+            opts,
         );
         (rt, nicks, base, tasks)
     }
@@ -2823,6 +2921,7 @@ mod tests {
             bridge_payload: None,
             bridge_access: SocketAccess::OwnerOnly,
             bridge_remote_files: false,
+            auto_login: AutoLogin::Off,
             control_sock: base.join("control.sock"),
             outbox_config: OutboxConfig::default(),
             media_config: MediaConfig::default(),

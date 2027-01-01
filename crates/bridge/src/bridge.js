@@ -35,6 +35,8 @@
   let groupListSeen = false;
   const loginState = {
     connected: false,
+    // Set by a sign-in, a scan, or a quick-login call, and kept until the host process exits.
+    tried: false,
     qrUrl: null,
     scanned: false,
     uin: null,
@@ -563,16 +565,22 @@
     });
   }
 
+  function announceLoginPage() {
+    loginState.connected = true;
+    sendEvent({ event: 'login_connected', fresh: !loginState.tried });
+  }
+
   function wrapLoginListener(listener) {
     const hooks = {
       onLoginConnected: () => {
-        loginState.connected = true;
         presence.linkLost = false;
-        sendEvent({ event: 'login_connected' });
+        announceLoginPage();
       },
       onQRCodeGetPicture: (info) => {
         const url = info?.qrcodeUrl || info?.qrCodeUrl || '';
         if (url) {
+          // A code proves the login connection is up even when its event came before the listener.
+          if (!loginState.connected) announceLoginPage();
           loginState.qrUrl = String(url);
           loginState.scanned = false;
           sendEvent({ event: 'qr_code', url: loginState.qrUrl });
@@ -580,6 +588,7 @@
       },
       onQRCodeSessionUserScaned: () => {
         loginState.scanned = true;
+        loginState.tried = true;
         sendEvent({ event: 'qr_scanned' });
       },
       onQRCodeLoginSucceed: (info) => recordLoginSuccess(info),
@@ -610,6 +619,7 @@
     const nick = String(info?.nick ?? info?.nickName ?? '');
     if (nick) loginState.nick = nick;
     if (!uin && !uid) return;
+    loginState.tried = true;
     loginState.uin = uin || loginState.uin;
     loginState.uid = uid || loginState.uid;
     loginState.lastError = null;
@@ -1638,6 +1648,7 @@
       case 'refresh_qr':
         return await getLoginService().getQRCodePicture();
       case 'quick_login':
+        loginState.tried = true;
         return await getLoginService().quickLoginWithUin(String(call.uin ?? ''));
       case 'send_msg':
         return await rpcSendMsg(call);
@@ -1720,7 +1731,7 @@
 
   function replayCachedState() {
     sendEvent({ event: 'hello', protocol: 1 });
-    if (loginState.connected) sendEvent({ event: 'login_connected' });
+    if (loginState.connected) announceLoginPage();
     if (loginState.qrUrl) sendEvent({ event: 'qr_code', url: loginState.qrUrl });
     if (loginState.scanned) sendEvent({ event: 'qr_scanned' });
     if (loginState.uin && loginState.uid) {

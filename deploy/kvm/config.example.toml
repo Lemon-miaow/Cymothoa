@@ -9,6 +9,10 @@ dir = "/usr/lib/cymothoa/loaders"
 # kind = "desktop"
 display = ":99"
 home_dir = "/home/desktop"
+# Signs the only saved quick-login account in once after each host start.
+auto_login = true
+# Names the account to sign in when several are saved.
+# auto_login_uin = 10001
 
 # Used only when host.kind = "watch"; shared_dir and device_dir must each stay within 29 bytes.
 # [watch]

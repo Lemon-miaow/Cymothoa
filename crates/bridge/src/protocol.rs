@@ -63,7 +63,11 @@ pub enum BridgeEvent {
     Hello {
         protocol: u32,
     },
-    LoginConnected,
+    LoginConnected {
+        /// True until the host process sees its first sign-in, scan, or quick-login call.
+        #[serde(default)]
+        fresh: bool,
+    },
     QrCode {
         url: String,
     },
@@ -284,6 +288,20 @@ mod tests {
             parse(r#"{"kind":"event","event":"self_status","status":20}"#),
             BridgeFrame::Event(BridgeEvent::SelfStatus { status: 20 })
         );
+    }
+
+    #[test]
+    fn a_login_page_counts_as_used_unless_the_bridge_says_it_is_fresh() {
+        for (fields, fresh) in [
+            ("", false),
+            (r#","fresh":false"#, false),
+            (r#","fresh":true"#, true),
+        ] {
+            let line = format!(r#"{{"kind":"event","event":"login_connected"{fields}}}"#);
+            let frame: BridgeFrame = serde_json::from_str(&line).expect("login_connected frame");
+            let expected = BridgeFrame::Event(BridgeEvent::LoginConnected { fresh });
+            assert_eq!(frame, expected);
+        }
     }
 
     #[test]

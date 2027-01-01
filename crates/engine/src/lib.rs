@@ -21,6 +21,7 @@ pub mod notice;
 pub mod outbox;
 mod peer;
 mod presence;
+mod quick_login;
 mod refs;
 mod retention;
 pub mod run;
@@ -35,6 +36,7 @@ use bridge::{BridgeError, BridgeEvent, BridgeServer, RpcCall};
 
 pub use bridge::{BRIDGE_JS, SocketAccess};
 pub use error::EngineError;
+pub use quick_login::AutoLogin;
 pub use run::{EngineOptions, run_engine};
 pub use store::{AlertFilter, EngineStore};
 

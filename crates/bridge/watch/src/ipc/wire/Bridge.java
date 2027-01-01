@@ -1,6 +1,7 @@
 package ipc.wire;
 
 import ipc.wire.core.Frames;
+import ipc.wire.core.Generation;
 import ipc.wire.core.LoginState;
 import ipc.wire.core.Marshal;
 import ipc.wire.core.MediaWatch;
@@ -81,7 +82,7 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
 
     @Override
     public List<String> replay() {
-        return state.replay();
+        return state.replay(!Generation.loginTried());
     }
 
     @Override
@@ -122,6 +123,7 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
         post(() -> {
             qr.status(now(), ret, account);
             if (ret == QR_SCANNED && state.markScanned()) {
+                Generation.markLoginTried();
                 emit(Frames.event("qr_scanned"));
             }
         });
@@ -286,6 +288,9 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
                 emit(LoginState.logoutLine(""));
                 announceQr(heldQr);
             }
+            if (state.openLogin()) {
+                emit(LoginState.connectedLine(!Generation.loginTried()));
+            }
             return;
         }
         if (awaitingLogout || state.loggedIn()) {
@@ -297,6 +302,7 @@ final class Bridge implements Link.Peer, QrObserver.Listener {
             return;
         }
         if (state.login(uin, uid)) {
+            Generation.markLoginTried();
             emit(LoginState.loginLine(uin, uid));
             // Only the app's login screen marks the account for auto-login, so a bridge-finished login does it here.
             if (qr.loggedIn()) {

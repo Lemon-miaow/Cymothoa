@@ -119,29 +119,16 @@ async fn run_engine_cmd(args: &[String]) -> ExitCode {
         bridge_payload,
         bridge_access,
         bridge_remote_files: matches!(cfg.host.kind, HostKind::Watch),
+        auto_login: (&cfg.host).into(),
         control_sock: flag_value(args, "--control-sock")
             .unwrap_or_else(|| cfg.data_dir.join("control.sock")),
         outbox_config: cfg.outbox,
         media_config: media_cfg,
         retention: cfg.storage.retention(),
     };
-    if let Some(parent) = opts.db_path.parent()
-        && let Err(err) = ensure_private_data_dir(parent)
-    {
-        eprintln!("data dir error: {err}");
+    if let Err(err) = secure_engine_dirs(&opts) {
+        eprintln!("{err}");
         return ExitCode::FAILURE;
-    }
-    let mut private_socks = vec![&opts.control_sock];
-    if opts.bridge_access == SocketAccess::OwnerOnly {
-        private_socks.push(&opts.bridge_sock);
-    }
-    for sock in private_socks {
-        if let Some(parent) = sock.parent()
-            && let Err(err) = ensure_private_data_dir(parent)
-        {
-            eprintln!("socket dir error: {err}");
-            return ExitCode::FAILURE;
-        }
     }
     let rx = spawn_shutdown_watcher();
     if let Err(err) = run_engine(opts, rx).await {
@@ -149,6 +136,22 @@ async fn run_engine_cmd(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+fn secure_engine_dirs(opts: &EngineOptions) -> Result<(), String> {
+    let mut private_files = vec![
+        ("data dir", &opts.db_path),
+        ("socket dir", &opts.control_sock),
+    ];
+    if opts.bridge_access == SocketAccess::OwnerOnly {
+        private_files.push(("socket dir", &opts.bridge_sock));
+    }
+    for (kind, file) in private_files {
+        if let Some(parent) = file.parent() {
+            ensure_private_data_dir(parent).map_err(|err| format!("{kind} error: {err}"))?;
+        }
+    }
+    Ok(())
 }
 
 // The watch host runs under another uid inside the device, behind a supervisor-made 0711 dir.

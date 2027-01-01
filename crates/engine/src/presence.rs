@@ -63,7 +63,7 @@ pub(crate) struct Presence {
 impl Presence {
     pub(crate) fn observe(&mut self, event: &BridgeEvent) {
         match event {
-            BridgeEvent::LoginConnected => self.signals.link_lost = false,
+            BridgeEvent::LoginConnected { .. } => self.signals.link_lost = false,
             BridgeEvent::LoginDisconnected => self.signals.link_lost = true,
             BridgeEvent::OnlineStatus { online } => self.signals.kernel_offline = !online,
             BridgeEvent::SelfStatus { status } => {
@@ -190,7 +190,7 @@ mod tests {
         let mut presence = online_at(start);
         presence.observe(&BridgeEvent::LoginDisconnected);
         assert_eq!(presence.review(&ready(), start), None);
-        presence.observe(&BridgeEvent::LoginConnected);
+        presence.observe(&BridgeEvent::LoginConnected { fresh: false });
         assert_eq!(presence.review(&ready(), start + ALMOST), None);
         presence.observe(&BridgeEvent::LoginDisconnected);
         let again = start + OFFLINE_GRACE;

@@ -65,6 +65,7 @@ docker compose logs -f cymothoa
 ## 配置与更新
 
 - 配置文件为 `data/config.toml`，首次启动时生成，字段说明见 [`config.example.toml`](deploy/kvm/config.example.toml)。修改后执行 `docker compose restart`。
+- 宿主启动后停在登录页时，会对保存过的账号自动快捷登录一次。保存了多个账号时在 `[host]` 的 `auto_login_uin` 填写要登录的账号，关闭此功能设置 `auto_login = false`。
 - 按本地路径发送图片、语音、视频或文件，需要先在 `[media]` 里设置 `upload_dir`，只有这个目录里的文件可以发送。Docker 部署填容器内的路径，例如 `/var/lib/cymothoa/upload` 对应主机的 `data/upload/`。
 - 反向 WebSocket 与 HTTP POST 上报在控制台「网络适配器」页添加，保存后立即生效。机器人框架与 Docker 在同一台主机上时，地址中的主机名写 `host.docker.internal`。
 - 端口只映射到 `127.0.0.1`。局域网访问时删除映射前的 `127.0.0.1:`，Docker 发布的端口不受 ufw / firewalld 限制。连接来源默认只放行本机与局域网，放宽时设置 `allowed_ips`。

@@ -20,6 +20,7 @@ final class FrameTest {
         rejectsOversizedIncomingLines();
         replaysLoginState();
         replaysPresenceBeforeSessionReady();
+        replaysLoginPage();
     }
 
     private static void encodesEventsAndReplies() {
@@ -89,24 +90,41 @@ final class FrameTest {
 
     private static void replaysLoginState() {
         LoginState state = new LoginState();
-        equal(Collections.singletonList(Frames.hello()), state.replay(), "fresh replay is hello only");
+        equal(Collections.singletonList(Frames.hello()), state.replay(true), "fresh replay is hello only");
         check(state.qrImage("PNG"), "qr image announced before login");
         check(state.markScanned(), "first scan announced");
         check(!state.markScanned(), "repeat scan suppressed");
         equal(Arrays.asList(Frames.hello(), LoginState.qrImageLine("PNG"), Frames.event("qr_scanned")),
-                state.replay(), "replay with cached qr and scan");
+                state.replay(false), "replay with cached qr and scan");
         check(state.login("10001", "u_a"), "login announced");
         check(!state.login("10001", "u_a"), "same login suppressed");
         check(!state.qrImage("PNG2"), "qr image held while logged in");
         check(state.markSessionReady(), "session ready announced");
         equal(Arrays.asList(Frames.hello(), LoginState.loginLine("10001", "u_a"), Frames.event("session_ready")),
-                state.replay(), "replay while logged in hides qr");
+                state.replay(false), "replay while logged in hides qr");
         equal("PNG2", state.logout(), "logout releases qr held during login");
-        equal(Arrays.asList(Frames.hello(), LoginState.qrImageLine("PNG2")), state.replay(), "replay offers released qr");
+        equal(Arrays.asList(Frames.hello(), LoginState.qrImageLine("PNG2")), state.replay(false),
+                "replay offers released qr");
         check(!state.markSessionReady(), "session ready requires login");
         check(state.login("10002", "u_b"), "second login announced");
         equal(null, state.logout(), "login discards earlier qr");
-        equal(Collections.singletonList(Frames.hello()), state.replay(), "logout without held qr replays hello only");
+        equal(Collections.singletonList(Frames.hello()), state.replay(false),
+                "logout without held qr replays hello only");
+    }
+
+    private static void replaysLoginPage() {
+        LoginState state = new LoginState();
+        check(state.openLogin(), "login page announced");
+        check(!state.openLogin(), "open login page announced once");
+        String fresh = "{\"kind\":\"event\",\"event\":\"login_connected\",\"fresh\":true}";
+        String used = "{\"kind\":\"event\",\"event\":\"login_connected\",\"fresh\":false}";
+        equal(Arrays.asList(Frames.hello(), fresh), state.replay(true), "replay before any login");
+        equal(Arrays.asList(Frames.hello(), used), state.replay(false), "replay after a login attempt");
+        check(state.login("10001", "u_a"), "login from the login page");
+        equal(Arrays.asList(Frames.hello(), LoginState.loginLine("10001", "u_a")), state.replay(false),
+                "replay while logged in hides the login page");
+        state.logout();
+        check(state.openLogin(), "login page announced again after logout");
     }
 
     private static void replaysPresenceBeforeSessionReady() {
@@ -119,15 +137,18 @@ final class FrameTest {
         String ready = Frames.event("session_ready");
         String lost = "{\"kind\":\"event\",\"event\":\"login_disconnected\"}";
         String offline = "{\"kind\":\"event\",\"event\":\"online_status\",\"online\":false}";
-        equal(Arrays.asList(Frames.hello(), login, lost, offline, ready), state.replay(), "replay while the account is down");
+        equal(Arrays.asList(Frames.hello(), login, lost, offline, ready), state.replay(false),
+                "replay while the account is down");
         state.link(true);
         state.online(true);
-        equal(Arrays.asList(Frames.hello(), login, LoginState.onlineLine(true), ready), state.replay(), "replay once it is back");
+        equal(Arrays.asList(Frames.hello(), login, LoginState.onlineLine(true), ready), state.replay(false),
+                "replay once it is back");
         state.link(false);
         state.online(false);
         state.logout();
         state.login("10002", "u_b");
-        equal(Arrays.asList(Frames.hello(), LoginState.loginLine("10002", "u_b")), state.replay(), "a new login starts clean");
+        equal(Arrays.asList(Frames.hello(), LoginState.loginLine("10002", "u_b")), state.replay(false),
+                "a new login starts clean");
         equal("{\"kind\":\"event\",\"event\":\"login_connected\"}", LoginState.linkLine(true), "link restored");
         equal("{\"kind\":\"event\",\"event\":\"kicked_offline\",\"tips\":\"\"}", LoginState.logoutLine(""), "logout without tips");
     }

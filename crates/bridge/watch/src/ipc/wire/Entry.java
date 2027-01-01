@@ -1,5 +1,7 @@
 package ipc.wire;
 
+import ipc.wire.core.Generation;
+
 /** Called by the native agent on the host main thread once the dex is loaded. */
 public final class Entry {
     private Entry() {}
