@@ -13,3 +13,4 @@ COPY --from=ndk-translation /rootfs/ /
 FROM ${REDROID_IMAGE} AS device-arm64
 
 FROM device-${TARGETARCH}
+COPY --chmod=644 binder.rc /system/etc/init/binder.rc

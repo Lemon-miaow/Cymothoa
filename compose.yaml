@@ -3,6 +3,8 @@ services:
     image: ghcr.io/lemon-miaow/cymothoa:latest
     restart: unless-stopped
     shm_size: 1gb
+    security_opt:
+      - seccomp=unconfined  # The host sandbox needs user namespaces
     ports:
       - "127.0.0.1:3000:3000"  # Web console
       - "127.0.0.1:5700:5700"  # OneBot HTTP

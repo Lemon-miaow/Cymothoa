@@ -1,0 +1,5 @@
+# Hosts without binderfs create these nodes for root only, which stops every Android service.
+on early-init
+    chmod 0666 /dev/binder
+    chmod 0666 /dev/hwbinder
+    chmod 0666 /dev/vndbinder
